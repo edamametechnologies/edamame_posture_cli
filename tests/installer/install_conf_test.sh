@@ -344,6 +344,85 @@ case "$WRAP_OUT" in
     *) ok "wrapper never prints the Bedrock key" ;;
 esac
 
+# --- 2.3.4: Mistral AI: its key slot, an optional model, no base URL ---------
+MI_CONF="$WORK/mistral.conf"
+MI_KEY='MISTRALTESTKEY0123456789abcdef'
+reset_run
+CONFIG_AGENTIC_MODE="analyze"; CONFIG_AGENTIC_MODE_SET="true"
+CONFIG_AGENTIC_PROVIDER="mistral"; CONFIG_AGENTIC_PROVIDER_SET="true"
+CONFIG_LLM_API_KEY="$MI_KEY"; CONFIG_LLM_BASE_URL="https://gw.example/v1"
+run_configure "$MI_CONF"
+assert_eq "mistral: key in mistral slot" "$(conf_yaml_value "$MI_CONF" mistral_api_key)" "$MI_KEY"
+assert_eq "mistral: portal slot left empty" "$(conf_yaml_value "$MI_CONF" llm_api_key)" ""
+assert_eq "mistral: a base URL goes nowhere" "$(conf_yaml_value "$MI_CONF" llm_base_url)" ""
+assert_eq "mistral: no model needed" "$(conf_yaml_value "$MI_CONF" llm_model)" ""
+assert_eq "mistral: conf is 0600" "$(file_mode "$MI_CONF")" "600"
+if service_conf_agentic_without_credential; then not_ok "mistral key alone is a credential"; else ok "mistral key alone is a credential"; fi
+WRAP_OUT="$(env -u EDAMAME_LLM_API_KEY -u EDAMAME_LLM_MODEL -u EDAMAME_LLM_REGION -u EDAMAME_LLM_BASE_URL \
+    EXPECTED_KEY="$MI_KEY" EDAMAME_POSTURE_CONF="$MI_CONF" EDAMAME_POSTURE_BIN="$STUB3" sh "$WRAPPER" 2>&1)"
+case "$WRAP_OUT" in
+    *"--agentic-mode analyze --agentic-provider mistral"*) ok "wrapper passes --agentic-provider mistral" ;;
+    *) not_ok "wrapper passes --agentic-provider mistral: $WRAP_OUT" ;;
+esac
+case "$WRAP_OUT" in
+    *"ENV_KEY:match"*"ENV_MODEL:<unset>"*"ENV_REGION:<unset>"*"ENV_BASE_URL:<unset>"*)
+        ok "wrapper exports the Mistral key, no model, region or base URL" ;;
+    *) not_ok "wrapper exports the Mistral key, no model, region or base URL: $WRAP_OUT" ;;
+esac
+case "$WRAP_OUT" in
+    *"$MI_KEY"*) not_ok "wrapper never prints the Mistral key" ;;
+    *) ok "wrapper never prints the Mistral key" ;;
+esac
+reset_run
+CONFIG_LLM_MODEL="mistral-small-latest"
+run_configure "$MI_CONF"
+assert_eq "mistral: model persisted" "$(conf_yaml_value "$MI_CONF" llm_model)" "mistral-small-latest"
+assert_eq "mistral: key kept by a run without it" "$(conf_yaml_value "$MI_CONF" mistral_api_key)" "$MI_KEY"
+assert_eq "mistral: provider kept" "$(conf_yaml_value "$MI_CONF" agentic_provider)" "mistral"
+assert_eq "mistral: model change is an agentic change" "$SVC_AGENTIC_CHANGED" "true"
+reset_run
+run_configure "$MI_CONF"
+assert_eq "no-arg re-run: no agentic change (mistral)" "$SVC_AGENTIC_CHANGED" "false"
+reset_run
+CONFIG_AGENTIC_PROVIDER="mistral"; CONFIG_AGENTIC_PROVIDER_SET="true"
+CONFIG_LLM_API_KEY="${MI_KEY}2"
+run_configure "$MI_CONF"
+assert_eq "mistral: a new key replaces the slot" "$(conf_yaml_value "$MI_CONF" mistral_api_key)" "${MI_KEY}2"
+assert_eq "mistral: key change is an agentic change" "$SVC_AGENTIC_CHANGED" "true"
+# A conf naming no provider: the Mistral slot is picked last, after a complete
+# Bedrock slot, and llm_base_url is never exported for it.
+MI_AUTO_CONF="$WORK/mistral_auto.conf"
+printf 'agentic_mode: "auto"\nmistral_api_key: "%s"\nllm_model: "mistral-small-latest"\nllm_base_url: "https://gw.example/v1"\n' "$MI_KEY" > "$MI_AUTO_CONF"
+chmod 600 "$MI_AUTO_CONF"
+WRAP_OUT="$(env -u EDAMAME_LLM_API_KEY -u EDAMAME_LLM_MODEL -u EDAMAME_LLM_REGION -u EDAMAME_LLM_BASE_URL \
+    EXPECTED_KEY="$MI_KEY" EDAMAME_POSTURE_CONF="$MI_AUTO_CONF" EDAMAME_POSTURE_BIN="$STUB3" sh "$WRAPPER" 2>&1)"
+case "$WRAP_OUT" in
+    *"--agentic-provider mistral"*"ENV_KEY:match"*"ENV_MODEL:mistral-small-latest"*"ENV_BASE_URL:<unset>"*)
+        ok "wrapper picks the only filled Mistral slot, with its model and no base URL" ;;
+    *) not_ok "wrapper picks the only filled Mistral slot, with its model and no base URL: $WRAP_OUT" ;;
+esac
+printf 'bedrock_api_key: "%s"\nllm_region: "eu-west-1"\n' "$BR_KEY" >> "$MI_AUTO_CONF"
+WRAP_OUT="$(env -u EDAMAME_LLM_API_KEY -u EDAMAME_LLM_MODEL -u EDAMAME_LLM_REGION -u EDAMAME_LLM_BASE_URL \
+    EXPECTED_KEY="$BR_KEY" EDAMAME_POSTURE_CONF="$MI_AUTO_CONF" EDAMAME_POSTURE_BIN="$STUB3" sh "$WRAPPER" 2>&1)"
+case "$WRAP_OUT" in
+    *"--agentic-provider bedrock"*"ENV_KEY:match"*) ok "a complete Bedrock slot comes before the Mistral one" ;;
+    *) not_ok "a complete Bedrock slot comes before the Mistral one: $WRAP_OUT" ;;
+esac
+# Named without its key: no provider starts, and the warning names the slot.
+MI_EMPTY_CONF="$WORK/mistral_empty.conf"
+printf 'agentic_mode: "analyze"\nagentic_provider: "mistral"\nllm_api_key: "edm_live_OTHER"\n' > "$MI_EMPTY_CONF"
+chmod 600 "$MI_EMPTY_CONF"
+WRAP_OUT="$(env -u EDAMAME_LLM_API_KEY -u EDAMAME_LLM_MODEL -u EDAMAME_LLM_REGION -u EDAMAME_LLM_BASE_URL \
+    EXPECTED_KEY="" EDAMAME_POSTURE_CONF="$MI_EMPTY_CONF" EDAMAME_POSTURE_BIN="$STUB3" sh "$WRAPPER" 2>&1)"
+case "$WRAP_OUT" in
+    *"--agentic-mode analyze"*) not_ok "mistral without its key starts no provider: $WRAP_OUT" ;;
+    *) ok "mistral without its key starts no provider" ;;
+esac
+case "$WRAP_OUT" in
+    *"set mistral_api_key"*) ok "mistral without its key says why" ;;
+    *) not_ok "mistral without its key says why: $WRAP_OUT" ;;
+esac
+
 # read_pin_file: first line, digits only; warns when group/world readable.
 PIN_FILE="$WORK/pin"
 printf ' 135790 \nsecond line\n' > "$PIN_FILE"; chmod 600 "$PIN_FILE"
