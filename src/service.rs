@@ -408,6 +408,9 @@ impl ServiceConfig {
         // region and the model are part of its slot.
         let bedrock_api_key = get("bedrock_api_key");
         let llm_region = get("llm_region");
+        // Mistral AI: the endpoint is Mistral's API, and llm_model is
+        // optional (empty: the default model the key's listing names).
+        let mistral_api_key = get("mistral_api_key");
         let configured = get("agentic_provider").to_lowercase();
         let pick = |p: &str| -> Option<(String, String, &'static str)> {
             match p {
@@ -440,13 +443,20 @@ impl ServiceConfig {
                         "EDAMAME_LLM_API_KEY",
                     ))
                 }
+                "mistral" if !mistral_api_key.is_empty() => Some((
+                    "mistral".into(),
+                    mistral_api_key.clone(),
+                    "EDAMAME_LLM_API_KEY",
+                )),
                 _ => None,
             }
         };
         let chosen = if configured.is_empty() {
-            ["edamame", "claude", "openai", "ollama", "bedrock"]
-                .iter()
-                .find_map(|p| pick(p))
+            [
+                "edamame", "claude", "openai", "ollama", "bedrock", "mistral",
+            ]
+            .iter()
+            .find_map(|p| pick(p))
         } else {
             pick(&configured)
         };
@@ -460,7 +470,11 @@ impl ServiceConfig {
                     // Its endpoint is the region's.
                     cfg.env
                         .push(("EDAMAME_LLM_REGION".to_string(), llm_region.clone()));
-                } else if provider != "ollama" && !llm_base_url.is_empty() {
+                } else if !matches!(provider.as_str(), "ollama" | "mistral")
+                    && !llm_base_url.is_empty()
+                {
+                    // Ollama's URL is its slot; a Mistral key goes to
+                    // Mistral's API only.
                     cfg.env
                         .push(("EDAMAME_LLM_BASE_URL".to_string(), llm_base_url.clone()));
                 }
@@ -476,6 +490,8 @@ impl ServiceConfig {
                         format!("agentic_mode is '{}' but no LLM credential is set; the AI assistant stays disabled", mode)
                     } else if configured == "bedrock" {
                         "agentic_provider is 'bedrock' but bedrock_api_key, llm_region or llm_model is empty; the AI assistant stays disabled".to_string()
+                    } else if configured == "mistral" {
+                        "agentic_provider is 'mistral' but mistral_api_key is empty; the AI assistant stays disabled".to_string()
                     } else {
                         format!("agentic_provider is '{}' but its credential slot is empty; the AI assistant stays disabled", configured)
                     });
@@ -1619,6 +1635,66 @@ escaped: "a \"b\" c\\d"
             assert_eq!(cfg.agentic_provider, None, "{}", missing);
             assert!(cfg.warnings[0].contains("llm_region"), "{}", missing);
         }
+    }
+
+    #[test]
+    fn mistral_needs_its_key_and_takes_an_optional_model() {
+        let text = "agentic_mode: \"analyze\"\nagentic_provider: \"mistral\"\nmistral_api_key: \"mk\"\nllm_model: \"mistral-small-latest\"\nllm_base_url: \"https://elsewhere.example\"\nllm_region: \"eu-west-1\"\n";
+        let cfg = ServiceConfig::from_conf(text, None).unwrap();
+        assert_eq!(cfg.agentic_mode, "analyze");
+        assert_eq!(cfg.agentic_provider.as_deref(), Some("mistral"));
+        assert_eq!(cfg.llm_api_key.as_deref(), Some("mk"));
+        for pair in [
+            ("EDAMAME_LLM_API_KEY", "mk"),
+            ("EDAMAME_LLM_MODEL", "mistral-small-latest"),
+        ] {
+            assert!(
+                cfg.env.contains(&(pair.0.to_string(), pair.1.to_string())),
+                "{:?}",
+                pair
+            );
+        }
+        // The key goes to Mistral's API only, which has no region.
+        assert!(!cfg
+            .env
+            .iter()
+            .any(|(k, _)| k == "EDAMAME_LLM_BASE_URL" || k == "EDAMAME_LLM_REGION"));
+
+        // Without a model, the daemon takes the default the key's listing
+        // names.
+        let text =
+            "agentic_mode: \"auto\"\nagentic_provider: \"mistral\"\nmistral_api_key: \"mk\"\n";
+        let cfg = ServiceConfig::from_conf(text, None).unwrap();
+        assert_eq!(cfg.agentic_mode, "auto");
+        assert_eq!(cfg.agentic_provider.as_deref(), Some("mistral"));
+        assert!(!cfg.env.iter().any(|(k, _)| k == "EDAMAME_LLM_MODEL"));
+
+        // The only filled slot is found without a named provider, after a
+        // complete Bedrock slot.
+        let cfg =
+            ServiceConfig::from_conf("agentic_mode: \"auto\"\nmistral_api_key: \"mk\"\n", None)
+                .unwrap();
+        assert_eq!(cfg.agentic_provider.as_deref(), Some("mistral"));
+        let cfg = ServiceConfig::from_conf(
+            "agentic_mode: \"auto\"\nmistral_api_key: \"mk\"\nbedrock_api_key: \"bk\"\nllm_region: \"eu-west-1\"\nllm_model: \"m\"\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.agentic_provider.as_deref(), Some("bedrock"));
+
+        // Named without its key: disabled, and the warning names the slot.
+        let cfg = ServiceConfig::from_conf(
+            "agentic_mode: \"analyze\"\nagentic_provider: \"mistral\"\nllm_api_key: \"edm_x\"\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.agentic_mode, "disabled");
+        assert_eq!(cfg.agentic_provider, None);
+        assert!(
+            cfg.warnings[0].contains("mistral_api_key"),
+            "{:?}",
+            cfg.warnings
+        );
     }
 
     #[test]

@@ -257,12 +257,12 @@ fn run() {
 /// Whether the key `--llm-api-key` / `EDAMAME_LLM_API_KEY` carries is an
 /// EDAMAME Portal key. With a bring-your-own provider it is that provider's
 /// key (`background_configure_agentic` saves it), and saving it as the
-/// Portal credential first would hand, for instance, an AWS Bedrock key to
-/// the Portal.
+/// Portal credential first would hand, for instance, an AWS Bedrock or a
+/// Mistral key to the Portal.
 fn llm_key_is_for_portal(agentic_provider: Option<&str>) -> bool {
     !matches!(
         agentic_provider,
-        Some("claude" | "openai" | "ollama" | "bedrock")
+        Some("claude" | "openai" | "ollama" | "bedrock" | "mistral")
     )
 }
 
@@ -1876,4 +1876,25 @@ fn initialize_pcap() {
 
 pub fn main() {
     run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_key_is_for_portal_only_without_an_own_provider() {
+        for provider in [None, Some("edamame"), Some("none")] {
+            assert!(llm_key_is_for_portal(provider), "{:?}", provider);
+        }
+        // Every bring-your-own provider the CLI takes: its key goes to that
+        // provider only.
+        for provider in cli::AGENTIC_PROVIDERS
+            .iter()
+            .filter(|p| !matches!(**p, "edamame" | "none"))
+        {
+            assert!(!llm_key_is_for_portal(Some(*provider)), "{}", provider);
+        }
+        assert!(!llm_key_is_for_portal(Some("mistral")));
+    }
 }

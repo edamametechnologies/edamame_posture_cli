@@ -1248,10 +1248,17 @@ pub fn background_configure_agentic(provider: String) {
     info!("Configuring AI Assistant provider: {}", provider);
 
     // Unified API key handling through EDAMAME_LLM_API_KEY for all providers
-    // (Bedrock also takes AWS's own variable for its API keys).
+    // (Bedrock and Mistral also take their vendor's own variable).
     let mut api_key = std::env::var("EDAMAME_LLM_API_KEY").unwrap_or_default();
-    if api_key.is_empty() && provider == "bedrock" {
-        api_key = std::env::var(BEDROCK_KEY_ENV).unwrap_or_default();
+    if api_key.is_empty() {
+        let vendor_key_env = match provider.as_str() {
+            "bedrock" => Some(BEDROCK_KEY_ENV),
+            "mistral" => Some(MISTRAL_KEY_ENV),
+            _ => None,
+        };
+        if let Some(name) = vendor_key_env {
+            api_key = std::env::var(name).unwrap_or_default();
+        }
     }
 
     // Handle EDAMAME Portal LLM
@@ -1289,20 +1296,25 @@ pub fn background_configure_agentic(provider: String) {
         return;
     }
 
-    // Handle BYOLLM providers (claude, openai, ollama, bedrock)
-    let bedrock = if provider == "bedrock" {
-        match resolve_bedrock_connection(&api_key, |name| std::env::var(name).ok()) {
-            Ok(connection) => Some(connection),
-            Err(e) => {
-                error!("{}", e);
-                return;
-            }
-        }
-    } else {
-        None
+    // Handle BYOLLM providers (claude, openai, ollama, bedrock, mistral)
+    let env = |name: &str| std::env::var(name).ok();
+    let listed = match provider.as_str() {
+        "bedrock" => Some(resolve_bedrock_connection(&api_key, env).map(ListedConnection::Bedrock)),
+        "mistral" => Some(resolve_mistral_connection(&api_key, env).map(ListedConnection::Mistral)),
+        _ => None,
     };
-    let (model, base_url) = match &bedrock {
-        Some(connection) => (connection.model.clone(), connection.base_url.clone()),
+    let listed = match listed.transpose() {
+        Ok(listed) => listed,
+        Err(e) => {
+            error!("{}", e);
+            return;
+        }
+    };
+    let (model, base_url) = match &listed {
+        Some(connection) => (
+            connection.model().to_string(),
+            connection.base_url().to_string(),
+        ),
         None => (
             std::env::var("EDAMAME_LLM_MODEL").unwrap_or_else(|_| match provider.as_str() {
                 "claude" => "claude-haiku-4-5-20251001".to_string(),
@@ -1347,39 +1359,8 @@ pub fn background_configure_agentic(provider: String) {
         telegram_enabled,
         export_to_portal,
     ) {
-        match &bedrock {
-            Some(connection) => {
-                // The level is set on its own and belongs to the model.
-                if !agentic_set_llm_reasoning_effort(connection.reasoning_effort.clone()) {
-                    error!(
-                        "Failed to set the reasoning level '{}' of {}",
-                        connection.reasoning_effort, model
-                    );
-                }
-                let reasoning = if connection.reasoning_effort.is_empty() {
-                    "model default"
-                } else {
-                    connection.reasoning_effort.as_str()
-                };
-                // One call, like the app's Test connection: the listing cannot
-                // tell an id the key cannot call, or a refusal of the whole
-                // account, from a working model. A pass marks it tested.
-                let test = agentic_test_llm();
-                match test.error_code.as_str() {
-                    "none" => info!(
-                        "AI Assistant configured: bedrock / {} in {} (reasoning: {})",
-                        model, connection.region, reasoning
-                    ),
-                    "network_error" | "timeout" | "rate_limit" => warn!(
-                        "AI Assistant configured: bedrock / {} in {} (reasoning: {}), but the connection test did not complete: {}",
-                        model, connection.region, reasoning, test.message
-                    ),
-                    _ => error!(
-                        "Bedrock refused {} in {}: {}. The AI Assistant cannot call it: set EDAMAME_LLM_MODEL to a model this key can call",
-                        model, connection.region, test.message
-                    ),
-                }
-            }
+        match &listed {
+            Some(connection) => finish_listed_connection(connection),
             None => info!("AI Assistant configured: {} / {}", provider, model),
         }
     } else {
@@ -1460,18 +1441,7 @@ fn resolve_bedrock_connection_with(
             region, listed.error
         ));
     }
-    let available = || {
-        if listed.models.is_empty() {
-            "none listed for this key".to_string()
-        } else {
-            listed
-                .models
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
-    };
+    let available = || listed_ids(listed.models.iter().map(|m| m.id.as_str()));
     let Some(model) = var("EDAMAME_LLM_MODEL") else {
         return Err(format!(
             "Provider 'bedrock' needs EDAMAME_LLM_MODEL, one of the models this key can call in {}: {}",
@@ -1480,26 +1450,11 @@ fn resolve_bedrock_connection_with(
         ));
     };
     let listed_model = listed.models.iter().find(|m| m.id == model);
-    let reasoning_effort = match (var("EDAMAME_LLM_REASONING_EFFORT"), listed_model) {
-        (Some(level), Some(m)) if !m.reasoning_levels.contains(&level) => {
-            return Err(if m.reasoning_levels.is_empty() {
-                format!(
-                    "EDAMAME_LLM_REASONING_EFFORT is '{}' but {} takes no reasoning level",
-                    level, model
-                )
-            } else {
-                format!(
-                    "EDAMAME_LLM_REASONING_EFFORT is '{}' but {} takes one of: {}",
-                    level,
-                    model,
-                    m.reasoning_levels.join(", ")
-                )
-            });
-        }
-        (Some(level), _) => level,
-        (None, Some(m)) => m.default_reasoning.clone(),
-        (None, None) => String::new(),
-    };
+    let reasoning_effort = reasoning_level_for(
+        &model,
+        var("EDAMAME_LLM_REASONING_EFFORT"),
+        listed_model.map(|m| (m.reasoning_levels.as_slice(), m.default_reasoning.as_str())),
+    )?;
     if listed_model.is_none() {
         // Bedrock lists the models measured with EDAMAME's requests; another
         // one the key can call is the operator's choice.
@@ -1516,6 +1471,271 @@ fn resolve_bedrock_connection_with(
         model,
         reasoning_effort,
     })
+}
+
+/// Mistral's own variable for its API keys (its SDKs read it), read when
+/// EDAMAME_LLM_API_KEY is empty.
+const MISTRAL_KEY_ENV: &str = "MISTRAL_API_KEY";
+
+/// The Mistral model a daemon connects to, as `background_configure_agentic`
+/// saves it. Its endpoint is Mistral's API, whatever base URL is saved.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MistralConnection {
+    /// The model as the operator named it (an id or an alias the key's list
+    /// gives), else the list's default model.
+    pub model: String,
+    /// One of the model's reasoning levels, empty for the model's default.
+    pub reasoning_effort: String,
+}
+
+/// Resolve `--agentic-provider mistral` from the environment: the model
+/// (`EDAMAME_LLM_MODEL`, else the default model of the key's list) and the
+/// reasoning level (`EDAMAME_LLM_REASONING_EFFORT`, else the model's own
+/// default). The key is checked against Mistral by listing the models it can
+/// call with tools, the list the app's model picker shows.
+pub(crate) fn resolve_mistral_connection(
+    api_key: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<MistralConnection, String> {
+    resolve_mistral_connection_with(api_key, env, |key| {
+        edamame_core::api::api_agentic::agentic_list_mistral_models(key)
+    })
+}
+
+fn resolve_mistral_connection_with(
+    api_key: &str,
+    env: impl Fn(&str) -> Option<String>,
+    list_models: impl FnOnce(String) -> edamame_core::api::api_agentic::MistralModelsAPI,
+) -> Result<MistralConnection, String> {
+    let var = |name: &str| {
+        env(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if api_key.trim().is_empty() {
+        return Err(format!(
+            "A Mistral API key is required for provider 'mistral': set EDAMAME_LLM_API_KEY (or {})",
+            MISTRAL_KEY_ENV
+        ));
+    }
+    if var("EDAMAME_LLM_BASE_URL").is_some() {
+        warn!(
+            "EDAMAME_LLM_BASE_URL is ignored for provider 'mistral': the key goes to Mistral's API only"
+        );
+    }
+
+    let listed = list_models(api_key.trim().to_string());
+    if !listed.error.is_empty() {
+        return Err(format!(
+            "Listing the Mistral models failed: {}",
+            listed.error
+        ));
+    }
+    let available = || listed_ids(listed.models.iter().map(|m| m.id.as_str()));
+    let model = match var("EDAMAME_LLM_MODEL") {
+        Some(model) => model,
+        None if !listed.default_model.is_empty() => listed.default_model.clone(),
+        None => {
+            return Err(format!(
+                "Provider 'mistral' needs EDAMAME_LLM_MODEL: this key's models do not include the default ({}). It can call: {}",
+                edamame_core::agentic::mistral::DEFAULT_MODEL,
+                available()
+            ));
+        }
+    };
+    // A model answers to its id and to its aliases (`mistral-small-latest`
+    // is the newest Mistral Small); the name given is saved as it is.
+    let listed_model = listed
+        .models
+        .iter()
+        .find(|m| m.id == model || m.aliases.contains(&model));
+    let reasoning_effort = reasoning_level_for(
+        &model,
+        var("EDAMAME_LLM_REASONING_EFFORT"),
+        listed_model.map(|m| (m.reasoning_levels.as_slice(), m.default_reasoning.as_str())),
+    )?;
+    if listed_model.is_none() {
+        // The list leaves out the models Mistral is retiring and those that
+        // cannot call tools; another name is the operator's choice, and the
+        // connection test after saving says whether the key can call it.
+        warn!(
+            "Mistral model '{}' is not among the models listed for this key ({}); using it as given",
+            model,
+            available()
+        );
+    }
+    Ok(MistralConnection {
+        model,
+        reasoning_effort,
+    })
+}
+
+/// The ids of a model listing for a message, or why there are none.
+fn listed_ids<'a>(ids: impl Iterator<Item = &'a str>) -> String {
+    let ids = ids.collect::<Vec<_>>();
+    if ids.is_empty() {
+        "none listed for this key".to_string()
+    } else {
+        ids.join(", ")
+    }
+}
+
+/// The reasoning level to save for `model`: `requested`
+/// (`EDAMAME_LLM_REASONING_EFFORT`) when the listed model takes it, else the
+/// listed model's default. `listed` is the model's levels and default when the
+/// provider's list has it; a model the list does not have gets the requested
+/// level as given, and no level is guessed for it.
+fn reasoning_level_for(
+    model: &str,
+    requested: Option<String>,
+    listed: Option<(&[String], &str)>,
+) -> Result<String, String> {
+    match (requested, listed) {
+        (Some(level), Some((levels, _))) if !levels.contains(&level) => Err(if levels.is_empty() {
+            format!(
+                "EDAMAME_LLM_REASONING_EFFORT is '{}' but {} takes no reasoning level",
+                level, model
+            )
+        } else {
+            format!(
+                "EDAMAME_LLM_REASONING_EFFORT is '{}' but {} takes one of: {}",
+                level,
+                model,
+                levels.join(", ")
+            )
+        }),
+        (Some(level), _) => Ok(level),
+        (None, Some((_, default))) => Ok(default.to_string()),
+        (None, None) => Ok(String::new()),
+    }
+}
+
+/// A bring-your-own model whose provider lists the models a key can call
+/// (Amazon Bedrock, Mistral AI): checked against that list before it is
+/// saved, with a reasoning level of its own, and called once after.
+#[derive(Debug, Clone, PartialEq)]
+enum ListedConnection {
+    Bedrock(BedrockConnection),
+    Mistral(MistralConnection),
+}
+
+impl ListedConnection {
+    fn model(&self) -> &str {
+        match self {
+            Self::Bedrock(c) => &c.model,
+            Self::Mistral(c) => &c.model,
+        }
+    }
+
+    /// What to save as the base URL: the Bedrock region's endpoint; nothing
+    /// for Mistral, whose endpoint is fixed (core does not read it).
+    fn base_url(&self) -> &str {
+        match self {
+            Self::Bedrock(c) => &c.base_url,
+            Self::Mistral(_) => "",
+        }
+    }
+
+    fn reasoning_effort(&self) -> &str {
+        match self {
+            Self::Bedrock(c) => &c.reasoning_effort,
+            Self::Mistral(c) => &c.reasoning_effort,
+        }
+    }
+
+    /// The provider id, as the log names it.
+    fn provider(&self) -> &'static str {
+        match self {
+            Self::Bedrock(_) => "bedrock",
+            Self::Mistral(_) => "mistral",
+        }
+    }
+
+    /// The vendor, as a refusal names it.
+    fn vendor(&self) -> &'static str {
+        match self {
+            Self::Bedrock(_) => "Bedrock",
+            Self::Mistral(_) => "Mistral",
+        }
+    }
+
+    /// The model and where it is called: a Bedrock key works in its region.
+    fn located_model(&self) -> String {
+        match self {
+            Self::Bedrock(c) => format!("{} in {}", c.model, c.region),
+            Self::Mistral(c) => c.model.clone(),
+        }
+    }
+}
+
+/// Once the model is saved: set its reasoning level, then call it once, like
+/// the app's Test connection. The listing cannot tell a model the key cannot
+/// call, or a refusal of the whole account, from a working model; a pass
+/// marks the model tested.
+fn finish_listed_connection(connection: &ListedConnection) {
+    use edamame_core::api::api_agentic::{agentic_set_llm_reasoning_effort, agentic_test_llm};
+
+    // The level is set on its own and belongs to the model.
+    if !agentic_set_llm_reasoning_effort(connection.reasoning_effort().to_string()) {
+        error!(
+            "Failed to set the reasoning level '{}' of {}",
+            connection.reasoning_effort(),
+            connection.model()
+        );
+    }
+    let test = agentic_test_llm();
+    let (level, message) = connection_test_log(connection, &test.error_code, &test.message);
+    if level == tracing::Level::INFO {
+        info!("{}", message);
+    } else if level == tracing::Level::WARN {
+        warn!("{}", message);
+    } else {
+        error!("{}", message);
+    }
+}
+
+/// How the connection test of a saved model is logged: configured when it
+/// passed, configured with a warning when it did not complete (the network,
+/// a timeout, a rate limit), else the provider's refusal with its reason.
+fn connection_test_log(
+    connection: &ListedConnection,
+    error_code: &str,
+    message: &str,
+) -> (tracing::Level, String) {
+    let reasoning = match connection.reasoning_effort() {
+        "" => "model default",
+        level => level,
+    };
+    match error_code {
+        "none" => (
+            tracing::Level::INFO,
+            format!(
+                "AI Assistant configured: {} / {} (reasoning: {})",
+                connection.provider(),
+                connection.located_model(),
+                reasoning
+            ),
+        ),
+        "network_error" | "timeout" | "rate_limit" => (
+            tracing::Level::WARN,
+            format!(
+                "AI Assistant configured: {} / {} (reasoning: {}), but the connection test did not complete: {}",
+                connection.provider(),
+                connection.located_model(),
+                reasoning,
+                message
+            ),
+        ),
+        _ => (
+            tracing::Level::ERROR,
+            format!(
+                "{} refused {}: {}. The AI Assistant cannot call it: set EDAMAME_LLM_MODEL to a model this key can call",
+                connection.vendor(),
+                connection.located_model(),
+                message
+            ),
+        ),
+    }
 }
 
 // ============================================================================
@@ -4962,5 +5182,229 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("Invalid AWS region"), "{}", err);
+    }
+
+    fn mistral_list() -> edamame_core::api::api_agentic::MistralModelsAPI {
+        use edamame_core::api::api_agentic::{MistralModelAPI, MistralModelsAPI};
+        let model = |id: &str, alias: &str, levels: &[&str]| MistralModelAPI {
+            id: id.to_string(),
+            description: id.to_string(),
+            reasoning_levels: levels.iter().map(|l| l.to_string()).collect(),
+            default_reasoning: String::new(),
+            max_context_length: 131_072,
+            aliases: vec![id.to_string(), alias.to_string()],
+        };
+        MistralModelsAPI {
+            models: vec![
+                model("mistral-medium-2511", "mistral-medium-latest", &["high"]),
+                model("ministral-8b-2410", "ministral-8b-latest", &[]),
+            ],
+            default_model: "mistral-medium-2511".to_string(),
+            error: String::new(),
+        }
+    }
+
+    #[test]
+    fn mistral_takes_the_lists_default_model_and_the_models_own_reasoning_default() {
+        let mut asked = None;
+        let connection = resolve_mistral_connection_with(" key ", env_of(&[]), |key| {
+            asked = Some(key);
+            mistral_list()
+        })
+        .unwrap();
+        assert_eq!(asked.as_deref(), Some("key"));
+        assert_eq!(
+            connection,
+            MistralConnection {
+                model: "mistral-medium-2511".to_string(),
+                reasoning_effort: String::new(),
+            }
+        );
+        // Saved without a base URL: the key goes to Mistral's API only.
+        assert_eq!(ListedConnection::Mistral(connection).base_url(), "");
+
+        // A model named by an alias is saved as named, and a listed level is
+        // taken; a base URL is ignored.
+        let connection = resolve_mistral_connection_with(
+            "key",
+            env_of(&[
+                ("EDAMAME_LLM_MODEL", "mistral-medium-latest"),
+                ("EDAMAME_LLM_REASONING_EFFORT", "high"),
+                ("EDAMAME_LLM_BASE_URL", "https://elsewhere.example"),
+            ]),
+            |_| mistral_list(),
+        )
+        .unwrap();
+        assert_eq!(connection.model, "mistral-medium-latest");
+        assert_eq!(connection.reasoning_effort, "high");
+
+        // By id, a model that does not reason.
+        let connection = resolve_mistral_connection_with(
+            "key",
+            env_of(&[("EDAMAME_LLM_MODEL", "ministral-8b-2410")]),
+            |_| mistral_list(),
+        )
+        .unwrap();
+        assert_eq!(connection.model, "ministral-8b-2410");
+        assert_eq!(connection.reasoning_effort, "");
+
+        // A model the list does not show is the operator's choice: no level
+        // is guessed for it, a given one is kept.
+        let connection = resolve_mistral_connection_with(
+            "key",
+            env_of(&[("EDAMAME_LLM_MODEL", "codestral-2501")]),
+            |_| mistral_list(),
+        )
+        .unwrap();
+        assert_eq!(connection.model, "codestral-2501");
+        assert_eq!(connection.reasoning_effort, "");
+        let connection = resolve_mistral_connection_with(
+            "key",
+            env_of(&[
+                ("EDAMAME_LLM_MODEL", "codestral-2501"),
+                ("EDAMAME_LLM_REASONING_EFFORT", "high"),
+            ]),
+            |_| mistral_list(),
+        )
+        .unwrap();
+        assert_eq!(connection.reasoning_effort, "high");
+    }
+
+    #[test]
+    fn mistral_without_a_key_or_a_model_is_refused_before_saving() {
+        let never = |_: String| -> edamame_core::api::api_agentic::MistralModelsAPI {
+            panic!("Mistral must not be asked without a key")
+        };
+        let err = resolve_mistral_connection_with(" ", env_of(&[]), never).unwrap_err();
+        assert!(err.contains("EDAMAME_LLM_API_KEY"), "{}", err);
+        assert!(err.contains("MISTRAL_API_KEY"), "{}", err);
+
+        // Mistral's own refusal is passed on.
+        let err = resolve_mistral_connection_with("key", env_of(&[]), |_| {
+            let mut refused = mistral_list();
+            refused.models.clear();
+            refused.default_model.clear();
+            refused.error = "Mistral error 401 Unauthorized: Invalid API Key".to_string();
+            refused
+        })
+        .unwrap_err();
+        assert!(err.contains("401 Unauthorized: Invalid API Key"), "{}", err);
+
+        // No model, and the account does not list the default: the error
+        // names the default and the models the key can call.
+        let err = resolve_mistral_connection_with("key", env_of(&[]), |_| {
+            let mut listed = mistral_list();
+            listed.models.remove(0);
+            listed.default_model.clear();
+            listed
+        })
+        .unwrap_err();
+        assert!(err.contains("EDAMAME_LLM_MODEL"), "{}", err);
+        assert!(err.contains("mistral-medium-latest"), "{}", err);
+        assert!(err.contains("ministral-8b-2410"), "{}", err);
+        let err = resolve_mistral_connection_with("key", env_of(&[]), |_| {
+            let mut listed = mistral_list();
+            listed.models.clear();
+            listed.default_model.clear();
+            listed
+        })
+        .unwrap_err();
+        assert!(err.contains("none listed for this key"), "{}", err);
+
+        // A level the listed model does not take, by id or by alias.
+        let err = resolve_mistral_connection_with(
+            "key",
+            env_of(&[("EDAMAME_LLM_REASONING_EFFORT", "max")]),
+            |_| mistral_list(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("mistral-medium-2511 takes one of: high"),
+            "{}",
+            err
+        );
+        let err = resolve_mistral_connection_with(
+            "key",
+            env_of(&[
+                ("EDAMAME_LLM_MODEL", "ministral-8b-latest"),
+                ("EDAMAME_LLM_REASONING_EFFORT", "high"),
+            ]),
+            |_| mistral_list(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("ministral-8b-latest takes no reasoning level"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn listed_connections_log_their_connection_test_alike() {
+        use tracing::Level;
+        let bedrock = ListedConnection::Bedrock(BedrockConnection {
+            region: "eu-west-1".to_string(),
+            base_url: "https://bedrock-runtime.eu-west-1.amazonaws.com".to_string(),
+            model: "eu.anthropic.claude-sonnet-5-5".to_string(),
+            reasoning_effort: "medium".to_string(),
+        });
+        assert_eq!(
+            bedrock.base_url(),
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+        assert_eq!(
+            connection_test_log(&bedrock, "none", ""),
+            (
+                Level::INFO,
+                "AI Assistant configured: bedrock / eu.anthropic.claude-sonnet-5-5 in eu-west-1 (reasoning: medium)".to_string()
+            )
+        );
+        assert_eq!(
+            connection_test_log(&bedrock, "timeout", "no answer in 60 s"),
+            (
+                Level::WARN,
+                "AI Assistant configured: bedrock / eu.anthropic.claude-sonnet-5-5 in eu-west-1 (reasoning: medium), but the connection test did not complete: no answer in 60 s".to_string()
+            )
+        );
+        assert_eq!(
+            connection_test_log(&bedrock, "model_rejected", "Bedrock error 400"),
+            (
+                Level::ERROR,
+                "Bedrock refused eu.anthropic.claude-sonnet-5-5 in eu-west-1: Bedrock error 400. The AI Assistant cannot call it: set EDAMAME_LLM_MODEL to a model this key can call".to_string()
+            )
+        );
+
+        let mistral = ListedConnection::Mistral(MistralConnection {
+            model: "mistral-medium-latest".to_string(),
+            reasoning_effort: String::new(),
+        });
+        assert_eq!(
+            connection_test_log(&mistral, "none", ""),
+            (
+                Level::INFO,
+                "AI Assistant configured: mistral / mistral-medium-latest (reasoning: model default)"
+                    .to_string()
+            )
+        );
+        for code in ["network_error", "timeout", "rate_limit"] {
+            let (level, message) = connection_test_log(&mistral, code, "429 Too Many Requests");
+            assert_eq!(level, Level::WARN, "{}", code);
+            assert!(
+                message.ends_with("did not complete: 429 Too Many Requests"),
+                "{}",
+                message
+            );
+        }
+        for code in ["invalid_key", "model_rejected", "unknown"] {
+            assert_eq!(
+                connection_test_log(&mistral, code, "Mistral error 401 Unauthorized: Invalid API Key"),
+                (
+                    Level::ERROR,
+                    "Mistral refused mistral-medium-latest: Mistral error 401 Unauthorized: Invalid API Key. The AI Assistant cannot call it: set EDAMAME_LLM_MODEL to a model this key can call".to_string()
+                ),
+                "{}",
+                code
+            );
+        }
     }
 }

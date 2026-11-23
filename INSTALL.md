@@ -61,7 +61,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamamete
 | `--openai-api-key <key>` | OpenAI API key for AI assistant. |
 | `--ollama-base-url <url>` | Ollama base URL (default: `http://localhost:11434`). |
 | `--agentic-mode <mode>` | AI mode: `auto`, `analyze`, `off` (turn the Assistant and both detection engines off), or `disabled` (leave them as last set; default). |
-| `--llm-model <model>` | Model for claude/openai/ollama/bedrock (also `EDAMAME_LLM_MODEL`); written to `llm_model`. Required with `--agentic-provider bedrock`. |
+| `--llm-model <model>` | Model for claude/openai/ollama/bedrock/mistral (also `EDAMAME_LLM_MODEL`); written to `llm_model`. Required with `--agentic-provider bedrock`. Optional with `--agentic-provider mistral` (EDAMAME 2.3.4 and later), whose key (`--llm-api-key` or `EDAMAME_LLM_API_KEY`) goes to `mistral_api_key`; without it the daemon uses `mistral-medium-latest`. |
 | `--llm-region <region>` | AWS region of the Bedrock API key (also `EDAMAME_LLM_REGION`); written to `llm_region`. Required with `--agentic-provider bedrock`, whose key (`--llm-api-key` or `EDAMAME_LLM_API_KEY`) goes to `bedrock_api_key`. |
 | `--agentic-interval <seconds>` | AI processing interval in seconds (default: `3600`). |
 | `--slack-bot-token <token>` | Slack bot token for notifications. |
@@ -357,6 +357,7 @@ Package installs create `/etc/edamame_posture.conf` which supports all daemon pa
 - `openai_api_key`: OpenAI API key
 - `ollama_base_url`: Ollama base URL
 - `bedrock_api_key`, `llm_region` (2.2.4): Amazon Bedrock API key and the AWS region it was created in; with `llm_model`, the three are required for `agentic_provider: "bedrock"`
+- `mistral_api_key` (2.3.4): Mistral AI API key, the only key `agentic_provider: "mistral"` requires; `llm_model` is optional (empty: `mistral-medium-latest`) and `llm_base_url` does not apply
 - `agentic_interval`: Processing interval in seconds
 - `slack_bot_token`: Slack bot token
 - `slack_actions_channel`: Slack actions channel ID
@@ -423,8 +424,8 @@ on failure, reading the same configuration format as `/etc/edamame_posture.conf`
   appear on a command line. The PIN can also come from a file named by
   `edamame_pin_file` in the configuration, or from `EDAMAME_PIN` in the service
   environment. Besides the keys of the Linux file, it reads `llm_model`,
-  `llm_base_url` (API base URL, or the Ollama URL), and `bedrock_api_key` with
-  `llm_region` (Amazon Bedrock). On macOS/Linux the service refuses a configuration that is not
+  `llm_base_url` (API base URL, or the Ollama URL), `bedrock_api_key` with
+  `llm_region` (Amazon Bedrock), and `mistral_api_key` (Mistral AI). On macOS/Linux the service refuses a configuration that is not
   owned by root or is writable by other users, and refuses to register a binary
   that a non-root user could replace.
 - `--conf <path>` selects another configuration, `--no-start` registers without
