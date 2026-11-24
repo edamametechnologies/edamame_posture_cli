@@ -423,6 +423,67 @@ case "$WRAP_OUT" in
     *) not_ok "mistral without its key says why: $WRAP_OUT" ;;
 esac
 
+# --- 2.3.4: llm_model and llm_base_url belong to the provider they were set for
+SW_CONF="$WORK/switch.conf"
+reset_run
+CONFIG_AGENTIC_MODE="analyze"; CONFIG_AGENTIC_MODE_SET="true"
+CONFIG_AGENTIC_PROVIDER="bedrock"; CONFIG_AGENTIC_PROVIDER_SET="true"
+CONFIG_LLM_API_KEY="$BR_KEY"; CONFIG_LLM_REGION="eu-west-1"; CONFIG_LLM_MODEL="eu.anthropic.claude-sonnet-5-5"
+run_configure "$SW_CONF"
+reset_run
+CONFIG_AGENTIC_PROVIDER="bedrock"; CONFIG_AGENTIC_PROVIDER_SET="true"
+run_configure "$SW_CONF"
+assert_eq "same provider again keeps llm_model" "$(conf_yaml_value "$SW_CONF" llm_model)" "eu.anthropic.claude-sonnet-5-5"
+assert_eq "same provider again clears nothing" "$SVC_LLM_OVERRIDES_CLEARED" ""
+reset_run
+CONFIG_AGENTIC_PROVIDER="mistral"; CONFIG_AGENTIC_PROVIDER_SET="true"; CONFIG_LLM_API_KEY="$MI_KEY"
+run_configure "$SW_CONF"
+assert_eq "bedrock -> mistral clears the Bedrock model" "$(conf_yaml_value "$SW_CONF" llm_model)" ""
+assert_eq "bedrock -> mistral says what it cleared" "$SVC_LLM_OVERRIDES_CLEARED" "llm_model"
+assert_eq "bedrock -> mistral keeps llm_region for a switch back" "$(conf_yaml_value "$SW_CONF" llm_region)" "eu-west-1"
+assert_eq "bedrock -> mistral keeps the Bedrock key slot" "$(conf_yaml_value "$SW_CONF" bedrock_api_key)" "$BR_KEY"
+WRAP_OUT="$(env -u EDAMAME_LLM_API_KEY -u EDAMAME_LLM_MODEL -u EDAMAME_LLM_REGION -u EDAMAME_LLM_BASE_URL \
+    EXPECTED_KEY="$MI_KEY" EDAMAME_POSTURE_CONF="$SW_CONF" EDAMAME_POSTURE_BIN="$STUB3" sh "$WRAPPER" 2>&1)"
+case "$WRAP_OUT" in
+    *"--agentic-provider mistral"*"ENV_KEY:match"*"ENV_MODEL:<unset>"*) ok "after the switch the Mistral daemon gets no Bedrock model" ;;
+    *) not_ok "after the switch the Mistral daemon gets no Bedrock model: $WRAP_OUT" ;;
+esac
+reset_run
+CONFIG_AGENTIC_PROVIDER="bedrock"; CONFIG_AGENTIC_PROVIDER_SET="true"; CONFIG_LLM_MODEL="eu.anthropic.claude-haiku-4-5"
+run_configure "$SW_CONF"
+assert_eq "a model given with the switch is kept" "$(conf_yaml_value "$SW_CONF" llm_model)" "eu.anthropic.claude-haiku-4-5"
+assert_eq "a model given with the switch is not reported cleared" "$SVC_LLM_OVERRIDES_CLEARED" ""
+if service_conf_agentic_without_credential; then not_ok "switch back to bedrock with a model has a credential"; else ok "switch back to bedrock with a model has a credential"; fi
+# An OpenAI gateway is not handed to Claude.
+GW_CONF="$WORK/gateway.conf"
+reset_run
+CONFIG_AGENTIC_MODE="analyze"; CONFIG_AGENTIC_MODE_SET="true"
+CONFIG_AGENTIC_PROVIDER="openai"; CONFIG_AGENTIC_PROVIDER_SET="true"
+CONFIG_LLM_API_KEY="sk-TESTKEY"; CONFIG_LLM_MODEL="gpt-test"; CONFIG_LLM_BASE_URL="https://gw.example/v1"
+run_configure "$GW_CONF"
+reset_run
+CONFIG_AGENTIC_PROVIDER="claude"; CONFIG_AGENTIC_PROVIDER_SET="true"; CONFIG_LLM_API_KEY="sk-ant-TESTKEY"
+run_configure "$GW_CONF"
+assert_eq "openai -> claude clears the OpenAI gateway" "$(conf_yaml_value "$GW_CONF" llm_base_url)" ""
+assert_eq "openai -> claude clears the OpenAI model" "$(conf_yaml_value "$GW_CONF" llm_model)" ""
+assert_eq "openai -> claude says what it cleared" "$SVC_LLM_OVERRIDES_CLEARED" "llm_model, llm_base_url"
+reset_run
+CONFIG_AGENTIC_PROVIDER="openai"; CONFIG_AGENTIC_PROVIDER_SET="true"; CONFIG_LLM_BASE_URL="https://gw2.example/v1"
+run_configure "$GW_CONF"
+assert_eq "a base URL given with the switch is kept" "$(conf_yaml_value "$GW_CONF" llm_base_url)" "https://gw2.example/v1"
+# A run naming no provider, or none, keeps them.
+reset_run
+CONFIG_LLM_MODEL="gpt-other"
+run_configure "$GW_CONF"
+reset_run
+run_configure "$GW_CONF"
+assert_eq "a run naming no provider keeps llm_model" "$(conf_yaml_value "$GW_CONF" llm_model)" "gpt-other"
+assert_eq "a run naming no provider keeps llm_base_url" "$(conf_yaml_value "$GW_CONF" llm_base_url)" "https://gw2.example/v1"
+reset_run
+CONFIG_AGENTIC_PROVIDER="none"; CONFIG_AGENTIC_PROVIDER_SET="true"
+run_configure "$GW_CONF"
+assert_eq "provider none keeps llm_model" "$(conf_yaml_value "$GW_CONF" llm_model)" "gpt-other"
+
 # read_pin_file: first line, digits only; warns when group/world readable.
 PIN_FILE="$WORK/pin"
 printf ' 135790 \nsecond line\n' > "$PIN_FILE"; chmod 600 "$PIN_FILE"

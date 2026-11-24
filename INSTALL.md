@@ -352,7 +352,7 @@ Package installs create `/etc/edamame_posture.conf` which supports all daemon pa
 
 **AI Assistant:**
 - `agentic_mode`: "auto", "analyze", "off", or "disabled"
-- `llm_model`, `llm_base_url` (2.0.2): model and alternative endpoint for the BYO providers; absent keys (a conf kept across a package upgrade) mean the provider defaults
+- `llm_model`, `llm_base_url` (2.0.2): model and alternative endpoint for the BYO providers; absent keys (a conf kept across a package upgrade) mean the provider defaults. They belong to the provider they were set for: since 2.3.4 a re-run of `install.sh` that names another `--agentic-provider` clears them unless it gives `--llm-model` / `--llm-base-url` again (a run that names no provider, or `none`, keeps them; `llm_region` is read for Bedrock only and is kept)
 - `claude_api_key`: Claude API key
 - `openai_api_key`: OpenAI API key
 - `ollama_base_url`: Ollama base URL

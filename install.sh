@@ -838,6 +838,12 @@ resolve_service_conf() {
         fi
         printf '%s' "$_rsc_v"
     }
+    # A provider name as the wrapper reads it: lowercase, "none" for none.
+    _rsc_provider_id() {
+        _rsc_p=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+        [ "$_rsc_p" = "none" ] && _rsc_p=""
+        printf '%s' "$_rsc_p"
+    }
 
     if [ -n "${CONFIG_USER:-}" ] || [ -n "${CONFIG_DOMAIN:-}" ] || [ -n "${CONFIG_PIN:-}" ]; then
         SVC_USER="$CONFIG_USER"
@@ -907,10 +913,27 @@ resolve_service_conf() {
     SVC_BEDROCK_API_KEY="$_rsc_prev_bedrock"
     SVC_MISTRAL_API_KEY="$_rsc_prev_mistral"
     SVC_LLM_MODEL="$_rsc_prev_llm_model"
+    SVC_LLM_BASE_URL="$_rsc_prev_llm_base_url"
+    # llm_model and llm_base_url belong to the provider they were set for. A
+    # run that names another provider clears the ones it does not give again,
+    # so a Bedrock model id or an OpenAI gateway is not handed to another
+    # vendor. llm_region is read for Bedrock only and stays for a switch back.
+    SVC_PREVIOUS_PROVIDER=$(_rsc_provider_id "$_rsc_prev_provider")
+    SVC_LLM_OVERRIDES_CLEARED=""
+    if [ -n "$SVC_AGENTIC_PROVIDER" ] && \
+       [ "$(_rsc_provider_id "$SVC_AGENTIC_PROVIDER")" != "$SVC_PREVIOUS_PROVIDER" ]; then
+        if [ -n "$SVC_LLM_MODEL" ] && [ -z "${CONFIG_LLM_MODEL:-}" ]; then
+            SVC_LLM_OVERRIDES_CLEARED="llm_model"
+        fi
+        if [ -n "$SVC_LLM_BASE_URL" ]; then
+            SVC_LLM_OVERRIDES_CLEARED="${SVC_LLM_OVERRIDES_CLEARED:+$SVC_LLM_OVERRIDES_CLEARED, }llm_base_url"
+        fi
+        SVC_LLM_MODEL=""
+        SVC_LLM_BASE_URL=""
+    fi
     [ -n "${CONFIG_LLM_MODEL:-}" ] && SVC_LLM_MODEL="$CONFIG_LLM_MODEL"
     SVC_LLM_REGION="$_rsc_prev_llm_region"
     [ -n "${CONFIG_LLM_REGION:-}" ] && SVC_LLM_REGION="$CONFIG_LLM_REGION"
-    SVC_LLM_BASE_URL="$_rsc_prev_llm_base_url"
     case "$SVC_AGENTIC_PROVIDER" in
         claude)
             [ -n "${CONFIG_LLM_API_KEY:-}" ] && SVC_CLAUDE_API_KEY="$CONFIG_LLM_API_KEY"
@@ -3603,6 +3626,10 @@ configure_service() {
         SVC_DEVICE_ID="$EFFECTIVE_DEVICE_ID"
     fi
     SERVICE_AGENTIC_CHANGED="$SVC_AGENTIC_CHANGED"
+    if [ -n "$SVC_LLM_OVERRIDES_CLEARED" ]; then
+        info "Provider '${SVC_PREVIOUS_PROVIDER:-none}' -> '$SVC_AGENTIC_PROVIDER': cleared $SVC_LLM_OVERRIDES_CLEARED,"
+        info "set for the previous provider (pass --llm-model / --llm-base-url to set them for '$SVC_AGENTIC_PROVIDER')."
+    fi
     if service_conf_agentic_without_credential; then
         warn "Agentic mode '$SVC_AGENTIC_MODE' was requested but no LLM credential was supplied."
         warn "Export EDAMAME_LLM_API_KEY or pass --llm-api-key so the service can adjudicate"
