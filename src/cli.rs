@@ -1181,9 +1181,14 @@ pub fn build_cli() -> Command {
 pub const AGENTIC_MODES: [&str; 4] = ["auto", "analyze", "off", "disabled"];
 
 /// `--agentic-provider` values: the EDAMAME Portal, a bring-your-own model
-/// (Amazon Bedrock with a Bedrock API key), or none.
-pub const AGENTIC_PROVIDERS: [&str; 6] =
-    ["edamame", "claude", "openai", "ollama", "bedrock", "none"];
+/// (Amazon Bedrock with a Bedrock API key, Mistral AI with a Mistral API
+/// key), or none.
+pub const AGENTIC_PROVIDERS: [&str; 7] = [
+    "edamame", "claude", "openai", "ollama", "bedrock", "mistral", "none",
+];
+
+/// `--agentic-provider` help, shared by every start command.
+const AGENTIC_PROVIDER_HELP: &str = "LLM provider: edamame (Portal), claude, openai, ollama, bedrock (Amazon Bedrock: EDAMAME_LLM_API_KEY, EDAMAME_LLM_REGION, EDAMAME_LLM_MODEL), mistral (Mistral AI: EDAMAME_LLM_API_KEY or MISTRAL_API_KEY, optional EDAMAME_LLM_MODEL), none";
 
 /// Where the PIN of a start command came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1419,7 +1424,7 @@ fn start_common_args() -> Vec<Arg> {
         Arg::new("agentic_provider")
             .long("agentic-provider")
             .value_name("PROVIDER")
-            .help("LLM provider: edamame (Portal), claude, openai, ollama, bedrock (Amazon Bedrock: EDAMAME_LLM_API_KEY, EDAMAME_LLM_REGION, EDAMAME_LLM_MODEL), none")
+            .help(AGENTIC_PROVIDER_HELP)
             .value_parser(AGENTIC_PROVIDERS),
         Arg::new("agentic_interval")
             .long("agentic-interval")
@@ -1497,7 +1502,7 @@ fn disconnected_start_args() -> Vec<Arg> {
         Arg::new("agentic_provider")
             .long("agentic-provider")
             .value_name("PROVIDER")
-            .help("LLM provider: edamame (Portal), claude, openai, ollama, bedrock (Amazon Bedrock: EDAMAME_LLM_API_KEY, EDAMAME_LLM_REGION, EDAMAME_LLM_MODEL), none")
+            .help(AGENTIC_PROVIDER_HELP)
             .value_parser(AGENTIC_PROVIDERS),
         Arg::new("agentic_interval")
             .long("agentic-interval")
@@ -1608,47 +1613,42 @@ mod tests {
     }
 
     #[test]
-    fn every_start_command_takes_bedrock_as_provider() {
-        for (subcommand, extra) in [
-            (
-                "background-start",
-                &[
-                    "--user",
-                    "runner",
-                    "--domain",
-                    "example.com",
-                    "--pin",
-                    "123456",
-                ][..],
-            ),
-            (
-                "foreground-start",
-                &[
-                    "--user",
-                    "runner",
-                    "--domain",
-                    "example.com",
-                    "--pin",
-                    "123456",
-                ][..],
-            ),
-            ("background-start-disconnected", &[][..]),
-        ] {
-            let mut args = vec!["edamame_posture", subcommand];
-            args.extend_from_slice(extra);
-            args.extend_from_slice(&["--agentic-mode", "analyze", "--agentic-provider", "bedrock"]);
-            let matches = build_cli()
-                .try_get_matches_from(args)
-                .unwrap_or_else(|e| panic!("{} should take bedrock: {}", subcommand, e));
-            let (_, sub_matches) = matches.subcommand().unwrap();
-            assert_eq!(
-                sub_matches
-                    .get_one::<String>("agentic_provider")
-                    .map(String::as_str),
-                Some("bedrock"),
-                "{}",
-                subcommand
-            );
+    fn every_start_command_takes_bedrock_and_mistral_as_provider() {
+        let hub = &[
+            "--user",
+            "runner",
+            "--domain",
+            "example.com",
+            "--pin",
+            "123456",
+        ][..];
+        for provider in ["bedrock", "mistral"] {
+            for (subcommand, extra) in [
+                ("background-start", hub),
+                ("foreground-start", hub),
+                ("background-start-disconnected", &[][..]),
+            ] {
+                let mut args = vec!["edamame_posture", subcommand];
+                args.extend_from_slice(extra);
+                args.extend_from_slice(&[
+                    "--agentic-mode",
+                    "analyze",
+                    "--agentic-provider",
+                    provider,
+                ]);
+                let matches = build_cli()
+                    .try_get_matches_from(args)
+                    .unwrap_or_else(|e| panic!("{} should take {}: {}", subcommand, provider, e));
+                let (_, sub_matches) = matches.subcommand().unwrap();
+                assert_eq!(
+                    sub_matches
+                        .get_one::<String>("agentic_provider")
+                        .map(String::as_str),
+                    Some(provider),
+                    "{}",
+                    subcommand
+                );
+            }
         }
     }
 

@@ -28,21 +28,22 @@
 #                                  off turns the Assistant and both detection
 #                                  engines off; disabled leaves them as last set
 #   --agentic-provider PROVIDER    LLM provider: edamame (recommended), claude, openai, ollama,
-#                                  bedrock (Amazon Bedrock API key; needs --llm-region and --llm-model)
+#                                  bedrock (Amazon Bedrock API key; needs --llm-region and --llm-model),
+#                                  mistral (Mistral AI API key; --llm-model optional)
 #   --agentic-interval SECONDS     AI processing interval in seconds (default: 3600)
 #   --llm-api-key KEY              LLM API key (overrides EDAMAME_LLM_API_KEY)
 #   --llm-base-url URL             Ollama base URL, or an alternative endpoint for
 #                                  claude/openai (overrides EDAMAME_LLM_BASE_URL)
-#   --llm-model MODEL              Model for claude/openai/ollama/bedrock (overrides EDAMAME_LLM_MODEL)
+#   --llm-model MODEL              Model for claude/openai/ollama/bedrock/mistral (overrides EDAMAME_LLM_MODEL)
 #   --llm-region REGION            AWS region of a Bedrock API key (overrides EDAMAME_LLM_REGION)
 #   --slack-bot-token TOKEN        Slack bot token
 #   --slack-actions-channel ID     Slack actions channel ID
 #   --slack-escalations-channel ID Slack escalations channel ID
 #
 # AI Environment Variables:
-#   EDAMAME_LLM_API_KEY            LLM API key for all providers (edamame, claude, openai, bedrock)
+#   EDAMAME_LLM_API_KEY            LLM API key for all providers (edamame, claude, openai, bedrock, mistral)
 #   EDAMAME_LLM_BASE_URL           Ollama base URL (for agentic-provider=ollama)
-#   EDAMAME_LLM_MODEL              Model override for claude/openai/ollama; required for bedrock
+#   EDAMAME_LLM_MODEL              Model override for claude/openai/ollama/mistral; required for bedrock
 #   EDAMAME_LLM_REGION             AWS region of the Bedrock API key (for agentic-provider=bedrock)
 #
 # Connection Environment Variables:
@@ -837,6 +838,12 @@ resolve_service_conf() {
         fi
         printf '%s' "$_rsc_v"
     }
+    # A provider name as the wrapper reads it: lowercase, "none" for none.
+    _rsc_provider_id() {
+        _rsc_p=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+        [ "$_rsc_p" = "none" ] && _rsc_p=""
+        printf '%s' "$_rsc_p"
+    }
 
     if [ -n "${CONFIG_USER:-}" ] || [ -n "${CONFIG_DOMAIN:-}" ] || [ -n "${CONFIG_PIN:-}" ]; then
         SVC_USER="$CONFIG_USER"
@@ -887,6 +894,8 @@ resolve_service_conf() {
     # Keys added in 2.2.4 (Amazon Bedrock), empty in older confs too.
     _rsc_prev_bedrock=$(_rsc_prev bedrock_api_key "")
     _rsc_prev_llm_region=$(_rsc_prev llm_region "")
+    # Key added in 2.3.4 (Mistral AI), empty in older confs too.
+    _rsc_prev_mistral=$(_rsc_prev mistral_api_key "")
 
     SVC_AGENTIC_MODE="$_rsc_prev_mode"
     SVC_AGENTIC_PROVIDER="$_rsc_prev_provider"
@@ -902,11 +911,29 @@ resolve_service_conf() {
     SVC_OPENAI_API_KEY="$_rsc_prev_openai"
     SVC_OLLAMA_BASE_URL="$_rsc_prev_ollama"
     SVC_BEDROCK_API_KEY="$_rsc_prev_bedrock"
+    SVC_MISTRAL_API_KEY="$_rsc_prev_mistral"
     SVC_LLM_MODEL="$_rsc_prev_llm_model"
+    SVC_LLM_BASE_URL="$_rsc_prev_llm_base_url"
+    # llm_model and llm_base_url belong to the provider they were set for. A
+    # run that names another provider clears the ones it does not give again,
+    # so a Bedrock model id or an OpenAI gateway is not handed to another
+    # vendor. llm_region is read for Bedrock only and stays for a switch back.
+    SVC_PREVIOUS_PROVIDER=$(_rsc_provider_id "$_rsc_prev_provider")
+    SVC_LLM_OVERRIDES_CLEARED=""
+    if [ -n "$SVC_AGENTIC_PROVIDER" ] && \
+       [ "$(_rsc_provider_id "$SVC_AGENTIC_PROVIDER")" != "$SVC_PREVIOUS_PROVIDER" ]; then
+        if [ -n "$SVC_LLM_MODEL" ] && [ -z "${CONFIG_LLM_MODEL:-}" ]; then
+            SVC_LLM_OVERRIDES_CLEARED="llm_model"
+        fi
+        if [ -n "$SVC_LLM_BASE_URL" ]; then
+            SVC_LLM_OVERRIDES_CLEARED="${SVC_LLM_OVERRIDES_CLEARED:+$SVC_LLM_OVERRIDES_CLEARED, }llm_base_url"
+        fi
+        SVC_LLM_MODEL=""
+        SVC_LLM_BASE_URL=""
+    fi
     [ -n "${CONFIG_LLM_MODEL:-}" ] && SVC_LLM_MODEL="$CONFIG_LLM_MODEL"
     SVC_LLM_REGION="$_rsc_prev_llm_region"
     [ -n "${CONFIG_LLM_REGION:-}" ] && SVC_LLM_REGION="$CONFIG_LLM_REGION"
-    SVC_LLM_BASE_URL="$_rsc_prev_llm_base_url"
     case "$SVC_AGENTIC_PROVIDER" in
         claude)
             [ -n "${CONFIG_LLM_API_KEY:-}" ] && SVC_CLAUDE_API_KEY="$CONFIG_LLM_API_KEY"
@@ -923,6 +950,10 @@ resolve_service_conf() {
         bedrock)
             # The endpoint is the key's region (llm_region), not a base URL.
             [ -n "${CONFIG_LLM_API_KEY:-}" ] && SVC_BEDROCK_API_KEY="$CONFIG_LLM_API_KEY"
+            ;;
+        mistral)
+            # The key goes to Mistral's API only, never to a base URL.
+            [ -n "${CONFIG_LLM_API_KEY:-}" ] && SVC_MISTRAL_API_KEY="$CONFIG_LLM_API_KEY"
             ;;
         *)
             # "edamame" and an unset provider both mean the EDAMAME Portal LLM.
@@ -955,7 +986,8 @@ resolve_service_conf() {
        [ "$SVC_LLM_MODEL" != "$_rsc_prev_llm_model" ] || \
        [ "$SVC_LLM_BASE_URL" != "$_rsc_prev_llm_base_url" ] || \
        [ "$SVC_BEDROCK_API_KEY" != "$_rsc_prev_bedrock" ] || \
-       [ "$SVC_LLM_REGION" != "$_rsc_prev_llm_region" ]; then
+       [ "$SVC_LLM_REGION" != "$_rsc_prev_llm_region" ] || \
+       [ "$SVC_MISTRAL_API_KEY" != "$_rsc_prev_mistral" ]; then
         SVC_AGENTIC_CHANGED="true"
     fi
     return 0
@@ -965,7 +997,8 @@ resolve_service_conf() {
 service_conf_has_credential() {
     [ -n "$SVC_LLM_API_KEY" ] || [ -n "$SVC_CLAUDE_API_KEY" ] || \
         [ -n "$SVC_OPENAI_API_KEY" ] || [ -n "$SVC_OLLAMA_BASE_URL" ] || \
-        { [ -n "$SVC_BEDROCK_API_KEY" ] && [ -n "$SVC_LLM_REGION" ] && [ -n "$SVC_LLM_MODEL" ]; }
+        { [ -n "$SVC_BEDROCK_API_KEY" ] && [ -n "$SVC_LLM_REGION" ] && [ -n "$SVC_LLM_MODEL" ]; } || \
+        [ -n "$SVC_MISTRAL_API_KEY" ]
 }
 
 # True when the resolved settings enable the AI assistant but carry no
@@ -1047,6 +1080,7 @@ agentic_mode: "$(yaml_escape "$SVC_AGENTIC_MODE")"
 #   - ollama:  Local Ollama                     -> ollama_base_url
 #   - bedrock: Amazon Bedrock API key           -> bedrock_api_key
 #              (with llm_region, the key's AWS region, and llm_model)
+#   - mistral: Mistral AI API key               -> mistral_api_key
 #
 agentic_provider: "$(yaml_escape "$SVC_AGENTIC_PROVIDER")"
 
@@ -1057,9 +1091,11 @@ claude_api_key: "$(yaml_escape "$SVC_CLAUDE_API_KEY")"
 openai_api_key: "$(yaml_escape "$SVC_OPENAI_API_KEY")"
 ollama_base_url: "$(yaml_escape "$SVC_OLLAMA_BASE_URL")"
 bedrock_api_key: "$(yaml_escape "$SVC_BEDROCK_API_KEY")"
+mistral_api_key: "$(yaml_escape "$SVC_MISTRAL_API_KEY")"
 
-# Optional overrides for claude / openai / ollama (empty = provider default):
-# the model, and an alternative endpoint for claude / openai. Bedrock needs
+# Optional overrides for claude / openai / ollama / mistral (empty = provider
+# default; Mistral's is mistral-medium-latest, when the key's model list has
+# it): the model, and an alternative endpoint for claude / openai. Bedrock needs
 # llm_model (an inference profile or model id the key can call) and
 # llm_region (the AWS region the key was created in).
 llm_model: "$(yaml_escape "$SVC_LLM_MODEL")"
@@ -3590,6 +3626,10 @@ configure_service() {
         SVC_DEVICE_ID="$EFFECTIVE_DEVICE_ID"
     fi
     SERVICE_AGENTIC_CHANGED="$SVC_AGENTIC_CHANGED"
+    if [ -n "$SVC_LLM_OVERRIDES_CLEARED" ]; then
+        info "Provider '${SVC_PREVIOUS_PROVIDER:-none}' -> '$SVC_AGENTIC_PROVIDER': cleared $SVC_LLM_OVERRIDES_CLEARED,"
+        info "set for the previous provider (pass --llm-model / --llm-base-url to set them for '$SVC_AGENTIC_PROVIDER')."
+    fi
     if service_conf_agentic_without_credential; then
         warn "Agentic mode '$SVC_AGENTIC_MODE' was requested but no LLM credential was supplied."
         warn "Export EDAMAME_LLM_API_KEY or pass --llm-api-key so the service can adjudicate"
@@ -3999,7 +4039,7 @@ if [ "$SHOULD_START_DAEMON" = "true" ]; then
     fi
     
     # AI configuration is handled via environment variables
-    # The daemon reads: EDAMAME_LLM_API_KEY (for all LLM providers: edamame, claude, openai, bedrock),
+    # The daemon reads: EDAMAME_LLM_API_KEY (for all LLM providers: edamame, claude, openai, bedrock, mistral),
     #                   EDAMAME_LLM_BASE_URL (for ollama), EDAMAME_LLM_REGION (for bedrock)
     # A key given with --llm-api-key lived only in CONFIG_LLM_API_KEY, so the
     # background daemon started without it. Export it (never on the command
