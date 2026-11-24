@@ -1271,7 +1271,7 @@ pub fn background_configure_agentic(provider: String) {
             return;
         }
 
-        if !api_key.starts_with("edm_") && !api_key.starts_with("edak_") {
+        if !is_portal_key(&api_key) {
             warn!("EDAMAME Portal API key should start with 'edm_' or 'edak_' prefix");
         }
 
@@ -1310,6 +1310,10 @@ pub fn background_configure_agentic(provider: String) {
             return;
         }
     };
+    // A provider that lists its models was checked with the trimmed key: the
+    // same key is saved, or one read with a trailing newline or carriage
+    // return would pass the listing and fail every call.
+    let api_key = saved_api_key(listed.as_ref(), api_key);
     let (model, base_url) = match &listed {
         Some(connection) => (
             connection.model().to_string(),
@@ -1422,6 +1426,7 @@ fn resolve_bedrock_connection_with(
             BEDROCK_KEY_ENV
         ));
     }
+    refuse_portal_key("bedrock", "Bedrock", BEDROCK_KEY_ENV, api_key)?;
     let Some(region) = BEDROCK_REGION_ENVS.iter().find_map(|name| var(name)) else {
         return Err(
             "Provider 'bedrock' needs the AWS region the API key was created in: set EDAMAME_LLM_REGION (for example eu-west-1)"
@@ -1518,6 +1523,7 @@ fn resolve_mistral_connection_with(
             MISTRAL_KEY_ENV
         ));
     }
+    refuse_portal_key("mistral", "Mistral", MISTRAL_KEY_ENV, api_key)?;
     if var("EDAMAME_LLM_BASE_URL").is_some() {
         warn!(
             "EDAMAME_LLM_BASE_URL is ignored for provider 'mistral': the key goes to Mistral's API only"
@@ -1568,6 +1574,45 @@ fn resolve_mistral_connection_with(
         model,
         reasoning_effort,
     })
+}
+
+/// The prefixes of an EDAMAME Portal API key.
+const PORTAL_KEY_PREFIXES: [&str; 2] = ["edm_", "edak_"];
+
+fn is_portal_key(api_key: &str) -> bool {
+    let api_key = api_key.trim();
+    PORTAL_KEY_PREFIXES
+        .iter()
+        .any(|prefix| api_key.starts_with(prefix))
+}
+
+/// Refuse an EDAMAME Portal key given to a bring-your-own provider, before it
+/// is sent anywhere. EDAMAME_LLM_API_KEY is read before the vendor's own
+/// variable, so a job that exports a Portal key for another purpose would
+/// otherwise hand it to the vendor's API when it lists the models. The key
+/// itself is never printed.
+fn refuse_portal_key(
+    provider: &str,
+    vendor: &str,
+    vendor_key_env: &str,
+    api_key: &str,
+) -> Result<(), String> {
+    if !is_portal_key(api_key) {
+        return Ok(());
+    }
+    Err(format!(
+        "The key given for provider '{}' is an EDAMAME Portal key and is not sent to {}: set EDAMAME_LLM_API_KEY to a {} API key ({} is read only when EDAMAME_LLM_API_KEY is empty), or use --agentic-provider edamame",
+        provider, vendor, vendor, vendor_key_env
+    ))
+}
+
+/// The key `background_configure_agentic` saves: trimmed for a provider whose
+/// models were listed with the trimmed key, as given otherwise.
+fn saved_api_key(listed: Option<&ListedConnection>, api_key: String) -> String {
+    match listed {
+        Some(_) => api_key.trim().to_string(),
+        None => api_key,
+    }
 }
 
 /// The ids of a model listing for a message, or why there are none.
@@ -5337,6 +5382,78 @@ mod tests {
             "{}",
             err
         );
+    }
+
+    #[test]
+    fn a_portal_key_is_never_sent_to_a_provider_that_lists_models() {
+        const PORTAL_KEYS: [&str; 3] = [
+            "edm_live_PORTALTESTKEY0123",
+            "edak_PORTALTESTKEY0123",
+            " edm_live_PORTALTESTKEY0123\r\n",
+        ];
+        let full_bedrock = &[
+            ("EDAMAME_LLM_REGION", "eu-west-1"),
+            ("EDAMAME_LLM_MODEL", "eu.anthropic.claude-sonnet-5-5"),
+        ];
+        for key in PORTAL_KEYS {
+            let err = resolve_bedrock_connection_with(key, env_of(full_bedrock), |_, _| {
+                panic!("a Portal key must not reach Bedrock")
+            })
+            .unwrap_err();
+            assert!(err.contains("'bedrock'"), "{}", err);
+            assert!(err.contains("EDAMAME Portal key"), "{}", err);
+            assert!(err.contains("AWS_BEARER_TOKEN_BEDROCK"), "{}", err);
+            assert!(
+                !err.contains("PORTALTESTKEY"),
+                "the key is printed: {}",
+                err
+            );
+
+            let err = resolve_mistral_connection_with(key, env_of(&[]), |_| {
+                panic!("a Portal key must not reach Mistral")
+            })
+            .unwrap_err();
+            assert!(err.contains("'mistral'"), "{}", err);
+            assert!(err.contains("EDAMAME Portal key"), "{}", err);
+            assert!(err.contains("MISTRAL_API_KEY"), "{}", err);
+            assert!(
+                !err.contains("PORTALTESTKEY"),
+                "the key is printed: {}",
+                err
+            );
+        }
+
+        // A vendor key that merely contains the prefix further in is taken.
+        let connection =
+            resolve_mistral_connection_with("abc_edm_def", env_of(&[]), |_| mistral_list())
+                .unwrap();
+        assert_eq!(connection.model, "mistral-medium-2511");
+    }
+
+    #[test]
+    fn a_listed_providers_key_is_saved_as_it_was_checked() {
+        let mistral = ListedConnection::Mistral(MistralConnection {
+            model: "mistral-medium-2511".to_string(),
+            reasoning_effort: String::new(),
+        });
+        // The listing got the trimmed key; the saved one is the same.
+        let mut listed_with = None;
+        resolve_mistral_connection_with("key\r\n", env_of(&[]), |key| {
+            listed_with = Some(key);
+            mistral_list()
+        })
+        .unwrap();
+        assert_eq!(listed_with.as_deref(), Some("key"));
+        assert_eq!(saved_api_key(Some(&mistral), "key\r\n".to_string()), "key");
+        let bedrock = ListedConnection::Bedrock(BedrockConnection {
+            region: "eu-west-1".to_string(),
+            base_url: "https://bedrock-runtime.eu-west-1.amazonaws.com".to_string(),
+            model: "eu.anthropic.claude-sonnet-5-5".to_string(),
+            reasoning_effort: String::new(),
+        });
+        assert_eq!(saved_api_key(Some(&bedrock), " key\n".to_string()), "key");
+        // The other providers keep the key as given.
+        assert_eq!(saved_api_key(None, " key\n".to_string()), " key\n");
     }
 
     #[test]
