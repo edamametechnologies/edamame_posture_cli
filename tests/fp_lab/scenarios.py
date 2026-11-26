@@ -567,12 +567,41 @@ SCENARIOS: List[Scenario] = [
         "the layout into the lab workspace, where a user names Downloads or a share (FP-WIN-37; "
         "FP-WIN-27 is the same shape from Visual Studio's bootstrapper; the layout into temp of the "
         "first runs was the lab's choice, not a user's, and stays HIGH by decision: FP-WIN-43, "
-        "2026-11-05); on macOS the platform's pkgutil expands "
+        "2026-11-05). The bundle runs as the lab does: elevated on the hosted runner (its clean "
+        "room in the SYSTEM temp), without elevation on a lab a user started (its clean room and "
+        "working folder in the user's temp); the per-user shape on an elevated lab is the case "
+        "direct-signed-installer-per-user-temp. On macOS the platform's pkgutil expands "
         "the signed python.org pkg into temp; on dpkg hosts apt-get download + dpkg-deb -x unpack a "
         "distribution package into temp. Downloads about 30 MB; every tree is removed. A game client "
         "reading a browser's memory (FP-WIN-40, Steam) cannot be driven by the lab: it needs a "
         "third-party signed requester the lab does not ship; that class is covered by the "
         "read-only signed-requester rule and the FP-WIN-40 corpus entry.",
+    ),
+    Scenario(
+        id="direct-signed-installer-per-user-temp",
+        title="A vendor-signed installer bundle run per-user: its clean room and working folder in the user's temp",
+        fp_class="FP-WIN-53",
+        kind="direct",
+        platforms=("windows",),
+        fixture="empty",
+        action="signed_installer_per_user_temp",
+        temp_behaviour=True,
+        planes=("attack_pattern",),
+        tags=("operators_day",),
+        notes="The python.org bootstrapper (a WiX Burn bundle) run the way a user runs an installer "
+        "and the dogfood host's nightly drive runs direct-signed-installer-bootstrapper-temp: without "
+        "elevation, so its clean room (%TEMP%\\{GUID}\\.cr, with a copy of the bundle) and its working "
+        "folder (a second {GUID} folder: the engine copy in .be, the bootstrapper application in .ba, "
+        "the package downloads) are in the user's temp, not the SYSTEM temp (FP-WIN-53, which only "
+        "that drive had shown). An elevated lab (the hosted runner) runs the bundle as a standard "
+        "user, a token of the same user without its administrator rights; the case is delivered only "
+        "if a Burn clean room appeared in the user's temp during the run (one left by an earlier "
+        "run does not count). A lab without elevation skips it: the other case is already the "
+        "per-user run there. A case of its own, so that a run that does not deliver leaves the "
+        "elevated case's result standing. The hosted lab runs the posture daemon standalone, the "
+        "file monitor in its own process: the app's path (the helper's file monitor, its payload to "
+        "the app, the app's mirror of the events) is not exercised here, only by a drive on a host "
+        "that runs the app. Downloads about 30 MB; every tree is removed.",
     ),
 ]
 

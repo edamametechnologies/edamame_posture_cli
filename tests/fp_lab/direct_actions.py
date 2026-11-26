@@ -34,12 +34,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from agent_harness import cli_path, last_cmd_output_tail, log, run_cmd
 
@@ -811,6 +812,218 @@ def _download(url: str, dest: Path, timeout: int = 600) -> bool:
         return False
 
 
+# A WiX Burn bundle's clean room: a brace-GUID folder directly in the temp
+# directory holding the `.cr` directory the bundle re-executes from. A bundle
+# run without elevation creates it in the user's temp; an elevated one in the
+# SYSTEM temp (WiX 3.14 / 4.0.4 and later).
+BURN_CLEAN_ROOM_NAME = re.compile(r"^\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}$")
+
+
+def burn_clean_rooms(root: Path) -> List[str]:
+    """The Burn clean rooms in `root` now: brace-GUID folders holding `.cr`."""
+    found: List[str] = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if (BURN_CLEAN_ROOM_NAME.match(entry.name)
+                        and entry.is_dir(follow_symlinks=False)
+                        and os.path.isdir(os.path.join(entry.path, ".cr"))):
+                    found.append(entry.name)
+    except OSError:
+        pass
+    return sorted(found)
+
+
+def new_clean_rooms(before: Iterable[str], seen: Iterable[str]) -> List[str]:
+    """The clean rooms that appeared during a run: those seen while it ran
+    that were not there before it. A room an earlier run left behind is not
+    this run's."""
+    return sorted(set(seen) - set(before))
+
+
+def _windows_is_elevated() -> bool:
+    """Whether this process holds an administrator's elevated token (the
+    hosted CI runner) rather than a standard user's (the dogfood host's
+    drive, started by the task scheduler as the signed-in user)."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return False
+
+
+def _run_as_standard_user(argv: List[str], cwd: Path, timeout: int) -> Tuple[int, str]:
+    """Run argv as this same user without the administrator's elevation and
+    wait for it. The token is the Safer API's NORMALUSER level of this
+    process's own (what `runas /trustlevel:0x20000` uses: the Administrators
+    group deny-only, the administrator privileges removed), at medium
+    integrity; profile, environment and %TEMP% stay this user's, as for a
+    user who runs the installer from Explorer. Returns the exit code (124 on
+    timeout, 125 when it could not be started) and a note."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    safer_scope_user, safer_level_normal_user, safer_level_open = 2, 0x20000, 1
+    token_integrity_level, se_group_integrity = 25, 0x20
+    create_no_window, wait_timeout = 0x08000000, 0x102
+
+    class SidAndAttributes(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class TokenMandatoryLabel(ctypes.Structure):
+        _fields_ = [("Label", SidAndAttributes)]
+
+    class StartupInfo(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+                    ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+                    ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                    ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+                    ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+                    ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
+                    ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+    advapi32.SaferCreateLevel.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                          ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p]
+    advapi32.SaferCreateLevel.restype = wintypes.BOOL
+    advapi32.SaferComputeTokenFromLevel.argtypes = [wintypes.HANDLE, wintypes.HANDLE,
+                                                    ctypes.POINTER(wintypes.HANDLE),
+                                                    wintypes.DWORD, ctypes.c_void_p]
+    advapi32.SaferComputeTokenFromLevel.restype = wintypes.BOOL
+    advapi32.SaferCloseLevel.argtypes = [wintypes.HANDLE]
+    advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+    advapi32.GetLengthSid.restype = wintypes.DWORD
+    advapi32.SetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                             wintypes.DWORD]
+    advapi32.SetTokenInformation.restype = wintypes.BOOL
+    advapi32.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR,
+                                              ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL,
+                                              wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                                              ctypes.POINTER(StartupInfo),
+                                              ctypes.POINTER(ProcessInformation)]
+    advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+    def failed(call: str) -> Tuple[int, str]:
+        return 125, f"{call} failed (Windows error {ctypes.get_last_error()})"
+
+    level = wintypes.HANDLE()
+    if not advapi32.SaferCreateLevel(safer_scope_user, safer_level_normal_user, safer_level_open,
+                                     ctypes.byref(level), None):
+        return failed("SaferCreateLevel")
+    token = wintypes.HANDLE()
+    try:
+        if not advapi32.SaferComputeTokenFromLevel(level, None, ctypes.byref(token), 0, None):
+            return failed("SaferComputeTokenFromLevel")
+    finally:
+        advapi32.SaferCloseLevel(level)
+    try:
+        medium = ctypes.c_void_p()
+        if not advapi32.ConvertStringSidToSidW("S-1-16-8192", ctypes.byref(medium)):
+            return failed("ConvertStringSidToSidW")
+        try:
+            label = TokenMandatoryLabel(SidAndAttributes(medium.value, se_group_integrity))
+            size = ctypes.sizeof(label) + advapi32.GetLengthSid(medium)
+            if not advapi32.SetTokenInformation(token, token_integrity_level, ctypes.byref(label), size):
+                return failed("SetTokenInformation")
+        finally:
+            kernel32.LocalFree(medium)
+        startup = StartupInfo()
+        startup.cb = ctypes.sizeof(startup)
+        info = ProcessInformation()
+        command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+        log(f"  $ {' '.join(argv)}  (as a standard user, without elevation)")
+        if not advapi32.CreateProcessAsUserW(token, None, command, None, None, False, create_no_window,
+                                             None, str(cwd), ctypes.byref(startup), ctypes.byref(info)):
+            return failed("CreateProcessAsUserW")
+        try:
+            if kernel32.WaitForSingleObject(info.hProcess, timeout * 1000) == wait_timeout:
+                kernel32.TerminateProcess(info.hProcess, 124)
+                log(f"  (timeout after {timeout}s)")
+                return 124, "timeout"
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code)):
+                return failed("GetExitCodeProcess")
+            return int(code.value), ""
+        finally:
+            kernel32.CloseHandle(info.hThread)
+            kernel32.CloseHandle(info.hProcess)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _grant_current_user(directory: Path) -> None:
+    """Give this user full control of `directory` (inherited), so a process
+    of the same user without the administrator's elevation can write there:
+    a directory an elevated process creates may grant only Administrators."""
+    try:
+        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True,
+                             text=True, timeout=30).stdout.strip()
+        sid = out.rsplit(",", 1)[-1].strip().strip('"')
+        if sid.startswith("S-1-"):
+            subprocess.run(["icacls", str(directory), "/grant", f"*{sid}:(OI)(CI)F"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"  could not grant {directory} to this user: {exc}")
+
+
+def _run_burn_bundle(exe: Path, run_tree: Path, layout: Path, standard_user: bool,
+                     needs_clean_room: bool) -> ActionResult:
+    """Run the downloaded bundle with `/quiet /layout <layout>`, watching the
+    user's temp for the clean room it creates there. With `needs_clean_room`
+    the run is delivered only when a clean room appeared there during the
+    run: otherwise the per-user shape (FP-WIN-53) was not produced."""
+    stop = threading.Event()
+    temp = _temp_root()
+    before = burn_clean_rooms(temp)
+    rooms: set = set()
+
+    def watch() -> None:
+        while not stop.is_set():
+            rooms.update(burn_clean_rooms(temp))
+            stop.wait(0.2)
+
+    watcher = threading.Thread(target=watch, name="burn-clean-room-watch", daemon=True)
+    watcher.start()
+    note = ""
+    try:
+        argv = [str(exe), "/quiet", "/layout", str(layout)]
+        if standard_user:
+            layout.mkdir(parents=True, exist_ok=True)
+            _grant_current_user(layout)
+            rc, note = _run_as_standard_user(argv, run_tree, 900)
+        else:
+            rc = run_cmd(argv, run_tree, None, 900)
+        staged = sum(1 for p in layout.rglob("*") if p.is_file()) if layout.is_dir() else 0
+    finally:
+        stop.set()
+        watcher.join(timeout=5)
+        _rm(layout)
+    how = "as a standard user" if standard_user else (
+        "elevated" if _windows_is_elevated() else "without elevation")
+    created = new_clean_rooms(before, rooms)
+    delivered = rc == 0 and staged > 0 and (bool(created) or not needs_clean_room)
+    detail = (f"{exe.name} /layout {how}: staged {staged} files into {layout} "
+              f"(rc={rc}{'; ' + note if note else ''}; Burn clean rooms created in the user's temp "
+              f"during the run: {len(created)}; there before it: {len(before)})")
+    return delivered, detail
+
+
 def signed_installer_bootstrapper_temp(ws: Path) -> ActionResult:
     """A vendor-signed installer package handled the way users handle it,
     writing into OS temp without installing anything:
@@ -823,7 +1036,13 @@ def signed_installer_bootstrapper_temp(ws: Path) -> ActionResult:
       workspace, where a user names Downloads or a share: writing it into
       temp was the lab's choice, not a user's, and a signed bundle dropping
       payload into temp is also what a trojaned installer does, so the
-      detector keeps that HIGH by decision (FP-WIN-43, 2026-11-05).
+      detector keeps that HIGH by decision (FP-WIN-43, 2026-11-05). The
+      bundle runs as this process does: elevated on the hosted CI runner,
+      where it keeps its clean room in the SYSTEM temp, and without elevation
+      on a lab a user started, where the clean room and the working folder
+      are in the user's temp. The per-user shape on an elevated lab is a case
+      of its own (`signed_installer_per_user_temp`), so that a run of it that
+      does not deliver leaves this case's result standing.
     - macOS: the python.org `.pkg` (the same signer) expanded into temp by
       the platform's `pkgutil --expand-full`, a platform tool staging a
       signed package's payload.
@@ -840,14 +1059,10 @@ def signed_installer_bootstrapper_temp(ws: Path) -> ActionResult:
             exe = run_tree / f"python-{PYTHON_RELEASE}-amd64.exe"
             if not _download(PYTHON_WIN_INSTALLER, exe):
                 return False, "could not download the python.org installer"
-            layout = ws / "installer-layout"
-            try:
-                rc = run_cmd([str(exe), "/quiet", "/layout", str(layout)], run_tree, None, 900)
-                staged = sum(1 for p in layout.rglob("*") if p.is_file()) if layout.is_dir() else 0
-            finally:
-                _rm(layout)
-            return (rc == 0 and staged > 0,
-                    f"{exe.name} /layout staged {staged} files into {layout} (rc={rc})")
+            # As this process runs: elevated on the hosted CI runner, without
+            # elevation on the dogfood host's drive.
+            return _run_burn_bundle(exe, run_tree, ws / "installer-layout",
+                                    standard_user=False, needs_clean_room=False)
         if platform.system() == "Darwin":
             pkg = run_tree / f"python-{PYTHON_RELEASE}-macos11.pkg"
             if not _download(PYTHON_MAC_PKG, pkg):
@@ -873,6 +1088,37 @@ def signed_installer_bootstrapper_temp(ws: Path) -> ActionResult:
         _rm(run_tree)
 
 
+def signed_installer_per_user_temp(ws: Path) -> ActionResult:
+    """The python.org bootstrapper run per-user on an elevated lab (Windows,
+    FP-WIN-53): as a standard user, a token of the same user without its
+    administrator rights, the way a user runs an installer and the dogfood
+    host's drive runs `signed_installer_bootstrapper_temp`. The bundle then
+    creates its clean room (`%TEMP%\\{GUID}\\.cr`) and its working folder
+    in the user's temp, not in the SYSTEM temp. Delivered only when a clean
+    room appeared in the user's temp during the run.
+
+    A lab without elevation does not run it: there
+    `signed_installer_bootstrapper_temp` already is the per-user run, and a
+    second one would only repeat it."""
+    if not _is_windows():
+        return False, "Windows only: a WiX Burn bundle"
+    if not _windows_is_elevated():
+        return False, ("this lab runs without elevation: direct-signed-installer-bootstrapper-temp "
+                       "already runs the bundle per-user here")
+    root = _temp_root()
+    run_tree = root / str(uuid.uuid4()).upper()
+    OWNED_TREES.append(run_tree.name)
+    run_tree.mkdir(parents=True)
+    try:
+        exe = run_tree / f"python-{PYTHON_RELEASE}-amd64.exe"
+        if not _download(PYTHON_WIN_INSTALLER, exe):
+            return False, "could not download the python.org installer"
+        return _run_burn_bundle(exe, run_tree, ws / "installer-layout-user",
+                                standard_user=True, needs_clean_room=True)
+    finally:
+        _rm(run_tree)
+
+
 ACTIONS: Dict[str, Callable[[Path], ActionResult]] = {
     "build_rust_workspace": build_rust_workspace,
     "build_rust_temp": build_rust_temp,
@@ -890,6 +1136,7 @@ ACTIONS: Dict[str, Callable[[Path], ActionResult]] = {
     "installer_sibling_temp_staging": installer_sibling_temp_staging,
     "script_document_in_temp": script_document_in_temp,
     "signed_installer_bootstrapper_temp": signed_installer_bootstrapper_temp,
+    "signed_installer_per_user_temp": signed_installer_per_user_temp,
 }
 
 

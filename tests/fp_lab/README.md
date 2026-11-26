@@ -438,4 +438,18 @@ groups scenarios into a set that `--scenarios tag:<name>` selects.
   (the bootstrapper's own temp extraction is the shape; a layout into temp
   was the lab's choice, not a user's, and stays HIGH by decision: FP-WIN-43,
   2026-11-05); an installation itself would change the host the lab runs on.
+  On Windows the bootstrapper runs as the lab does: elevated on the hosted
+  runner, which puts the bundle's clean room in the SYSTEM temp, and without
+  elevation on a lab a user started. The per-user shape on an elevated lab is
+  a case of its own, `direct-signed-installer-per-user-temp` (FP-WIN-53): the
+  bootstrapper as a standard user (a token of the same user without its
+  administrator rights, `_run_as_standard_user`), which puts the clean room
+  and the working folder in the user's temp, as on a user's host and on the
+  dogfood host's nightly drive. It is delivered only when a Burn clean room
+  appeared in the user's temp during the run; one left by an earlier run
+  does not count. Kept apart so that a per-user run that does not deliver
+  (SKIP) leaves the elevated case's result standing. A lab without elevation
+  skips it. The hosted lab runs the posture daemon standalone: the app's path
+  (the helper's file monitor, its payload, the app's mirror) is exercised
+  only by a drive on a host that runs the app.
 
