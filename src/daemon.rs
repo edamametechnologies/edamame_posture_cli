@@ -576,6 +576,20 @@ fn attack_pattern_findings_for_gate(
 /// the policy check must not be able to wedge on its own bookkeeping.
 static WITHHELD_SINCE_EPOCH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// The cancellation hook is the CI's own code (its script, `gh`, `curl`):
+/// it runs with the PATH the CI started posture with, found in that PATH,
+/// where posture as root otherwise runs with the system one
+/// (`system_path`). Not root, or on Windows, the inherited PATH is that
+/// PATH already.
+fn with_caller_path(command: &mut std::process::Command) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(path) = crate::system_path::caller_path() {
+        command.env("PATH", path);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = command;
+}
+
 fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
     // Check for custom cancellation script first (most secure - no token passing to daemon)
     // The script is created by the CI action and has access to original environment including tokens
@@ -594,9 +608,10 @@ fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
             cancel_script_path, reason
         );
 
-        let status = std::process::Command::new("bash")
-            .arg(&cancel_script_path)
-            .arg(reason)
+        let mut script = std::process::Command::new("bash");
+        script.arg(&cancel_script_path).arg(reason);
+        with_caller_path(&mut script);
+        let status = script
             .status()
             .map_err(|e| format!("Failed to execute cancellation script: {}", e))?;
 
@@ -646,6 +661,7 @@ fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
 
         let mut cmd = std::process::Command::new("gh");
         cmd.args(["run", "cancel", &run_id, "--repo", &repo]);
+        with_caller_path(&mut cmd);
 
         // Set GH_TOKEN environment variable for gh CLI if we found a token
         if let Some(token) = gh_token {
@@ -684,15 +700,17 @@ fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
             project_id, pipeline_id
         );
 
-        let status = std::process::Command::new("curl")
-            .args([
-                "-s",
-                "-X",
-                "POST",
-                "-H",
-                &format!("PRIVATE-TOKEN: {}", token),
-                &url,
-            ])
+        let mut curl = std::process::Command::new("curl");
+        curl.args([
+            "-s",
+            "-X",
+            "POST",
+            "-H",
+            &format!("PRIVATE-TOKEN: {}", token),
+            &url,
+        ]);
+        with_caller_path(&mut curl);
+        let status = curl
             .status()
             .map_err(|e| format!("Failed to execute 'curl' command: {}", e))?;
 
@@ -919,6 +937,19 @@ const DAEMON_WORKING_DIRECTORY: &str = "/tmp";
 #[cfg(unix)]
 const DAEMON_UMASK: libc::mode_t = 0o027;
 
+/// As root, the launcher and the supervisor run with the system PATH
+/// (`system_path`); the caller's goes to the process they start, for the
+/// cancellation hook only.
+#[cfg(unix)]
+fn pass_caller_path(command: &mut std::process::Command) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(path) = crate::system_path::caller_path() {
+        command.env(crate::system_path::CALLER_PATH_ENV, path);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = command;
+}
+
 /// Detach the daemon from the launcher: spawn the supervisor (see
 /// [`detach`]) and do not wait for it: the launcher exits at once and the
 /// supervisor is reparented.
@@ -937,6 +968,7 @@ fn spawn_daemon_supervisor(pin: &str, daemon_args: &[String]) -> std::io::Result
         // account through ps); always set, so a disconnected start never
         // inherits a caller's EDAMAME_PIN.
         .env("EDAMAME_PIN", pin);
+    pass_caller_path(&mut supervisor);
     detach(&mut supervisor);
     supervisor.spawn().map(|_| ())
 }
@@ -979,6 +1011,7 @@ pub fn run_daemon_supervisor(daemon_args: &[String]) -> ! {
     };
     let mut daemon = std::process::Command::new(exe);
     daemon.arg("background-process").args(daemon_args);
+    pass_caller_path(&mut daemon);
     std::process::exit(supervise(
         std::path::Path::new(DAEMON_PID_FILE),
         &mut daemon,

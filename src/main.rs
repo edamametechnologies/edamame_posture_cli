@@ -4,6 +4,8 @@ mod cli;
 mod daemon;
 mod gate_scope;
 mod service;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod system_path;
 use anyhow::Result;
 use background::*;
 use base::*;
@@ -193,6 +195,12 @@ fn print_completions<G: Generator>(gen: G, cmd: &mut Command) {
 }
 
 fn run() {
+    // As root on Linux and macOS: the system PATH, before anything else runs
+    // (no thread exists yet), so no tool posture starts by name comes from a
+    // directory of the caller's PATH (`system_path`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    system_path::use_system_path_when_root();
+
     let args: Vec<String> = std::env::args().collect();
 
     // The detached supervisor `background-start` spawns (Unix): it runs
