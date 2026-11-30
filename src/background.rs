@@ -2257,6 +2257,39 @@ pub fn background_agentic_status() -> i32 {
     }
 }
 
+/// An engine status as posture prints it: the relief counts (`reliefs`,
+/// core 2.3.4) left out. They stay local to the host, where the operator
+/// reads them with `edamame_cli rpc get_detection_relief_log`; what posture
+/// prints reaches CI job logs and artifacts, which are public for public
+/// repositories.
+fn without_relief_counts(mut status: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = status.as_object_mut() {
+        object.remove("reliefs");
+    }
+    status
+}
+
+/// [`print_json_pretty`] for an engine status, without its relief counts.
+fn print_engine_status_pretty(raw_json: &str, context: &str) -> i32 {
+    let json_value: serde_json::Value = match serde_json::from_str(raw_json) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("Error parsing {} JSON: {}", context, e);
+            return ERROR_CODE_SERVER_ERROR;
+        }
+    };
+    match serde_json::to_string_pretty(&without_relief_counts(json_value)) {
+        Ok(pretty_json) => {
+            println!("{}", pretty_json);
+            0
+        }
+        Err(e) => {
+            eprintln!("Error formatting {} JSON: {}", context, e);
+            ERROR_CODE_SERVER_ERROR
+        }
+    }
+}
+
 fn print_json_pretty(raw_json: &str, context: &str) -> i32 {
     let json_value: serde_json::Value = match serde_json::from_str(raw_json) {
         Ok(value) => value,
@@ -2461,7 +2494,7 @@ pub fn background_divergence_status() -> i32 {
         &EDAMAME_CLIENT_KEY,
         &EDAMAME_TARGET,
     ) {
-        Ok(result) => print_json_pretty(&result, "divergence status"),
+        Ok(result) => print_engine_status_pretty(&result, "divergence status"),
         Err(e) => {
             eprintln!("Error getting divergence status: {}", e);
             ERROR_CODE_SERVER_ERROR
@@ -3343,7 +3376,7 @@ pub fn background_attack_pattern_status(
                 }
             };
 
-            match serde_json::to_string_pretty(&json_value) {
+            match serde_json::to_string_pretty(&without_relief_counts(json_value.clone())) {
                 Ok(pretty_json) => println!("{}", pretty_json),
                 Err(e) => {
                     eprintln!("Error formatting vulnerability detector status JSON: {}", e);
@@ -4905,6 +4938,30 @@ mod whitelist_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine statuses posture prints leave the relief counts out (core
+    /// 2.3.4: they stay local); every other field is printed as before.
+    #[test]
+    fn the_printed_engine_status_leaves_the_relief_counts_out() {
+        let status = serde_json::json!({
+            "running": true,
+            "active_alertable_findings": 2,
+            "reliefs": {
+                "since": "2026-11-30T00:00:00Z",
+                "firings_total": 12,
+                "firings_last_tick": 3,
+                "params_version": "2026-11-28 0123456789abcdef",
+                "counts": [{"relief": "ide_project_config", "effect": "suppress", "check": "sensitive_material_egress", "count": 12}]
+            }
+        });
+        let printed = without_relief_counts(status);
+        assert!(printed.get("reliefs").is_none(), "{printed}");
+        assert_eq!(printed["running"], serde_json::json!(true));
+        assert_eq!(printed["active_alertable_findings"], serde_json::json!(2));
+        // A status without the field (an older daemon) prints unchanged.
+        let older = serde_json::json!({"running": false});
+        assert_eq!(without_relief_counts(older.clone()), older);
+    }
 
     fn todo_result(todo_id: &str) -> TodoResultAPI {
         TodoResultAPI {
