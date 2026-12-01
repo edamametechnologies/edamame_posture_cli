@@ -642,12 +642,30 @@ mod tests {
                 .unwrap()
                 .success()
         };
-        assert!(chmod(&["+a", "everyone allow write"]));
-        assert!(matches!(check(script.clone()), CancelScript::Refused(..)));
-        // An entry without a write right is no reason to refuse.
-        assert!(chmod(&["-N"]));
-        assert!(chmod(&["+a", "everyone allow read"]));
-        assert!(matches!(check(script.clone()), CancelScript::Trusted(_)));
+        // Each right that lets an account change the file, alone.
+        for entry in [
+            "everyone allow write",
+            "group:staff allow append",
+            "user:nobody allow writesecurity",
+            "user:nobody allow chown",
+        ] {
+            assert!(chmod(&["-N"]));
+            assert!(chmod(&["+a", entry]), "{entry}");
+            assert!(
+                matches!(check(script.clone()), CancelScript::Refused(..)),
+                "{entry}"
+            );
+        }
+        // An entry without such a right, or one that denies it, is no
+        // reason to refuse.
+        for entry in ["everyone allow read", "everyone deny write"] {
+            assert!(chmod(&["-N"]));
+            assert!(chmod(&["+a", entry]), "{entry}");
+            assert!(
+                matches!(check(script.clone()), CancelScript::Trusted(_)),
+                "{entry}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
