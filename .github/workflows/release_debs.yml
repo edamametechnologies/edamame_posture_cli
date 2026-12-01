@@ -294,6 +294,19 @@ jobs:
           mkdir -p target/release
           cp target/${{ matrix.target }}/release/edamame_posture target/release/edamame_posture
 
+      # The release binary's debug file to Sentry, for the build that ships:
+      # the binary as cargo built it, with its symbol table (the package
+      # strips its own copy), to edamame-core (posture reports through the
+      # core). Never fails the release; without the token it warns.
+      - name: Upload debug symbols to Sentry
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: ./tools/upload_debug_symbols.sh target/${{ matrix.target }}/release/edamame_posture
+
       # Build application in debug mode for Linux
       - name: Build application in debug mode for Linux
         run: |
