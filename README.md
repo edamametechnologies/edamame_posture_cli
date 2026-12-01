@@ -977,6 +977,7 @@ edamame_posture background-start-disconnected \
 
 **Security Model**: The daemon executes an external cancellation script instead of having direct token access:
 - **Script Location**: `$HOME/cancel_pipeline.sh` (default) or custom path via `EDAMAME_CANCEL_PIPELINE_SCRIPT`
+- **Ownership**: The script runs only when it is a regular file with a single name (no hard link), owned by root (SYSTEM or Administrators on Windows) or by the account that started the daemon, and no other account can write to it. Otherwise the daemon logs why and uses its built-in cancellation
 - **Environment**: Script inherits original CI environment including `GITHUB_TOKEN` or `GITLAB_TOKEN`
 - **Cross-Platform**: Uses bash even on Windows (Git Bash), macOS, and Linux
 - **Auto-Detection**: Script automatically detects GitHub Actions vs GitLab CI and uses appropriate cancellation method
@@ -984,7 +985,7 @@ edamame_posture background-start-disconnected \
 
 **Environment Variables**:
 - `EDAMAME_CANCEL_PIPELINE_SCRIPT`: Path to custom cancellation script (optional)
-  - Default: `$HOME/cancel_pipeline.sh`
+  - Default: `$HOME/cancel_pipeline.sh`; with `HOME` unset there is no default
   - Script receives violation reason as first argument: `$1`
   - Must be executable (`chmod +x`)
   - Should exit 0 on success, non-zero on failure

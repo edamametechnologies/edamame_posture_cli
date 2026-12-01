@@ -591,47 +591,56 @@ fn with_caller_path(command: &mut std::process::Command) {
 }
 
 fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
-    // Check for custom cancellation script first (most secure - no token passing to daemon)
-    // The script is created by the CI action and has access to original environment including tokens
-    let cancel_script_path = if let Ok(custom_path) = env::var("EDAMAME_CANCEL_PIPELINE_SCRIPT") {
-        custom_path
-    } else {
-        // Default to $HOME/cancel_pipeline.sh
-        let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        format!("{}/cancel_pipeline.sh", home)
-    };
+    // The CI's own script first: it carries the CI's environment, tokens
+    // included, so none is passed to the daemon. Posture runs it only when it
+    // is the CI's file (`cancel_script`).
+    match crate::cancel_script::find() {
+        crate::cancel_script::CancelScript::Trusted(script) => {
+            info!(
+                "Using external cancellation script: {} (reason: {})",
+                script.path().display(),
+                reason
+            );
 
-    // Try external script first if it exists
-    if std::path::Path::new(&cancel_script_path).exists() {
-        info!(
-            "Using external cancellation script: {} (reason: {})",
-            cancel_script_path, reason
-        );
+            let mut command = script.command(reason);
+            with_caller_path(&mut command);
+            let status = command
+                .status()
+                .map_err(|e| format!("Failed to execute cancellation script: {}", e))?;
+            drop(script);
 
-        let mut script = std::process::Command::new("bash");
-        script.arg(&cancel_script_path).arg(reason);
-        with_caller_path(&mut script);
-        let status = script
-            .status()
-            .map_err(|e| format!("Failed to execute cancellation script: {}", e))?;
-
-        if status.success() {
-            info!("Pipeline cancelled successfully via script");
-            return Ok(());
-        } else {
-            return Err(format!(
-                "Cancellation script failed (exit code = {:?})",
-                status.code()
-            ));
+            if status.success() {
+                info!("Pipeline cancelled successfully via script");
+                return Ok(());
+            } else {
+                return Err(format!(
+                    "Cancellation script failed (exit code = {:?})",
+                    status.code()
+                ));
+            }
+        }
+        crate::cancel_script::CancelScript::Refused(path, why) => {
+            warn!(
+                "Not running the cancellation script {}: {}; using built-in logic",
+                path.display(),
+                why
+            );
+        }
+        crate::cancel_script::CancelScript::Absent(path) => {
+            info!(
+                "No cancellation script found at {}, using built-in logic",
+                path.display()
+            );
+        }
+        crate::cancel_script::CancelScript::NoPath => {
+            info!(
+                "No cancellation script ({} and HOME are unset), using built-in logic",
+                crate::cancel_script::CANCEL_SCRIPT_ENV
+            );
         }
     }
 
     // Fallback to built-in cancellation logic
-    info!(
-        "No cancellation script found at {}, using built-in logic",
-        cancel_script_path
-    );
-
     if env::var("GITHUB_ACTIONS").is_ok() {
         let run_id = env::var("GITHUB_RUN_ID")
             .map_err(|_| "GITHUB_RUN_ID environment variable not set".to_string())?;

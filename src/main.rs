@@ -1,5 +1,6 @@
 mod background;
 mod base;
+mod cancel_script;
 mod cli;
 mod daemon;
 mod gate_scope;
