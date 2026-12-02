@@ -1582,7 +1582,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.9",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -1848,7 +1848,7 @@ dependencies = [
 [[package]]
 name = "edamame_backend"
 version = "0.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_backend?branch=main#845ccd0df21636eaf2931087c8e3de6306482c93"
+source = "git+https://github.com/edamametechnologies/edamame_backend?branch=main#8fff6c8dbf16d17024654ed00b576ad0d3c6ab5b"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1862,8 +1862,8 @@ dependencies = [
 
 [[package]]
 name = "edamame_core"
-version = "2.3.3"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#4b52099a13c74f339ccacee80b224191cfc1a264"
+version = "2.3.4"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#62e96bfb4a3b5ddd02749101b00398f782d5e034"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1949,8 +1949,8 @@ dependencies = [
 
 [[package]]
 name = "edamame_foundation"
-version = "2.3.3"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#54f60a698a79110a7abe6f82cc5b00676980d81e"
+version = "2.3.4"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#364a34247c1639cf04cf36c4e21180753999504b"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "edamame_posture"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2352,6 +2352,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 
 [[package]]
+name = "findshlibs"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40b9e59cd0f7e0806cca4be089683ecb6434e602038df21fe6bf6711b2f07f64"
+dependencies = [
+ "cc",
+ "lazy_static",
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "fixedbitset"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2370,8 +2382,8 @@ dependencies = [
 
 [[package]]
 name = "flodbadd"
-version = "2.3.3"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#eb4dec576e0b6c86a90a90bd28df8f5af60ccf1d"
+version = "2.3.4"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b3b1f6d5c1b5903fdf7a61f50bd8dbfecc5764b5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2491,9 +2503,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -3445,7 +3457,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -3973,7 +3985,7 @@ dependencies = [
 [[package]]
 name = "l7_ebpf_program"
 version = "0.1.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#eb4dec576e0b6c86a90a90bd28df8f5af60ccf1d"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b3b1f6d5c1b5903fdf7a61f50bd8dbfecc5764b5"
 
 [[package]]
 name = "lazy_static"
@@ -5457,9 +5469,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -6702,9 +6714,24 @@ dependencies = [
  "httpdate",
  "reqwest",
  "rustls",
+ "sentry-backtrace",
  "sentry-core",
+ "sentry-debug-images",
+ "sentry-panic",
+ "sentry-tracing",
  "tokio",
  "ureq",
+]
+
+[[package]]
+name = "sentry-backtrace"
+version = "0.46.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f8784d0a27b5cd4b5f75769ffc84f0b7580e3c35e1af9cd83cb90b612d769cc"
+dependencies = [
+ "backtrace",
+ "regex",
+ "sentry-core",
 ]
 
 [[package]]
@@ -6721,12 +6748,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "sentry-debug-images"
+version = "0.46.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "002561e49ea3a9de316e2efadc40fae553921b8ff41448f02ea85fd135a778d6"
+dependencies = [
+ "findshlibs",
+ "sentry-core",
+]
+
+[[package]]
+name = "sentry-panic"
+version = "0.46.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8906f8be87aea5ac7ef937323fb655d66607427f61007b99b7cb3504dc5a156c"
+dependencies = [
+ "sentry-backtrace",
+ "sentry-core",
+]
+
+[[package]]
 name = "sentry-tracing"
 version = "0.46.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b07eefe04486316c57aba08ab53dd44753c25102d1d3fe05775cc93a13262d9"
 dependencies = [
  "bitflags 2.13.2",
+ "sentry-backtrace",
  "sentry-core",
  "tracing-core",
  "tracing-subscriber",
@@ -7440,10 +7488,11 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#3831e862a6f165d54c2e024f7b9d21731fd15d25"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#266ef020d3d4861b5e75b91c0a48fb1f4af34baf"
 dependencies = [
  "anyhow",
  "chrono",
+ "libc",
  "reqwest",
  "ring",
  "rustls",
@@ -7882,7 +7931,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "undeadlock"
 version = "1.2.0"
-source = "git+https://github.com/edamametechnologies/undeadlock?branch=main#1879f3e1670cbf39246880cfe98cff3c3e2bffb4"
+source = "git+https://github.com/edamametechnologies/undeadlock?branch=main#9bccf1e83f10e6e3771917ddbc8c50422e3f7d3a"
 dependencies = [
  "dashmap 6.2.1",
  "tokio",
@@ -7971,9 +8020,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
