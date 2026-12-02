@@ -441,11 +441,11 @@ groups scenarios into a set that `--scenarios tag:<name>` selects.
   On Windows the bootstrapper runs as the lab does: elevated on the hosted
   runner, which puts the bundle's clean room in the SYSTEM temp, and without
   elevation on a lab a user started. The per-user shape on an elevated lab is
-  a case of its own, `direct-signed-installer-per-user-temp` (FP-WIN-53): the
+  a case of its own, `direct-signed-installer-per-user-temp`: the
   bootstrapper as a standard user (a token of the same user without its
   administrator rights, `_run_as_standard_user`), which puts the clean room
-  and the working folder in the user's temp, as on a user's host and on the
-  dogfood host's nightly drive. It is delivered only when a Burn clean room
+  and the working folder in the user's temp, as on a user's host and on an
+  unelevated host's nightly drive. It is delivered only when a Burn clean room
   appeared in the user's temp during the run; one left by an earlier run
   does not count. Kept apart so that a per-user run that does not deliver
   (SKIP) leaves the elevated case's result standing. A lab without elevation

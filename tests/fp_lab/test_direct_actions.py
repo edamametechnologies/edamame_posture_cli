@@ -2,7 +2,7 @@
 """Tests for tests/fp_lab/direct_actions.py's pure parts: which folders in a
 temp directory are a WiX Burn bundle's clean room, and which of them a run
 created: the fact `direct-signed-installer-per-user-temp` must show to count
-as delivered (FP-WIN-53). Nothing here runs an installer.
+as delivered. Nothing here runs an installer.
 
     python3 -m unittest discover -s tests/fp_lab -p 'test_*.py'
     python3 tests/fp_lab/test_direct_actions.py

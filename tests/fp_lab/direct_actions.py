@@ -987,7 +987,7 @@ def _run_burn_bundle(exe: Path, run_tree: Path, layout: Path, standard_user: boo
     """Run the downloaded bundle with `/quiet /layout <layout>`, watching the
     user's temp for the clean room it creates there. With `needs_clean_room`
     the run is delivered only when a clean room appeared there during the
-    run: otherwise the per-user shape (FP-WIN-53) was not produced."""
+    run: otherwise the per-user shape was not produced."""
     stop = threading.Event()
     temp = _temp_root()
     before = burn_clean_rooms(temp)
@@ -1036,7 +1036,7 @@ def signed_installer_bootstrapper_temp(ws: Path) -> ActionResult:
       workspace, where a user names Downloads or a share: writing it into
       temp was the lab's choice, not a user's, and a signed bundle dropping
       payload into temp is also what a trojaned installer does, so the
-      detector keeps that HIGH by decision (FP-WIN-43, 2026-11-05). The
+      detector keeps that HIGH by decision. The
       bundle runs as this process does: elevated on the hosted CI runner,
       where it keeps its clean room in the SYSTEM temp, and without elevation
       on a lab a user started, where the clean room and the working folder
@@ -1060,7 +1060,7 @@ def signed_installer_bootstrapper_temp(ws: Path) -> ActionResult:
             if not _download(PYTHON_WIN_INSTALLER, exe):
                 return False, "could not download the python.org installer"
             # As this process runs: elevated on the hosted CI runner, without
-            # elevation on the dogfood host's drive.
+            # elevation on a user's host.
             return _run_burn_bundle(exe, run_tree, ws / "installer-layout",
                                     standard_user=False, needs_clean_room=False)
         if platform.system() == "Darwin":
@@ -1089,9 +1089,9 @@ def signed_installer_bootstrapper_temp(ws: Path) -> ActionResult:
 
 
 def signed_installer_per_user_temp(ws: Path) -> ActionResult:
-    """The python.org bootstrapper run per-user on an elevated lab (Windows,
-    FP-WIN-53): as a standard user, a token of the same user without its
-    administrator rights, the way a user runs an installer and the dogfood
+    """The python.org bootstrapper run per-user on an elevated lab
+    (Windows): as a standard user, a token of the same user without its
+    administrator rights, the way a user runs an installer and an unelevated
     host's drive runs `signed_installer_bootstrapper_temp`. The bundle then
     creates its clean room (`%TEMP%\\{GUID}\\.cr`) and its working folder
     in the user's temp, not in the SYSTEM temp. Delivered only when a clean

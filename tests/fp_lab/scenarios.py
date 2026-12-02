@@ -589,11 +589,11 @@ SCENARIOS: List[Scenario] = [
         planes=("attack_pattern",),
         tags=("operators_day",),
         notes="The python.org bootstrapper (a WiX Burn bundle) run the way a user runs an installer "
-        "and the dogfood host's nightly drive runs direct-signed-installer-bootstrapper-temp: without "
+        "and an unelevated host's nightly drive runs direct-signed-installer-bootstrapper-temp: without "
         "elevation, so its clean room (%TEMP%\\{GUID}\\.cr, with a copy of the bundle) and its working "
         "folder (a second {GUID} folder: the engine copy in .be, the bootstrapper application in .ba, "
-        "the package downloads) are in the user's temp, not the SYSTEM temp (FP-WIN-53, which only "
-        "that drive had shown). An elevated lab (the hosted runner) runs the bundle as a standard "
+        "the package downloads) are in the user's temp, not the SYSTEM temp (a shape only such a "
+        "drive had shown). An elevated lab (the hosted runner) runs the bundle as a standard "
         "user, a token of the same user without its administrator rights; the case is delivered only "
         "if a Burn clean room appeared in the user's temp during the run (one left by an earlier "
         "run does not count). A lab without elevation skips it: the other case is already the "
