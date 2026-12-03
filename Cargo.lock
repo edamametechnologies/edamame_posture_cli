@@ -1582,7 +1582,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1863,7 +1863,7 @@ dependencies = [
 [[package]]
 name = "edamame_core"
 version = "2.3.4"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#62e96bfb4a3b5ddd02749101b00398f782d5e034"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#f6e7eb52fff90aed6f85b8aaf89981f7d032a299"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1950,7 +1950,7 @@ dependencies = [
 [[package]]
 name = "edamame_foundation"
 version = "2.3.4"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#364a34247c1639cf04cf36c4e21180753999504b"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#d007f8a09b51503ab3be3e92c6be4869da0b7778"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2383,7 +2383,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.3.4"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b3b1f6d5c1b5903fdf7a61f50bd8dbfecc5764b5"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#433f384a596899a777594e1dcfd8dc706a78536d"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3457,7 +3457,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.58.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -3985,7 +3985,7 @@ dependencies = [
 [[package]]
 name = "l7_ebpf_program"
 version = "0.1.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#b3b1f6d5c1b5903fdf7a61f50bd8dbfecc5764b5"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#433f384a596899a777594e1dcfd8dc706a78536d"
 
 [[package]]
 name = "lazy_static"
@@ -7488,7 +7488,7 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#266ef020d3d4861b5e75b91c0a48fb1f4af34baf"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#87adfbf9fcb37d58f91f4b07d715a3fc3dae9b7d"
 dependencies = [
  "anyhow",
  "chrono",
