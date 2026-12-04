@@ -1863,7 +1863,7 @@ dependencies = [
 [[package]]
 name = "edamame_core"
 version = "2.3.4"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#f6e7eb52fff90aed6f85b8aaf89981f7d032a299"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#7e3716f38dac6063f8c928c67afe1f30f071fc15"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1950,7 +1950,7 @@ dependencies = [
 [[package]]
 name = "edamame_foundation"
 version = "2.3.4"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#d007f8a09b51503ab3be3e92c6be4869da0b7778"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#d64d0ad6eb74d556bfa2a07c626481814f14ded5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2383,7 +2383,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.3.4"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#433f384a596899a777594e1dcfd8dc706a78536d"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#6edc36ff253ea72604b13e6c2e1408952299a773"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3457,7 +3457,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -3985,7 +3985,7 @@ dependencies = [
 [[package]]
 name = "l7_ebpf_program"
 version = "0.1.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#433f384a596899a777594e1dcfd8dc706a78536d"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#6edc36ff253ea72604b13e6c2e1408952299a773"
 
 [[package]]
 name = "lazy_static"
@@ -7488,7 +7488,7 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#87adfbf9fcb37d58f91f4b07d715a3fc3dae9b7d"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#8e1c4e3ec98965483b9c3f4b8ca252465010cacd"
 dependencies = [
  "anyhow",
  "chrono",
