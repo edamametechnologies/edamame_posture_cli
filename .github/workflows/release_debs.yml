@@ -579,6 +579,9 @@ jobs:
       
           dump_vulnerability_findings: true
           exit_on_vulnerability_findings: true
+          # Keep the detector's trace when the gate fails, so a false
+          # positive of these builds can be replayed.
+          dump_attack_pattern_trace: true
       - name: Slack alert on failure
         if: failure()
         uses: slackapi/slack-github-action@v1.26.0
