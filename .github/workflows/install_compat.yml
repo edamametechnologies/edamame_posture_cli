@@ -22,6 +22,11 @@ name: install.sh x released binary
 #   action runs it.
 # - apt-upgrade: an older package with a conf install.sh wrote, upgraded by
 #   this install.sh, with fresh and with stale apt lists.
+# - suites: install.sh's own suites (the service conf, the package repository
+#   block and the places that use it), without root, network or a package
+#   manager. They need no release and no secret, so a pull request that
+#   touches install.sh or its suites gets their verdict before the change can
+#   go live.
 
 on:
   push:
@@ -29,11 +34,13 @@ on:
     paths:
       - 'install.sh'
       - 'linux/**'
+      - 'tests/installer/**'
       - '.github/workflows/install_compat.yml'
   pull_request:
     paths:
       - 'install.sh'
       - 'linux/**'
+      - 'tests/installer/**'
       - '.github/workflows/install_compat.yml'
   schedule:
     - cron: '30 */6 * * *'
@@ -43,6 +50,43 @@ permissions:
   contents: read
 
 jobs:
+  suites:
+    name: install.sh suites (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Syntax
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          sh -n linux/edamame_posture_daemon.sh
+
+      # bash everywhere, dash where the runner has it: install.sh runs under
+      # /bin/sh, which is dash on Debian and Ubuntu.
+      - name: Service conf, repository block and call sites
+        run: |
+          set -euo pipefail
+          shells="bash"
+          if command -v dash >/dev/null 2>&1; then
+            shells="bash dash"
+          fi
+          for shell in $shells; do
+            for suite in install_conf_test.sh install_repo_test.sh install_callsite_test.sh install_repo_faults_test.sh install_repo_apt_check_test.sh install_repo_signature_test.sh; do
+              echo "::group::$suite ($shell)"
+              "$shell" "tests/installer/$suite"
+              echo "::endgroup::"
+            done
+          done
+
   compat:
     name: install.sh x latest release (${{ matrix.os }}, ${{ matrix.method }}, PIN via ${{ matrix.pin_source }})
     runs-on: ${{ matrix.os }}
@@ -319,8 +363,15 @@ jobs:
             # source with no update after it.
             sudo apt-get update -qq
           fi
-          wget -q -O - https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/edamame.gpg
+          # The repository signing key, as the README says: downloaded, its
+          # fingerprint checked, then installed.
+          wget -q -O "$RUNNER_TEMP/edamame.key" https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key
+          fingerprint=$(gpg --show-keys --with-colons "$RUNNER_TEMP/edamame.key" | awk -F: '$1 == "fpr" { print $10; exit }')
+          if [ "$fingerprint" != "D1C58B47675E486792DAFBAE42A2002B57F1A203" ]; then
+            echo "::error::the repository key has the fingerprint '$fingerprint', not the documented one"
+            exit 1
+          fi
+          gpg --dearmor < "$RUNNER_TEMP/edamame.key" | sudo tee /usr/share/keyrings/edamame.gpg > /dev/null
           echo "deb [arch=amd64 signed-by=/usr/share/keyrings/edamame.gpg] https://edamame.s3.eu-west-1.amazonaws.com/repo stable main" \
             | sudo tee /etc/apt/sources.list.d/edamame.list > /dev/null
           if [ "$LISTS" = "fresh" ]; then

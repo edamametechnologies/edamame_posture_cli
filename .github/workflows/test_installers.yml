@@ -18,6 +18,11 @@ on:
         type: boolean
         default: false
 
+# No job writes with the workflow's token: the jobs check out the repository
+# and download what is public.
+permissions:
+  contents: read
+
 # Auto cancel previous runs if they were not completed.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -34,7 +39,7 @@ jobs:
   install-sh-conf:
     name: install.sh service conf (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +59,114 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: dash tests/installer/install_conf_test.sh
+      # The package repository setup: install.sh writes the signing keys it
+      # carries, never replaces a key or an entry it did not write, and a
+      # failure leaves nothing that would make the host's package manager
+      # fail. With the conf suite above, the step runs the suite files
+      # install_compat.yml runs on a pull request: the repository block, the
+      # places that call it, its fault cases, the cases for a list apt has the
+      # last word on, and the reader of the published signatures on signatures
+      # made for the test. bash everywhere, dash where the runner has it.
+      - name: Repository block and call sites
+        shell: bash
+        run: |
+          set -euo pipefail
+          shells="bash"
+          if command -v dash >/dev/null 2>&1; then
+            shells="bash dash"
+          fi
+          for shell in $shells; do
+            for suite in install_repo_test.sh install_callsite_test.sh install_repo_faults_test.sh install_repo_apt_check_test.sh install_repo_signature_test.sh; do
+              echo "::group::$suite ($shell)"
+              "$shell" "tests/installer/$suite"
+              echo "::endgroup::"
+            done
+          done
+
+  # What the commit cannot tell: the keys the repositories serve today, and
+  # the other installer's copy of the repository block. Both are read here, on
+  # the schedule; no push and no pull request runs this workflow.
+  install-sh-published:
+    name: install.sh keys and repository block against what is published
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # The block between the two marker lines of install.sh is the same text
+      # in the edamame_cli installer. A difference fails this job on the
+      # schedule, which is how it is reported; in a release run
+      # (release_context) it is a warning and holds nothing.
+      - name: The repository block is the one the edamame_cli installer carries
+        shell: bash
+        env:
+          OTHER_INSTALL_SH: https://raw.githubusercontent.com/edamametechnologies/edamame_cli/HEAD/install.sh
+          RELEASE_CONTEXT: ${{ inputs.release_context }}
+        run: |
+          set -euo pipefail
+          report() {
+            if [ "$RELEASE_CONTEXT" = "true" ]; then
+              echo "::warning::$1"
+              exit 0
+            fi
+            echo "::error::$1"
+            exit 1
+          }
+          # A plain download URL: it needs no token.
+          if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 \
+              -o "$RUNNER_TEMP/install.other.sh" "$OTHER_INSTALL_SH"; then
+            report "could not fetch $OTHER_INSTALL_SH: the repository blocks were not compared"
+          fi
+          if ! bash tests/installer/install_repo_drift_test.sh "$RUNNER_TEMP/install.other.sh"; then
+            report "the repository block of install.sh differs from the one in $OTHER_INSTALL_SH"
+          fi
+      # install.sh writes the keys from its own text: a key published without
+      # a matching installer would leave new hosts with a repository their
+      # package manager refuses. The served APT key through `gpg --dearmor`
+      # must be the embedded keyring, InRelease must be signed by it, and the
+      # served APK key must be the embedded key file.
+      #
+      # A key or a signature that does not match is an error in every run.
+      # What could not be verified (a file that could not be fetched, a tool
+      # that could not be installed) is an error on the schedule, which is
+      # how it is reported, and a warning in a release run (release_context),
+      # which it must not hold.
+      - name: The published signing keys are the ones install.sh carries
+        if: ${{ always() }}
+        shell: bash
+        env:
+          RELEASE_CONTEXT: ${{ inputs.release_context }}
+        run: |
+          set -uo pipefail
+          not_verified() {
+            if [ "$RELEASE_CONTEXT" = "true" ]; then
+              echo "::warning::$1"
+              exit 0
+            fi
+            echo "::error::$1"
+            exit 1
+          }
+          for tool in gpg gpgv; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              sudo apt-get update -qq || true
+              sudo apt-get install -y -qq gnupg gpgv ||
+                not_verified "gpg and gpgv could not be installed: the published signing keys were not compared with the ones install.sh carries"
+              break
+            fi
+          done
+          status=0
+          bash tests/installer/install_repo_published_test.sh || status=$?
+          case "$status" in
+            0) ;;
+            1)
+              echo "::error::a published signing key or signature does not match what install.sh carries"
+              exit 1
+              ;;
+            2) not_verified "the published signing keys could not all be fetched: not compared with the ones install.sh carries" ;;
+            *)
+              echo "::error::the check of the published signing keys ended with status $status"
+              exit 1
+              ;;
+          esac
 
   linux-apt:
     name: Ubuntu (APT package)
@@ -214,8 +327,15 @@ jobs:
         run: |
           set -euo pipefail
           source /tmp/apt_helpers.sh
-          curl -sL https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key | \
-            sudo gpg --dearmor -o /usr/share/keyrings/edamame.gpg
+          # The repository signing key, as the README says: downloaded, its
+          # fingerprint checked, then installed.
+          curl -fsSL -o "$RUNNER_TEMP/edamame.key" https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key
+          fingerprint=$(gpg --show-keys --with-colons "$RUNNER_TEMP/edamame.key" | awk -F: '$1 == "fpr" { print $10; exit }')
+          if [ "$fingerprint" != "D1C58B47675E486792DAFBAE42A2002B57F1A203" ]; then
+            echo "::error::the repository key has the fingerprint '$fingerprint', not the documented one"
+            exit 1
+          fi
+          gpg --dearmor < "$RUNNER_TEMP/edamame.key" | sudo tee /usr/share/keyrings/edamame.gpg >/dev/null
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/edamame.gpg] https://edamame.s3.eu-west-1.amazonaws.com/repo stable main" | \
             sudo tee /etc/apt/sources.list.d/edamame.list >/dev/null
           wait_for_apt_locks
@@ -267,9 +387,12 @@ jobs:
         id: install
         run: |
           set -euo pipefail
-          ARCH="$(uname -m)"
           REPO_URL="https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main"
-          wget -q -O /etc/apk/keys/edamame.rsa.pub "${REPO_URL}/${ARCH}/edamame.rsa.pub" || true
+          # The repository signing key, as the README says: downloaded,
+          # checked against its SHA-256, then installed.
+          wget -q -O /tmp/edamame.rsa.pub "${REPO_URL}/$(apk --print-arch)/edamame.rsa.pub"
+          echo "32bb30b9b83d56a84d65155c7e04095da4a554ec451627dcdd789ac4ede89d7c  /tmp/edamame.rsa.pub" | sha256sum -c -
+          cp /tmp/edamame.rsa.pub /etc/apk/keys/edamame.rsa.pub
           echo "${REPO_URL}" >> /etc/apk/repositories
           apk --wait 300 update
           apk --wait 300 add --no-cache edamame-posture || { echo "apk install failed"; exit 1; }
@@ -654,7 +777,7 @@ jobs:
 
   notify:
     name: Slack alert
-    needs: [install-sh-conf, linux-apt, linux-apk, linux-binary, macos-brew, windows-choco, macos-pkg, github-release]
+    needs: [install-sh-conf, install-sh-published, linux-apt, linux-apk, linux-binary, macos-brew, windows-choco, macos-pkg, github-release]
     if: always() && github.event_name != 'pull_request'
     uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
     with:
