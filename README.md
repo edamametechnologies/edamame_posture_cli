@@ -1486,9 +1486,14 @@ Services installed via this script are automatically started and enabled for boo
 > **Raspberry Pi Users**: EDAMAME Posture fully supports Raspberry Pi OS (formerly Raspbian) on all Raspberry Pi models. Use the APT repository method below or the quick install script.
 The easiest way to install on Debian-based distributions is via our APT repository (this ensures you get updates automatically):
 
-1. **Add the EDAMAME GPG Key**: Download and add the repository signing key:
+1. **Add the EDAMAME GPG Key**: Download the repository signing key and display its fingerprint:
    ```bash
-   wget -O - https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key | sudo gpg --dearmor -o /usr/share/keyrings/edamame.gpg
+   wget -O edamame.key https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key
+   gpg --show-keys --with-fingerprint edamame.key
+   ```
+   The fingerprint must be `D1C5 8B47 675E 4867 92DA  FBAE 42A2 002B 57F1 A203`. Do not continue if it is different. Then install the key:
+   ```bash
+   gpg --dearmor < edamame.key | sudo tee /usr/share/keyrings/edamame.gpg > /dev/null
    ```
 
 2. **Add the Repository**: Add EDAMAME's APT repository to your sources list:
@@ -1530,16 +1535,20 @@ The easiest way to install on Debian-based distributions is via our APT reposito
 #### Alpine APK Repository Method
 For Alpine Linux users, install via the APK repository:
 
-1. **Add the EDAMAME Repository**: Add EDAMAME's APK repository and import the signing key:
+1. **Add the EDAMAME Repository**: Import the signing key, checked against its SHA-256, and add EDAMAME's APK repository:
    ```bash
-   # Import the public key
-   wget -O /tmp/edamame.rsa.pub https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/x86_64/edamame.rsa.pub
-   sudo cp /tmp/edamame.rsa.pub /etc/apk/keys/
-   
-   # Add the repository
-   echo "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main" | sudo tee -a /etc/apk/repositories
+   # One command: each step runs only if the one before it succeeded, so a public
+   # key whose SHA-256 is not the expected one stops it before the key is installed
+   # and before the repository is added. The repository line is added only when
+   # /etc/apk/repositories does not hold it yet: running the command again adds
+   # nothing.
+   wget -O edamame.rsa.pub "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main/$(apk --print-arch)/edamame.rsa.pub" &&
+       echo "32bb30b9b83d56a84d65155c7e04095da4a554ec451627dcdd789ac4ede89d7c  edamame.rsa.pub" | sha256sum -c - &&
+       sudo cp edamame.rsa.pub /etc/apk/keys/ &&
+       { grep -qxF "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main" /etc/apk/repositories ||
+           echo "https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main" | sudo tee -a /etc/apk/repositories; }
    ```
-   Note: Replace `x86_64` with your system architecture if needed (e.g., `aarch64`).
+   Do not continue to the next step if the key is reported as not matching: nothing was installed or added.
 
 2. **Install EDAMAME Posture**:
    ```bash
