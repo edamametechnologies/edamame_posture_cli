@@ -8,6 +8,11 @@
 # state of the list, the key file and the status. The file is the same in the
 # edamame_posture and edamame_cli repositories.
 #
+# Every case runs twice: once as the installer runs as root ($SUDO empty),
+# once as it runs for another account, through a stand-in for sudo that lets
+# one privileged command run at a time (ONE_AT_A_TIME_SUDO). A case in which
+# two privileged commands were alive at once fails.
+#
 #   bash tests/installer/install_repo_test.sh
 #   dash tests/installer/install_repo_test.sh
 #
@@ -27,9 +32,28 @@ END_MARK='# <<< EDAMAME package repositories (APT, APK) <<<'
 PASS=0
 FAIL=0
 SKIP=0
-ok() { PASS=$((PASS + 1)); printf 'ok   - %s\n' "$1"; }
-not_ok() { FAIL=$((FAIL + 1)); printf 'FAIL - %s\n' "$1"; }
-skip() { SKIP=$((SKIP + 1)); printf 'skip - %s\n' "$1"; }
+# PASS_LABEL names the second run of the cases. An assertion that comes after
+# two privileged commands were alive at once fails, and names them
+# (ONE_AT_A_TIME_SUDO).
+PASS_LABEL=""
+ok() {
+    if [ -n "${SUDO_OVERLAPS:-}" ] && [ -s "$SUDO_OVERLAPS" ]; then
+        not_ok "$1"
+        return
+    fi
+    PASS=$((PASS + 1))
+    printf 'ok   - %s%s\n' "$PASS_LABEL" "$1"
+}
+not_ok() {
+    FAIL=$((FAIL + 1))
+    if [ -n "${SUDO_OVERLAPS:-}" ] && [ -s "$SUDO_OVERLAPS" ]; then
+        printf 'FAIL - %s%s (two privileged commands were alive at once: %s)\n' "$PASS_LABEL" "$1" "$(tr '\n' ';' < "$SUDO_OVERLAPS")"
+        : > "$SUDO_OVERLAPS"
+        return
+    fi
+    printf 'FAIL - %s%s\n' "$PASS_LABEL" "$1"
+}
+skip() { SKIP=$((SKIP + 1)); printf 'skip - %s%s\n' "$PASS_LABEL" "$1"; }
 assert_eq() {
     if [ "$2" = "$3" ]; then ok "$1"; else not_ok "$1 (expected [$3], got [$2])"; fi
 }
@@ -260,6 +284,93 @@ done
 exec "$@"
 STAND_IN
 chmod +x "$LOGGING_SUDO" "$SHORT_TEE_SUDO" "$NO_MV_SUDO" "$NO_CHMOD_SUDO" "$NO_APPEND_SUDO" "$BAD_MV_SUDO" "$TORN_SUDO" "$TORN_NO_CUT_SUDO" "$NO_CUT_SUDO" "$FAILED_APPEND_SUDO" "$FAILED_APPEND_NO_CUT_SUDO" "$PRIV_SUDO"
+# One privileged command at a time. A terminal answers one password prompt at
+# a time: two sudo processes that ask at once share it, and the run can stop
+# there or show the password typed. ONE_AT_A_TIME_SUDO, a stand-in for $SUDO,
+# holds the directory $SUDO_HELD while its command runs. A call that finds it
+# held runs all the same and logs its command, and the one it found, in
+# $SUDO_OVERLAPS: the next assertion fails (ok, not_ok). It takes its own
+# tools from the system directories and runs the command with the search path
+# of the case. With $SUDO_WAIT set it waits that many seconds before the
+# command, as sudo does while it asks for a password: a command started beside
+# it is then caught, whatever the order the system runs the two in. Every call
+# is counted in $SUDO_CALLS.
+ONE_AT_A_TIME_SUDO="$WORK/one_at_a_time_sudo"
+SUDO_HELD="$WORK/sudo_held"
+SUDO_OVERLAPS="$WORK/sudo_overlaps"
+SUDO_CALLS="$WORK/sudo_calls_counted"
+SUDO_WAIT=""
+export SUDO_HELD SUDO_OVERLAPS SUDO_CALLS SUDO_WAIT
+cat > "$ONE_AT_A_TIME_SUDO" <<'STAND_IN'
+#!/bin/sh
+_case_path="$PATH"
+PATH="/usr/bin:/bin:$PATH"
+printf '%s\n' "$1" >> "$SUDO_CALLS"
+if ! mkdir "$SUDO_HELD" 2>/dev/null; then
+    printf '%s (beside %s)\n' "$*" "$(cat "$SUDO_HELD/command" 2>/dev/null)" >> "$SUDO_OVERLAPS"
+    PATH="$_case_path"
+    exec "$@"
+fi
+printf '%s\n' "$*" > "$SUDO_HELD/command"
+if [ -n "$SUDO_WAIT" ]; then
+    sleep "$SUDO_WAIT"
+fi
+PATH="$_case_path"
+"$@"
+_status=$?
+PATH="/usr/bin:/bin:$PATH"
+rm -r -f "$SUDO_HELD"
+exit "$_status"
+STAND_IN
+chmod +x "$ONE_AT_A_TIME_SUDO"
+: > "$SUDO_OVERLAPS"
+# The stand-in itself: a command started while another one runs is logged, a
+# command that runs alone is not, and the directory is released. The first
+# command runs until the file $WORK/sudo_release exists: the second one starts
+# beside it however slow the host is.
+cat > "$WORK/hold_until_released" <<'HOLD'
+#!/bin/sh
+_n=0
+while [ ! -e "$1" ] && [ "$_n" -lt 600 ]; do
+    sleep 0.1
+    _n=$((_n + 1))
+done
+HOLD
+chmod +x "$WORK/hold_until_released"
+"$ONE_AT_A_TIME_SUDO" "$WORK/hold_until_released" "$WORK/sudo_release" &
+_holder=$!
+_n=0
+while [ ! -s "$SUDO_HELD/command" ] && [ "$_n" -lt 600 ]; do
+    sleep 0.1
+    _n=$((_n + 1))
+done
+"$ONE_AT_A_TIME_SUDO" true
+: > "$WORK/sudo_release"
+wait "$_holder"
+_beside="$(cat "$SUDO_OVERLAPS")"
+: > "$SUDO_OVERLAPS"
+"$ONE_AT_A_TIME_SUDO" true
+_alone="$(cat "$SUDO_OVERLAPS")"
+: > "$SUDO_OVERLAPS"
+assert_eq "the stand-in for sudo logs a command started while another one runs, and not one that runs alone" \
+    "$_beside|$_alone|$(ls -d "$SUDO_HELD" 2>/dev/null)" "true (beside $WORK/hold_until_released $WORK/sudo_release)||"
+: > "$SUDO_CALLS"
+# Every stand-in for $SUDO above runs its command through this one.
+LOGGING_SUDO="$ONE_AT_A_TIME_SUDO $LOGGING_SUDO"
+SHORT_TEE_SUDO="$ONE_AT_A_TIME_SUDO $SHORT_TEE_SUDO"
+NO_MV_SUDO="$ONE_AT_A_TIME_SUDO $NO_MV_SUDO"
+NO_CHMOD_SUDO="$ONE_AT_A_TIME_SUDO $NO_CHMOD_SUDO"
+NO_CUT_SUDO="$ONE_AT_A_TIME_SUDO $NO_CUT_SUDO"
+NO_APPEND_SUDO="$ONE_AT_A_TIME_SUDO $NO_APPEND_SUDO"
+BAD_MV_SUDO="$ONE_AT_A_TIME_SUDO $BAD_MV_SUDO"
+TORN_SUDO="$ONE_AT_A_TIME_SUDO $TORN_SUDO"
+TORN_NO_CUT_SUDO="$ONE_AT_A_TIME_SUDO $TORN_NO_CUT_SUDO"
+FAILED_APPEND_SUDO="$ONE_AT_A_TIME_SUDO $FAILED_APPEND_SUDO"
+FAILED_APPEND_NO_CUT_SUDO="$ONE_AT_A_TIME_SUDO $FAILED_APPEND_NO_CUT_SUDO"
+PRIV_SUDO="$ONE_AT_A_TIME_SUDO $PRIV_SUDO"
+# The $SUDO of a case: empty in the first run of the cases, ONE_AT_A_TIME_SUDO
+# in the second (run_cases).
+SUITE_SUDO=""
 # A search path where wc fails, for a file whose size cannot be read.
 mkdir -p "$WORK/failing_wc"
 printf '#!/bin/sh\nexit 1\n' > "$WORK/failing_wc/wc"
@@ -302,7 +413,7 @@ reset_case() {
     EDAMAME_APK_WARNED="false"
     EDAMAME_APT_REPO_CHANGED="unset"
     PATH="$BASE_PATH"
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     TMPDIR="$WORK/tmp"
     : > "$SUDO_LOG"
     : > "$APT_CHECK_LOG"
@@ -403,6 +514,13 @@ apt_checks() { wc -l < "$APT_CHECK_LOG" | tr -d ' '; }
 apk_arch_questions() { wc -l < "$APK_ARCH_LOG" | tr -d ' '; }
 entries_in() { find "$1" -mindepth 1 | wc -l | tr -d ' '; }
 
+# --- The cases, run twice ----------------------------------------------------
+# Sections 1 to 8 run first with $SUDO empty, as the installer runs as root,
+# then with ONE_AT_A_TIME_SUDO as $SUDO, as it runs for another account (the
+# calls after section 8). A case that gives $SUDO a stand-in of its own sets
+# it back to SUITE_SUDO.
+run_cases() {
+
 # --- 1. the embedded keys ----------------------------------------------------
 assert_eq "apt: the embedded keyring has the pinned SHA-256" "$(edamame_apt_keyring_bytes | sha256sum | cut -d' ' -f1)" "$APT_PIN"
 assert_eq "apt: the pin is a SHA-256" "$(printf '%s\n' "$APT_PIN" | grep -c -x '[0-9a-f]\{64\}')" "1"
@@ -411,7 +529,7 @@ assert_eq "apt: the pin is a SHA-256" "$(printf '%s\n' "$APT_PIN" | grep -c -x '
 assert_eq "apt: the embedded keyring is the fixture key, decoded" \
     "$(sed -e '1,/^$/d' -e '/^=/,$d' -e '/^-----END/,$d' "$APT_FIXTURE" | base64 -d | sha256sum | cut -d' ' -f1)" "$APT_PIN"
 if [ -n "$REAL_GPG" ]; then
-    mkdir -m 700 "$WORK/gpg_home"
+    [ -d "$WORK/gpg_home" ] || mkdir -m 700 "$WORK/gpg_home"
     assert_eq "apt: the embedded keyring is what gpg --dearmor gives for the fixture key" \
         "$("$REAL_GPG" --homedir "$WORK/gpg_home" --batch --no-tty --dearmor < "$APT_FIXTURE" 2>/dev/null | sha256sum | cut -d' ' -f1)" "$APT_PIN"
     assert_eq "apt: gpg reads one primary key in the embedded keyring, the repository's" \
@@ -491,7 +609,7 @@ if [ "$(id -u)" -ne 0 ]; then
     assert_eq "state: a file this account cannot read, no privileges" "$(key_state)" "unread"
     SUDO="$LOGGING_SUDO"
     assert_eq "state: a file this account cannot read, privileges that cannot either" "$(key_state)" "unread"
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     chmod 644 "$EDAMAME_APT_KEYRING"
 else
     skip "state: unreadable files (runs as root: every file is readable)"
@@ -1024,7 +1142,7 @@ assert_eq "commented list: apt is asked once, with the entry added" "$(apt_check
 reset_case
 SUDO="$LOGGING_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "fresh: apt is asked with privileges" \
     "$(grep -c -x -F "apt-get update -o Dir::Etc::sourcelist=$EDAMAME_APT_LIST -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0" "$SUDO_LOG")" "1"
 # apt refuses the repository (a status other than 0, as when the keyring
@@ -1131,7 +1249,7 @@ APT_CHECK_RC=100
 export APT_CHECK_RC
 SUDO="$NO_CUT_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "apt refuses the list and the entry cannot be taken out: fallback status, one warning" "$RC:$(warn_count)" "1:1"
 assert_eq "apt refuses the list and the entry cannot be taken out: the warning says so, with the status and the error" \
     "$(grep 'WARN' "$OUT")" "[WARN] EDAMAME APT repository: apt-get update failed on it (status 100: $APT_SAID), and its entry could not be taken out of $EDAMAME_APT_LIST"
@@ -1211,7 +1329,7 @@ done
 reset_case
 SUDO="$LOGGING_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "apt accepts the list, asked with privileges, session locale $_locale: apt was asked in the C locale, the session keeps its own" \
     "$RC:$(cat "$APT_CHECK_LOCALE"):$LC_ALL" "0:C:$_locale"
 # Without LC_ALL in the environment of the session, apt still gets it, and
@@ -1347,7 +1465,7 @@ for _sudo in "$SHORT_TEE_SUDO" "$NO_MV_SUDO" "$NO_CHMOD_SUDO"; do
         BEFORE="$(snapshot)"
         SUDO="$_sudo"
         run_setup
-        SUDO=""
+        SUDO="$SUITE_SUDO"
         assert_eq "write broken by ${_sudo##*/}, $_host: fallback status, one warning" "$RC:$(warn_count)" "1:1"
         assert_untouched "write broken by ${_sudo##*/}, $_host: nothing in place, nothing left" "$BEFORE"
     done
@@ -1357,7 +1475,7 @@ done
 reset_case
 SUDO="$BAD_MV_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "keyring that is not the embedded one after the rename: fallback status, one warning" "$RC:$(warn_count)" "1:1"
 assert_absent "keyring that is not the embedded one after the rename: no list" "$EDAMAME_APT_LIST"
 # The keyring of an earlier installer survives a write that goes wrong.
@@ -1368,7 +1486,7 @@ EDAMAME_APT_KEYRING_PREVIOUS_SHA256="$OLD_RING_SUM"
 BEFORE="$(snapshot)"
 SUDO="$SHORT_TEE_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "our list, earlier keyring, short write: left to apt, one warning" "$RC:$(warn_count)" "0:1"
 assert_untouched "our list, earlier keyring, short write: the keyring is as it was" "$BEFORE"
 # A keyring that cannot be made readable stays as it is.
@@ -1378,7 +1496,7 @@ chmod 600 "$EDAMAME_APT_KEYRING"
 BEFORE="$(snapshot)"
 SUDO="$NO_CHMOD_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "our list, keyring 0600 that cannot be changed: left to apt, one warning" "$RC:$(warn_count)" "0:1"
 assert_untouched "our list, keyring 0600 that cannot be changed: untouched" "$BEFORE"
 # The list cannot be written: the keyring this run created goes, one that was
@@ -1390,7 +1508,7 @@ for _keyring in missing good; do
     BEFORE="$(snapshot)"
     SUDO="$NO_APPEND_SUDO"
     run_setup
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     assert_eq "list not written, keyring $_keyring before: fallback status, one warning" "$RC:$(warn_count)" "1:1"
     assert_untouched "list not written, keyring $_keyring before: the host is as it was" "$BEFORE"
 done
@@ -1405,7 +1523,7 @@ for _keyring in empty earlier; do
     printf '# a comment\n' > "$EDAMAME_APT_LIST"
     SUDO="$NO_APPEND_SUDO"
     run_setup
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     assert_eq "list not written, $_keyring keyring before: fallback status, one warning" "$RC:$(warn_count)" "1:1"
     assert_keyring_good "list not written, $_keyring keyring before: the keyring file is not removed"
     assert_eq "list not written, $_keyring keyring before: the list is as it was" "$(cat "$EDAMAME_APT_LIST")" "# a comment"
@@ -1419,7 +1537,7 @@ if edamame_repo_add_line "$EDAMAME_APT_LIST" "$OUR_ENTRY" > "$OUT" 2>&1; then
 else
     ok "new list that cannot be renamed into place: fails"
 fi
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_untouched "new list that cannot be renamed into place: nothing left" "$BEFORE"
 # An append that stops half way: the list is cut back, in place, to what it
 # held. The keyring this run created goes, one that was there stays.
@@ -1432,7 +1550,7 @@ for _keyring in missing good; do
     _inode="$(ls -di "$EDAMAME_APT_LIST")"
     SUDO="$TORN_SUDO"
     run_setup
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     assert_eq "append cut short, keyring $_keyring before: fallback status, one warning" "$RC:$(warn_count)" "1:1"
     assert_eq "append cut short, keyring $_keyring before: the warning names the list and no incomplete line" \
         "$(grep -c -F "could not write $EDAMAME_APT_LIST" "$OUT"):$(grep -c 'incomplete' "$OUT")" "1:0"
@@ -1458,7 +1576,7 @@ cp "$EDAMAME_APT_LIST" "$WORK/list_before"
 _inode="$(ls -di "$EDAMAME_APT_LIST")"
 SUDO="$FAILED_APPEND_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "append reported as failed, the line in the list: fallback status, one warning, apt is not asked" "$RC:$(warn_count):$(apt_checks)" "1:1:0"
 if cmp -s "$EDAMAME_APT_LIST" "$WORK/list_before"; then
     ok "append reported as failed, the line in the list: the list holds what it held"
@@ -1488,7 +1606,7 @@ printf '%s' "$COMMENTED" > "$EDAMAME_APT_LIST"
 cp "$EDAMAME_APT_LIST" "$WORK/list_before"
 SUDO="$TORN_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 if cmp -s "$EDAMAME_APT_LIST" "$WORK/list_before"; then
     ok "append cut short, list without a final newline: the list holds what it held"
 else
@@ -1500,7 +1618,7 @@ printf '%s\n' "$COMMENTED" > "$ROOT/etc/apt/edamame.real"
 ln -s "$ROOT/etc/apt/edamame.real" "$EDAMAME_APT_LIST"
 SUDO="$TORN_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 if [ -L "$EDAMAME_APT_LIST" ] && [ "$(cat "$ROOT/etc/apt/edamame.real")" = "$COMMENTED" ]; then
     ok "append cut short behind a symbolic link: the link stays and its target holds what it held"
 else
@@ -1511,7 +1629,7 @@ good_keyring
 ln -s "$ROOT/etc/apt/edamame.real" "$EDAMAME_APT_LIST"
 SUDO="$TORN_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 if [ "$RC" = "1" ] && [ -L "$EDAMAME_APT_LIST" ] && [ ! -s "$ROOT/etc/apt/edamame.real" ]; then
     ok "append cut short behind a link that led nowhere: fallback status, the link stays and its target holds nothing"
 else
@@ -1523,7 +1641,7 @@ good_keyring
 : > "$EDAMAME_APT_LIST"
 SUDO="$TORN_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "append cut short, empty list: fallback status, the list is empty again" "$RC:$(wc -c < "$EDAMAME_APT_LIST" | tr -d ' ')" "1:0"
 # A host where the list cannot be cut back: the one warning says what is left.
 reset_case
@@ -1531,7 +1649,7 @@ good_keyring
 printf '%s\n' "$COMMENTED" > "$EDAMAME_APT_LIST"
 SUDO="$TORN_NO_CUT_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "append cut short, the list cannot be cut back: fallback status, one warning" "$RC:$(warn_count)" "1:1"
 assert_eq "append cut short, the list cannot be cut back: the warning says an incomplete line may be left" \
     "$(grep -c -F "could not write $EDAMAME_APT_LIST, which may now hold an incomplete line" "$OUT")" "1"
@@ -1543,7 +1661,7 @@ reset_case
 printf '%s\n' "$COMMENTED" > "$EDAMAME_APT_LIST"
 SUDO="$FAILED_APPEND_NO_CUT_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "append reported as failed, the whole entry in a list that cannot be cut back: fallback status, one warning, apt is not asked" \
     "$RC:$(warn_count):$(apt_checks)" "1:1:0"
 assert_eq "append reported as failed, the whole entry in a list that cannot be cut back: the warning names the list and does not say 'not added'" \
@@ -1559,7 +1677,7 @@ reset_case
 printf '%s\n' "$COMMENTED" > "$EDAMAME_APT_LIST"
 SUDO="$TORN_NO_CUT_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "append cut short, the list cannot be cut back, no keyring before: fallback status, one warning" "$RC:$(warn_count)" "1:1"
 assert_keyring_good "append cut short, the list cannot be cut back, no keyring before: the keyring this run created stays"
 # A new list that does not hold the entry once in place is removed again:
@@ -1569,7 +1687,7 @@ good_keyring
 BEFORE="$(snapshot)"
 SUDO="$BAD_MV_SUDO"
 run_setup
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "new list that does not hold the entry once in place: fallback status, one warning" "$RC:$(warn_count)" "1:1"
 assert_untouched "new list that does not hold the entry once in place: removed again, the keyring stays" "$BEFORE"
 # The step back on its own: it removes only a file the last write created,
@@ -1597,7 +1715,7 @@ SUDO="$TORN_SUDO"
 if edamame_repo_add_line "$EDAMAME_APT_LIST" "$OUR_ENTRY" > "$OUT" 2>&1; then _added=0; else _added=$?; fi
 _torn_size="$(wc -c < "$EDAMAME_APT_LIST" | tr -d ' ')"
 if edamame_repo_drop_line "$EDAMAME_APT_LIST" > "$OUT" 2>&1; then _dropped=0; else _dropped=$?; fi
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "write cut short then step back: the write fails and leaves 40 bytes, the step back succeeds" \
     "$_added:$((_torn_size - ${#COMMENTED} - 1)):$_dropped" "1:40:0"
 assert_untouched "write cut short then step back: the list is as it was" "$BEFORE"
@@ -1741,6 +1859,22 @@ if [ "$(id -u)" -ne 0 ]; then
             "$(cmp -s "$PRIV_SHADOW" "$WORK/$_list.list" && echo same)" "same"
         assert_absent "list read with privileges ($_list), apt refuses: the keyring this run created is removed" "$EDAMAME_APT_KEYRING"
     done
+    # A sudo that asks for a password at every call: the whole setup, each
+    # privileged command waiting as a prompt does. A terminal answers one
+    # prompt at a time, so no privileged command may start while another one
+    # is alive, the read of the list's last byte and its append included.
+    for _list in commented commented_no_newline; do
+        reset_case
+        priv_file "$EDAMAME_APT_LIST" "$WORK/$_list.list"
+        SUDO_WAIT=0.2
+        run_setup
+        SUDO_WAIT=""
+        assert_eq "list read with privileges ($_list), sudo asks at every call: APT status, no warning, one privileged command at a time" \
+            "$RC:$(warn_count):$(cat "$SUDO_OVERLAPS")" "0:0:"
+        assert_eq "list read with privileges ($_list), sudo asks at every call: the lines that were there, then the entry on a line of its own" \
+            "$(cat "$PRIV_SHADOW")" "$COMMENTED
+$OUR_ENTRY"
+    done
 
     # The read of the last byte fails once on a list that does not end with a
     # line end: the entry lands on the last line, does not read back as a
@@ -1793,7 +1927,7 @@ if [ "$(id -u)" -ne 0 ]; then
     assert_eq "keyring read with privileges, the read fails once, no list: fallback status, one warning, nothing written" \
         "$RC:$(warn_count):$(grep -c -F "is not the keyring this installer writes" "$OUT"):$(cmp -s "$PRIV_SHADOW" "$GOOD_RING" && echo same)" "1:1:1:same"
     assert_absent "keyring read with privileges, the read fails once, no list: no list" "$EDAMAME_APT_LIST"
-    SUDO=""
+    SUDO="$SUITE_SUDO"
 else
     skip "files read with privileges (runs as root: every file is readable)"
 fi
@@ -1806,7 +1940,7 @@ SUDO="$LOGGING_SUDO"
 run_repair
 _apt="$RC:$(cat "$OUT")"
 run_apk_repair
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "repair on a host with neither repository: silent" "$_apt|$RC:$(cat "$OUT")" "0:|0:"
 assert_eq "repair on a host with neither repository: no privileged command" "$(cat "$SUDO_LOG")" ""
 # The repair adds nothing: a keyring without a list stays alone.
@@ -2027,7 +2161,7 @@ for _host in fresh our-entry; do
     BEFORE="$(snapshot)"
     SUDO="$SHORT_TEE_SUDO"
     run_apk_setup
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     assert_eq "apk, short write, $_host: fallback status, one warning" "$RC:$(warn_count)" "1:1"
     assert_untouched "apk, short write, $_host: nothing in place, nothing left" "$BEFORE"
 done
@@ -2039,7 +2173,7 @@ PATH="$PATH_NO_SHA256"
 SUDO="$LOGGING_SUDO"
 run_apk_setup
 PATH="$BASE_PATH"
-SUDO=""
+SUDO="$SUITE_SUDO"
 assert_eq "apk, valid configuration, no sha256sum: left to apk, silent, no privileged command" "$RC:$(cat "$OUT"):$(cat "$SUDO_LOG")" "0::"
 assert_untouched "apk, valid configuration, no sha256sum: untouched" "$BEFORE"
 for _key in missing good; do
@@ -2048,7 +2182,7 @@ for _key in missing good; do
     BEFORE="$(snapshot)"
     SUDO="$NO_APPEND_SUDO"
     run_apk_setup
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     assert_eq "apk, entry not written, key $_key before: fallback status, one warning" "$RC:$(warn_count)" "1:1"
     assert_untouched "apk, entry not written, key $_key before: the host is as it was" "$BEFORE"
 done
@@ -2060,7 +2194,7 @@ for _key in missing good; do
     _inode="$(ls -di "$EDAMAME_APK_REPOSITORIES")"
     SUDO="$TORN_SUDO"
     run_apk_setup
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     assert_eq "apk, append cut short, key $_key before: fallback status, one warning" "$RC:$(warn_count)" "1:1"
     assert_eq "apk, append cut short, key $_key before: the repositories file holds what it held" "$(cat "$EDAMAME_APK_REPOSITORIES")" "$APK_BASE_TEXT"
     assert_eq "apk, append cut short, key $_key before: the same file, its mode kept" "$(ls -di "$EDAMAME_APK_REPOSITORIES"):$(file_mode "$EDAMAME_APK_REPOSITORIES")" "$_inode:640"
@@ -2076,13 +2210,24 @@ for _sudo in "$TORN_NO_CUT_SUDO" "$FAILED_APPEND_NO_CUT_SUDO"; do
     reset_case
     SUDO="$_sudo"
     run_apk_setup
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     assert_eq "apk, ${_sudo##*/}: fallback status, one warning that names the file and does not say 'not added'" \
         "$RC:$(grep 'WARN' "$OUT")" "1:[WARN] EDAMAME APK repository: could not write $EDAMAME_APK_REPOSITORIES, which may now hold an incomplete line"
     assert_eq "apk, ${_sudo##*/}: the key this run created stays" "$(sum_of "$EDAMAME_APK_KEY")" "$APK_PIN"
 done
 assert_eq "apk, an append reported as failed in a file that cannot be cut back: the whole entry stays" \
     "$(cat "$EDAMAME_APK_REPOSITORIES")" "$APK_CONFIGURED_TEXT"
+
+}
+SUITE_SUDO=""
+run_cases
+PASS_LABEL="through sudo: "
+SUITE_SUDO="$ONE_AT_A_TIME_SUDO"
+: > "$SUDO_CALLS"
+run_cases
+CALLS_THROUGH_SUDO="$(grep -c . "$SUDO_CALLS")"
+PASS_LABEL=""
+SUITE_SUDO=""
 
 # --- 9. what no case may do, and what the script may not hold ----------------
 assert_eq "no case reached a package manager beyond apt's answer about a list and apk's about the architecture, a download tool or gpg" "$(cat "$CALL_LOG")" ""
@@ -2122,6 +2267,12 @@ assert_eq "the block has no local, no [[ and no function keyword" "$(grep -v '^[
 assert_eq "the block computes digests with sha256sum and decodes with base64 -d, nothing else" \
     "$(grep -v '^[[:space:]]*#' "$BLOCK" | grep -c -E 'shasum|openssl|md5|base64 -D|base64 --decode'):$(grep -c 'sha256sum 2>/dev/null' "$BLOCK"):$(grep -c '^    base64 -d <<' "$BLOCK")" "0:1:1"
 assert_eq "the block reads no setting from the environment" "$(grep -c -E '\$\{EDAMAME_[A-Z_0-9]*:[-=]' "$BLOCK")" "0"
+if [ "$CALLS_THROUGH_SUDO" -ge 300 ]; then
+    ok "the second run of the cases ran at least 300 privileged commands through the stand-in for sudo ($CALLS_THROUGH_SUDO)"
+else
+    not_ok "the second run of the cases ran at least 300 privileged commands through the stand-in for sudo ($CALLS_THROUGH_SUDO)"
+fi
+assert_eq "no case had two privileged commands alive at once" "$(cat "$SUDO_OVERLAPS")" ""
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
 [ "$FAIL" -eq 0 ]

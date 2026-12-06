@@ -2536,6 +2536,11 @@ edamame_repo_key_settle() {
 # caller then takes back what a write that failed or stopped half way left
 # (edamame_repo_take_back). Nothing is written to a path that is not a
 # regular file: a write to a FIFO nobody reads would never return.
+#
+# One privileged command at a time: the last byte of the file is read before
+# the append starts, not inside the pipeline that feeds it. Two sudo processes
+# alive at once can both ask for a password on one terminal, where the run
+# then stops or shows the password typed.
 edamame_repo_add_line() {
     EDAMAME_REPO_LINE_CREATED="false"
     EDAMAME_REPO_LINE_SIZE=""
@@ -2551,8 +2556,15 @@ edamame_repo_add_line() {
             # A link that leads nowhere: the append creates its target.
             EDAMAME_REPO_LINE_SIZE="0"
         fi
+        # The last byte; nothing when it is a line end or when the read
+        # failed. An entry then written behind a last line without a line end
+        # does not read back as a line of its own, and the add fails.
+        _repo_last=""
+        if [ "$EDAMAME_REPO_LINE_SIZE" -gt 0 ]; then
+            _repo_last=$(edamame_repo_cat "$1" | tail -c 1) || _repo_last=""
+        fi
         _repo_appended="true"
-        if [ "$EDAMAME_REPO_LINE_SIZE" -gt 0 ] && [ -n "$(edamame_repo_cat "$1" | tail -c 1)" ]; then
+        if [ -n "$_repo_last" ]; then
             printf '\n%s\n' "$2"
         else
             printf '%s\n' "$2"

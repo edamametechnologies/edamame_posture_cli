@@ -16,6 +16,12 @@
 # does not assert, or asserts once; those named R (R8, R9, R10) assert what
 # the block must do.
 #
+# The cases before the last section run twice: once with $SUDO empty, as the
+# installer runs as root, once through a stand-in for sudo that lets one
+# privileged command run at a time (ONE_AT_A_TIME_SUDO, as in
+# install_repo_test.sh), as it runs for another account. A case in which two
+# privileged commands were alive at once fails.
+#
 #   bash tests/installer/install_repo_apt_check_test.sh
 #   dash tests/installer/install_repo_apt_check_test.sh
 #
@@ -31,8 +37,27 @@ END_MARK='# <<< EDAMAME package repositories (APT, APK) <<<'
 
 PASS=0
 FAIL=0
-ok() { PASS=$((PASS + 1)); printf 'ok   - %s\n' "$1"; }
-not_ok() { FAIL=$((FAIL + 1)); printf 'FAIL - %s\n' "$1"; }
+# PASS_LABEL names the second run of the cases. An assertion that comes after
+# two privileged commands were alive at once fails, and names them
+# (ONE_AT_A_TIME_SUDO).
+PASS_LABEL=""
+ok() {
+    if [ -n "${SUDO_OVERLAPS:-}" ] && [ -s "$SUDO_OVERLAPS" ]; then
+        not_ok "$1"
+        return
+    fi
+    PASS=$((PASS + 1))
+    printf 'ok   - %s%s\n' "$PASS_LABEL" "$1"
+}
+not_ok() {
+    FAIL=$((FAIL + 1))
+    if [ -n "${SUDO_OVERLAPS:-}" ] && [ -s "$SUDO_OVERLAPS" ]; then
+        printf 'FAIL - %s%s (two privileged commands were alive at once: %s)\n' "$PASS_LABEL" "$1" "$(tr '\n' ';' < "$SUDO_OVERLAPS")"
+        : > "$SUDO_OVERLAPS"
+        return
+    fi
+    printf 'FAIL - %s%s\n' "$PASS_LABEL" "$1"
+}
 assert_eq() {
     if [ "$2" = "$3" ]; then ok "$1"; else not_ok "$1 (expected [$3], got [$2])"; fi
 }
@@ -86,6 +111,81 @@ chmod +x "$MOCK_BIN/apt-get" "$MOCK_BIN/dpkg"
 export CALL_LOG STDIN_LOG APT_SAYS APT_STATUS
 PATH="$MOCK_BIN:$PATH"
 
+# One privileged command at a time. A terminal answers one password prompt at
+# a time: two sudo processes that ask at once share it, and the run can stop
+# there or show the password typed. ONE_AT_A_TIME_SUDO, a stand-in for $SUDO,
+# holds the directory $SUDO_HELD while its command runs. A call that finds it
+# held runs all the same and logs its command, and the one it found, in
+# $SUDO_OVERLAPS: the next assertion fails (ok, not_ok). It takes its own
+# tools from the system directories and runs the command with the search path
+# of the case. With $SUDO_WAIT set it waits that many seconds before the
+# command, as sudo does while it asks for a password: a command started beside
+# it is then caught, whatever the order the system runs the two in. Every call
+# is counted in $SUDO_CALLS.
+ONE_AT_A_TIME_SUDO="$WORK/one_at_a_time_sudo"
+SUDO_HELD="$WORK/sudo_held"
+SUDO_OVERLAPS="$WORK/sudo_overlaps"
+SUDO_CALLS="$WORK/sudo_calls_counted"
+SUDO_WAIT=""
+export SUDO_HELD SUDO_OVERLAPS SUDO_CALLS SUDO_WAIT
+cat > "$ONE_AT_A_TIME_SUDO" <<'STAND_IN'
+#!/bin/sh
+_case_path="$PATH"
+PATH="/usr/bin:/bin:$PATH"
+printf '%s\n' "$1" >> "$SUDO_CALLS"
+if ! mkdir "$SUDO_HELD" 2>/dev/null; then
+    printf '%s (beside %s)\n' "$*" "$(cat "$SUDO_HELD/command" 2>/dev/null)" >> "$SUDO_OVERLAPS"
+    PATH="$_case_path"
+    exec "$@"
+fi
+printf '%s\n' "$*" > "$SUDO_HELD/command"
+if [ -n "$SUDO_WAIT" ]; then
+    sleep "$SUDO_WAIT"
+fi
+PATH="$_case_path"
+"$@"
+_status=$?
+PATH="/usr/bin:/bin:$PATH"
+rm -r -f "$SUDO_HELD"
+exit "$_status"
+STAND_IN
+chmod +x "$ONE_AT_A_TIME_SUDO"
+: > "$SUDO_OVERLAPS"
+# The stand-in itself: a command started while another one runs is logged, a
+# command that runs alone is not, and the directory is released. The first
+# command runs until the file $WORK/sudo_release exists: the second one starts
+# beside it however slow the host is.
+cat > "$WORK/hold_until_released" <<'HOLD'
+#!/bin/sh
+_n=0
+while [ ! -e "$1" ] && [ "$_n" -lt 600 ]; do
+    sleep 0.1
+    _n=$((_n + 1))
+done
+HOLD
+chmod +x "$WORK/hold_until_released"
+"$ONE_AT_A_TIME_SUDO" "$WORK/hold_until_released" "$WORK/sudo_release" &
+_holder=$!
+_n=0
+while [ ! -s "$SUDO_HELD/command" ] && [ "$_n" -lt 600 ]; do
+    sleep 0.1
+    _n=$((_n + 1))
+done
+"$ONE_AT_A_TIME_SUDO" true
+: > "$WORK/sudo_release"
+wait "$_holder"
+_beside="$(cat "$SUDO_OVERLAPS")"
+: > "$SUDO_OVERLAPS"
+"$ONE_AT_A_TIME_SUDO" true
+_alone="$(cat "$SUDO_OVERLAPS")"
+: > "$SUDO_OVERLAPS"
+assert_eq "the stand-in for sudo logs a command started while another one runs, and not one that runs alone" \
+    "$_beside|$_alone|$(ls -d "$SUDO_HELD" 2>/dev/null)" "true (beside $WORK/hold_until_released $WORK/sudo_release)||"
+: > "$SUDO_CALLS"
+# The $SUDO of a case: empty in the first run of the cases, ONE_AT_A_TIME_SUDO
+# in the second (run_cases).
+SUITE_SUDO=""
+
 GOOD_RING="$WORK/good.gpg"
 edamame_apt_keyring_bytes > "$GOOD_RING"
 # What a script piped into a shell has on its standard input: the rest of
@@ -106,7 +206,7 @@ new_root() {
     EDAMAME_APT_LIST="$SRC_DIR/edamame.list"
     EDAMAME_APT_WARNED="false"
     EDAMAME_APT_REPO_CHANGED="false"
-    SUDO=""
+    SUDO="$SUITE_SUDO"
     OUR_ENTRY="deb [arch=amd64 signed-by=$EDAMAME_APT_KEYRING] $EDAMAME_APT_REPO_URL stable main"
     rm -f "$APT_SAYS"
     APT_STATUS=0
@@ -130,6 +230,12 @@ leftovers() {
 stanza() {
     printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: main\nSigned-By: %s\n' "$EDAMAME_APT_REPO_URL" "$1" "$ROOT/etc/apt/keyrings/edamame.gpg"
 }
+
+# The cases that run the block, twice: first with $SUDO empty, as the
+# installer runs as root, then with ONE_AT_A_TIME_SUDO as $SUDO, as it runs
+# for another account (the calls after R10). A case that gives $SUDO a
+# stand-in of its own sets it back to SUITE_SUDO.
+run_cases() {
 
 # =============================================================================
 # G9. A run that wrote the list asks apt once, about that list alone, without
@@ -366,10 +472,10 @@ unreadable_list() {
     rm -f "$SUDO_COUNT"
     SUDO_FAIL_CMD=""
     SUDO_FAIL_AT=0
-    SUDO="$SUDO_BIN"
+    SUDO="$ONE_AT_A_TIME_SUDO $SUDO_BIN"
 }
 if [ "$(id -u)" -eq 0 ]; then
-    printf 'skip - R10 needs a file the account cannot read: not as root\n'
+    printf 'skip - %sR10 needs a file the account cannot read: not as root\n' "$PASS_LABEL"
 else
     # The two functions alone. A `cat` that fails once (the first one is the
     # read of the last byte of the list): nothing that was there is lost.
@@ -409,10 +515,27 @@ else
     run ensure_edamame_apt_repository
     assert_eq "G16 a list read with privileges, apt refuses the repository: status, one warning, the list as it was" \
         "$RC:$(warn_count):$(sum_of "$SUDO_SHADOW")" "1:1:$_before"
-    SUDO=""
+    SUDO="$SUITE_SUDO"
 fi
 
+}
+run_cases
+PASS_LABEL="through sudo: "
+SUITE_SUDO="$ONE_AT_A_TIME_SUDO"
+: > "$SUDO_CALLS"
+run_cases
+CALLS_THROUGH_SUDO="$(grep -c . "$SUDO_CALLS")"
+PASS_LABEL=""
+SUITE_SUDO=""
+SUDO=""
+
 assert_eq "no case reached a download tool, apk or gpg" "$(grep -v '^apt-get ' "$CALL_LOG" | grep -c .)" "0"
+if [ "$CALLS_THROUGH_SUDO" -ge 50 ]; then
+    ok "the second run of the cases ran at least 50 privileged commands through the stand-in for sudo ($CALLS_THROUGH_SUDO)"
+else
+    not_ok "the second run of the cases ran at least 50 privileged commands through the stand-in for sudo ($CALLS_THROUGH_SUDO)"
+fi
+assert_eq "no case had two privileged commands alive at once" "$(cat "$SUDO_OVERLAPS")" ""
 
 # =============================================================================
 # Posture only: the APT route, loaded as install_callsite_test.sh loads it.
