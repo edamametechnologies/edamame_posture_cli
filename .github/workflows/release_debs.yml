@@ -91,7 +91,11 @@ jobs:
           edamame_id: ${{ github.run_id }}
           network_scan: true
           auto_whitelist: true
-          auto_whitelist_artifact_name: edamame-auto-whitelist-${{ matrix.runs-on }}
+          # One pool per target: three legs share the ubuntu-24.04 runner
+          # (OS and architecture), so a pool named after the runner alone
+          # was written by each leg in turn and kept only the last one's
+          # learning.
+          auto_whitelist_artifact_name: edamame-auto-whitelist-${{ matrix.runs-on }}-${{ matrix.target }}
           auto_remediate: true
           checkout: true
           # We are using the token of the private repo to checkout the public repo and properly wait for access to the private repo
