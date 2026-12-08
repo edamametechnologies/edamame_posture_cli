@@ -1772,8 +1772,8 @@ Once installed, EDAMAME Posture is invoked via the `edamame_posture` command. Mo
 - **augment-custom-whitelists-from-file** `<file_path>` `[--since <RFC3339>]`: Prints, as JSON, the custom whitelist in the file plus an entry for every observed egress session outside it (`whitelist`, `added`, `evaluated`, `non_conforming`). The file is the base, never the daemon's live whitelist. Exit codes: `2` nothing could be observed, `3` the file does not load.
 - **set-custom-blacklists-from-file** `<file_path>`: Loads a custom blacklist directly from a JSON file, similar to the whitelist file command.
 - **merge-custom-whitelists-from-files** `<file1>` `<file2>`: Merges two whitelist JSON files into one consolidated whitelist, outputting the result to stdout. This is useful for combining base whitelists with environment-specific additions.
-- **compare-custom-whitelists** `<whitelist_json_1>` `<whitelist_json_2>`: Compares two whitelist JSON strings and outputs the percentage of the second whitelist's entries that allow something the first one's do not. Exits 3 when a whitelist does not parse. Useful for reviewing how much a whitelist changed.
-- **compare-custom-whitelists-from-files** `<file1>` `<file2>`: Compares two whitelist JSON files the same way. Exits 3 when a file does not parse.
+- **compare-custom-whitelists** `<whitelist_json_1>` `<whitelist_json_2>`: Compares two whitelist JSON strings and outputs the percentage of the second whitelist's entries that allow something the first one's do not. Exits 3 when a whitelist does not parse, and 2 when the comparison fails for another reason (nothing is printed as a percentage then). Useful for reviewing how much a whitelist changed.
+- **compare-custom-whitelists-from-files** `<file1>` `<file2>`: Compares two whitelist JSON files the same way. Exits 3 when a file does not parse, and 2 when the comparison fails for another reason.
 - **get-anomalous-sessions** `[ZEEK_FORMAT]`: Display only anomalous network connections detected by the NBAD system. Returns non-zero exit code if anomalous sessions are found.
 - **get-blacklisted-sessions** `[ZEEK_FORMAT]`: Display only blacklisted network connections. Returns non-zero exit code if blacklisted sessions are found.
 
@@ -1843,8 +1843,8 @@ For completeness, here is a list of EDAMAME Posture CLI subcommands with detaile
 - **augment-custom-whitelists** – Augment the current custom whitelist locally using current whitelist exceptions. Outputs JSON to stdout. *Requires admin privileges*.
 - **merge-custom-whitelists** `<WHITELIST_JSON_1>` `<WHITELIST_JSON_2>` – Merge two custom whitelist JSON strings into one consolidated whitelist.
 - **merge-custom-whitelists-from-files** `<WHITELIST_FILE_1>` `<WHITELIST_FILE_2>` – Merge two custom whitelist JSON files into one consolidated whitelist.
-- **compare-custom-whitelists** `<WHITELIST_JSON_1>` `<WHITELIST_JSON_2>` – Compare two custom whitelist JSON strings and output percentage difference. Exits 3 when a whitelist does not parse.
-- **compare-custom-whitelists-from-files** `<WHITELIST_FILE_1>` `<WHITELIST_FILE_2>` – Compare two custom whitelist JSON files and output percentage difference. Exits 3 when a file does not parse.
+- **compare-custom-whitelists** `<WHITELIST_JSON_1>` `<WHITELIST_JSON_2>` – Compare two custom whitelist JSON strings and output percentage difference. Exits 3 when a whitelist does not parse, and 2 when the comparison fails for another reason.
+- **compare-custom-whitelists-from-files** `<WHITELIST_FILE_1>` `<WHITELIST_FILE_2>` – Compare two custom whitelist JSON files and output percentage difference. Exits 3 when a file does not parse, and 2 when the comparison fails for another reason.
 - **request-pin** `<USER>` `<DOMAIN>` – Request a PIN for domain connection. Returns non-zero exit code for invalid parameters.
 - **wait-for-connection** (alias for **background-wait-for-connection**) `[TIMEOUT]` – Wait for connection of the background process with optional timeout. Returns exit code 4 for timeout.
 - **completion** `<SHELL>` – Generate shell completion scripts for various shells (bash, zsh, fish, etc.).
