@@ -89,49 +89,119 @@ pub fn background_get_sessions(
         }
     }
 
-    // Check for anomalous sessions if requested
-    if fail_on_anomalous {
-        let anomalous_status = match rpc_get_anomalous_status(
-            &EDAMAME_CA_PEM,
-            &EDAMAME_CLIENT_PEM,
-            &EDAMAME_CLIENT_KEY,
-            &EDAMAME_TARGET,
-        ) {
-            Ok(status) => status,
-            Err(e) => {
-                eprintln!("Error checking anomalous session status: {}", e);
-                false
-            }
-        };
-
-        if anomalous_status {
-            eprintln!("Anomalous sessions detected");
-            exit_code = ERROR_CODE_MISMATCH;
-        }
-    }
-
-    // Check for blacklisted sessions if requested
-    if fail_on_blacklist {
-        let blacklisted_status = match rpc_get_blacklisted_status(
-            &EDAMAME_CA_PEM,
-            &EDAMAME_CLIENT_PEM,
-            &EDAMAME_CLIENT_KEY,
-            &EDAMAME_TARGET,
-        ) {
-            Ok(status) => status,
-            Err(e) => {
-                eprintln!("Error checking blacklisted session status: {}", e);
-                false
-            }
-        };
-
-        if blacklisted_status {
-            eprintln!("Blacklisted sessions detected");
-            exit_code = ERROR_CODE_MISMATCH;
-        }
+    // Check for anomalous and blacklisted sessions if requested
+    if let Some(code) = session_gates_exit(
+        capturing,
+        fail_on_anomalous,
+        fail_on_blacklist,
+        || {
+            rpc_get_anomalous_status(
+                &EDAMAME_CA_PEM,
+                &EDAMAME_CLIENT_PEM,
+                &EDAMAME_CLIENT_KEY,
+                &EDAMAME_TARGET,
+            )
+            .map_err(|e| e.to_string())
+        },
+        || {
+            rpc_get_blacklisted_status(
+                &EDAMAME_CA_PEM,
+                &EDAMAME_CLIENT_PEM,
+                &EDAMAME_CLIENT_KEY,
+                &EDAMAME_TARGET,
+            )
+            .map_err(|e| e.to_string())
+        },
+    ) {
+        exit_code = code;
     }
 
     return exit_code;
+}
+
+/// The exit code `--fail-on-anomalous` and `--fail-on-blacklist` set, each
+/// gate with its one line on stderr; `None` when the gates asked for found
+/// and refused nothing. A status is read only for a gate asked for, and only
+/// while the capture runs.
+pub(crate) fn session_gates_exit(
+    capturing: bool,
+    fail_on_anomalous: bool,
+    fail_on_blacklist: bool,
+    anomalous_status: impl FnOnce() -> Result<bool, String>,
+    blacklisted_status: impl FnOnce() -> Result<bool, String>,
+) -> Option<i32> {
+    let mut exit_code = None;
+    if fail_on_anomalous {
+        let gate = session_gate("anomalous", capturing, anomalous_status);
+        if let Some(code) = session_gate_exit("--fail-on-anomalous", "Anomalous", gate) {
+            exit_code = Some(code);
+        }
+    }
+    if fail_on_blacklist {
+        let gate = session_gate("blacklisted", capturing, blacklisted_status);
+        if let Some(code) = session_gate_exit("--fail-on-blacklist", "Blacklisted", gate) {
+            exit_code = Some(code);
+        }
+    }
+    exit_code
+}
+
+/// What `--fail-on-anomalous` and `--fail-on-blacklist` make of the
+/// daemon's state.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SessionGate {
+    /// The daemon observed no such session.
+    Clean,
+    /// The daemon observed at least one such session.
+    Violation,
+    /// Nothing certifies the absence of such a session.
+    CannotCertify(String),
+}
+
+/// Fails closed, as `whitelist_gate`: "no such session" is certified only
+/// by an answer from the daemon while the capture that observes the
+/// sessions runs. A capture that is not running, or a status call that
+/// failed, certifies nothing. `status` is not called without a capture.
+pub(crate) fn session_gate(
+    kind: &str,
+    capturing: bool,
+    status: impl FnOnce() -> Result<bool, String>,
+) -> SessionGate {
+    if !capturing {
+        return SessionGate::CannotCertify(capture_off_refusal(kind));
+    }
+    match status() {
+        Ok(true) => SessionGate::Violation,
+        Ok(false) => SessionGate::Clean,
+        Err(e) => SessionGate::CannotCertify(format!(
+            "the daemon did not answer the {} session check ({}): {} sessions cannot be ruled out",
+            kind, e, kind
+        )),
+    }
+}
+
+/// Why a session gate certifies nothing without a capture (`get-sessions`
+/// and the daemon's live gate).
+pub(crate) fn capture_off_refusal(kind: &str) -> String {
+    format!(
+        "the capture is not running: {} sessions cannot be ruled out",
+        kind
+    )
+}
+
+/// The exit code a session gate sets, if any, with its one line on stderr.
+fn session_gate_exit(flag: &str, label: &str, gate: SessionGate) -> Option<i32> {
+    match gate {
+        SessionGate::Clean => None,
+        SessionGate::Violation => {
+            eprintln!("{} sessions detected", label);
+            Some(ERROR_CODE_MISMATCH)
+        }
+        SessionGate::CannotCertify(reason) => {
+            eprintln!("{}: {}", flag, reason);
+            Some(ERROR_CODE_SERVER_ERROR)
+        }
+    }
 }
 
 /// What `--fail-on-whitelist` can do with the daemon's state.
@@ -4907,6 +4977,97 @@ mod whitelist_tests {
             }
             other => panic!("expected CannotCertify, got {:?}", other),
         }
+    }
+
+    /// A status call a gate must not make: without a capture there is
+    /// nothing for it to certify.
+    fn not_called() -> Result<bool, String> {
+        panic!("the status is not read while the capture is not running")
+    }
+
+    /// `--fail-on-anomalous` and `--fail-on-blacklist` fail closed,
+    /// each on its own: capture off and a status call that failed refuse
+    /// (non-zero), a clean answer passes, a violation fails.
+    #[test]
+    fn session_gates_fail_closed() {
+        for (anomalous, blacklist) in [(true, false), (false, true)] {
+            let which = if anomalous { "anomalous" } else { "blacklist" };
+            // Capture off: refused, and the status is not read.
+            assert_eq!(
+                session_gates_exit(false, anomalous, blacklist, not_called, not_called),
+                Some(ERROR_CODE_SERVER_ERROR),
+                "{which}: capture off"
+            );
+            // The status call failed: refused, never read as "none".
+            assert_eq!(
+                session_gates_exit(
+                    true,
+                    anomalous,
+                    blacklist,
+                    || Err("connection refused".to_string()),
+                    || Err("connection refused".to_string()),
+                ),
+                Some(ERROR_CODE_SERVER_ERROR),
+                "{which}: RPC error"
+            );
+            // Clean.
+            assert_eq!(
+                session_gates_exit(true, anomalous, blacklist, || Ok(false), || Ok(false)),
+                None,
+                "{which}: clean"
+            );
+            // Violation.
+            assert_eq!(
+                session_gates_exit(true, anomalous, blacklist, || Ok(true), || Ok(true)),
+                Some(ERROR_CODE_MISMATCH),
+                "{which}: violation"
+            );
+        }
+        // A gate not asked for reads nothing, whatever the capture.
+        assert_eq!(
+            session_gates_exit(false, false, false, not_called, not_called),
+            None
+        );
+        // Each gate reads its own status.
+        assert_eq!(
+            session_gates_exit(true, true, false, || Ok(true), not_called),
+            Some(ERROR_CODE_MISMATCH)
+        );
+        assert_eq!(
+            session_gates_exit(true, false, true, not_called, || Ok(true)),
+            Some(ERROR_CODE_MISMATCH)
+        );
+        assert_eq!(
+            session_gates_exit(true, true, true, || Ok(false), || Ok(true)),
+            Some(ERROR_CODE_MISMATCH)
+        );
+    }
+
+    #[test]
+    fn session_gate_says_why_it_cannot_certify() {
+        match session_gate("anomalous", false, not_called) {
+            SessionGate::CannotCertify(reason) => {
+                assert!(reason.contains("capture is not running"), "{}", reason);
+                assert!(reason.contains("anomalous"), "{}", reason);
+            }
+            other => panic!("expected CannotCertify, got {:?}", other),
+        }
+        match session_gate("blacklisted", true, || Err("timeout".to_string())) {
+            SessionGate::CannotCertify(reason) => {
+                assert!(reason.contains("did not answer"), "{}", reason);
+                assert!(reason.contains("timeout"), "{}", reason);
+                assert!(!reason.contains('\n'), "one line: {}", reason);
+            }
+            other => panic!("expected CannotCertify, got {:?}", other),
+        }
+        assert_eq!(
+            session_gate("blacklisted", true, || Ok(false)),
+            SessionGate::Clean
+        );
+        assert_eq!(
+            session_gate("blacklisted", true, || Ok(true)),
+            SessionGate::Violation
+        );
     }
 
     #[test]

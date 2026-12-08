@@ -247,12 +247,12 @@ pub fn build_cli() -> Command {
                     .action(ArgAction::SetTrue),
             )
             .arg(
-                arg!(--"fail-on-blacklist" "Exit with code 1 if blacklisted sessions are detected")
+                arg!(--"fail-on-blacklist" "Exit with code 1 if blacklisted sessions are detected, 2 if they cannot be ruled out (capture not running, no answer from the daemon)")
                     .required(false)
                     .action(ArgAction::SetTrue),
             )
             .arg(
-                arg!(--"fail-on-anomalous" "Exit with code 1 if anomalous sessions are detected")
+                arg!(--"fail-on-anomalous" "Exit with code 1 if anomalous sessions are detected, 2 if they cannot be ruled out (capture not running, no answer from the daemon)")
                     .required(false)
                     .action(ArgAction::SetTrue),
             ),
