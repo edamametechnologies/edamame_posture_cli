@@ -581,7 +581,13 @@ pub fn base_compare_custom_whitelists(whitelist1_json: String, whitelist2_json: 
             return ERROR_CODE_PARAM;
         }
     }
-    match comparison_difference(&compare_custom_whitelists(whitelist1_json, whitelist2_json)) {
+    comparison_exit(&compare_custom_whitelists(whitelist1_json, whitelist2_json))
+}
+
+/// Print the difference a `compare_custom_whitelists` answer carries and
+/// exit 0, or print why there is none and exit `ERROR_CODE_SERVER_ERROR`.
+fn comparison_exit(answer: &str) -> i32 {
+    match comparison_difference(answer) {
         Ok(diff_percentage) => {
             println!("{:.2}%", diff_percentage);
             0
@@ -631,6 +637,24 @@ mod whitelist_compare_tests {
         // The bare number an older core answered is not read as a difference.
         assert!(comparison_difference("0.0").is_err());
         assert!(comparison_difference("").is_err());
+    }
+
+    /// The command's exit code follows the core's answer: a difference
+    /// exits 0, a comparison the core refused or could not make exits
+    /// `ERROR_CODE_SERVER_ERROR`, never 0 ("unchanged").
+    #[test]
+    fn comparison_exit_code_follows_the_answer() {
+        assert_eq!(comparison_exit(r#"{"success":true,"difference":12.5}"#), 0);
+        assert_eq!(comparison_exit(r#"{"success":true,"difference":0.0}"#), 0);
+        assert_eq!(
+            comparison_exit(r#"{"success":false,"error":"another comparison is in progress"}"#),
+            ERROR_CODE_SERVER_ERROR
+        );
+        assert_eq!(
+            comparison_exit(r#"{"success":true}"#),
+            ERROR_CODE_SERVER_ERROR
+        );
+        assert_eq!(comparison_exit("0.0"), ERROR_CODE_SERVER_ERROR);
     }
 
     /// A whitelist that does not parse must not compare as 0.00% (unchanged).
