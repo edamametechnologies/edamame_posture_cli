@@ -795,12 +795,18 @@ fn run_base() {
         Some(("background-get-sessions", sub_matches)) => {
             let zeek_format = sub_matches.get_flag("zeek-format");
             let local_traffic = sub_matches.get_flag("include-local-traffic");
-            let gates = SessionGates::from_matches(sub_matches);
-
-            // Initialize the core with all options disabled
-            initialize_core("".to_string(), false, false, false, false, false, verbose);
-            exit_code = background_get_sessions(zeek_format, local_traffic, gates);
-            is_background = true;
+            match SessionGates::from_matches(sub_matches) {
+                Ok(gates) => {
+                    // Initialize the core with all options disabled
+                    initialize_core("".to_string(), false, false, false, false, false, verbose);
+                    exit_code = background_get_sessions(zeek_format, local_traffic, gates);
+                    is_background = true;
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    exit_code = ERROR_CODE_PARAM;
+                }
+            }
         }
         Some(("background-get-exceptions", sub_matches)) => {
             let zeek_format = sub_matches.get_one::<bool>("ZEEK_FORMAT").unwrap_or(&false);

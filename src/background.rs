@@ -36,71 +36,151 @@ pub fn background_get_sessions(zeek_format: bool, local_traffic: bool, gates: Se
         lan,
         |sessions| background_display_sessions(sessions, zeek_format, local_traffic, false),
         gates,
-        || {
-            rpc_get_whitelist_conformance(
-                &EDAMAME_CA_PEM,
-                &EDAMAME_CLIENT_PEM,
-                &EDAMAME_CLIENT_KEY,
-                &EDAMAME_TARGET,
-            )
-            .map_err(|e| e.to_string())
-        },
-        || {
-            rpc_get_anomalous_status(
-                &EDAMAME_CA_PEM,
-                &EDAMAME_CLIENT_PEM,
-                &EDAMAME_CLIENT_KEY,
-                &EDAMAME_TARGET,
-            )
-            .map_err(|e| e.to_string())
-        },
-        || {
-            rpc_get_blacklisted_status(
-                &EDAMAME_CA_PEM,
-                &EDAMAME_CLIENT_PEM,
-                &EDAMAME_CLIENT_KEY,
-                &EDAMAME_TARGET,
-            )
-            .map_err(|e| e.to_string())
-        },
+        &DaemonSessionReads,
     )
 }
 
-/// The `--fail-on-*` gates `get-sessions` was asked to run.
+/// The `--fail-on-*` gates `get-sessions` was asked to run, and where their
+/// scope starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionGates {
     pub(crate) whitelist: bool,
     pub(crate) anomalous: bool,
     pub(crate) blacklist: bool,
+    /// `--since`: only the sessions active at or after it fail a gate
+    /// (`crate::gate_scope`); older ones are reported as warnings. `None`:
+    /// every session the daemon holds counts.
+    pub(crate) since: Option<crate::gate_scope::UtcTime>,
 }
 
 impl SessionGates {
     /// The gates of a parsed `get-sessions` command: each `--fail-on-*`
-    /// flag turns on its own gate.
-    pub fn from_matches(matches: &clap::ArgMatches) -> Self {
-        SessionGates {
+    /// flag turns on its own gate, and `--since` scopes all of them. A
+    /// `--since` that is not an RFC 3339 time, or is in the future, is an
+    /// error.
+    pub fn from_matches(matches: &clap::ArgMatches) -> Result<Self, String> {
+        Ok(SessionGates {
             whitelist: matches.get_flag("fail-on-whitelist"),
             anomalous: matches.get_flag("fail-on-anomalous"),
             blacklist: matches.get_flag("fail-on-blacklist"),
-        }
+            since: matches
+                .get_one::<String>("since")
+                .map(|text| crate::gate_scope::parse_since(text))
+                .transpose()?,
+        })
     }
+}
+
+/// What the `get-sessions` gates read from the daemon besides its session
+/// list: its RPC server (`DaemonSessionReads`), a fake in the tests. A status
+/// says whether the daemon holds such a session at all; the sessions behind a
+/// positive status are listed only to scope it (`--since`), and after the
+/// status, so the list is at least as recent as the status it dates.
+pub(crate) trait SessionGateReads {
+    fn whitelist_conformance(&self) -> Result<bool, String>;
+    /// The sessions outside the active whitelist: the capture's own list,
+    /// the one its conformance is computed from.
+    fn whitelist_exceptions(&self) -> Result<Vec<SessionInfoAPI>, String>;
+    fn anomalous_status(&self) -> Result<bool, String>;
+    fn anomalous_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
+    fn blacklisted_status(&self) -> Result<bool, String>;
+    fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
+}
+
+/// The daemon's RPC server.
+struct DaemonSessionReads;
+
+impl SessionGateReads for DaemonSessionReads {
+    fn whitelist_conformance(&self) -> Result<bool, String> {
+        rpc_get_whitelist_conformance(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn whitelist_exceptions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+        let answer = rpc_get_whitelist_exceptions(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())?;
+        exceptions_from_envelope(&answer)
+    }
+
+    fn anomalous_status(&self) -> Result<bool, String> {
+        rpc_get_anomalous_status(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn anomalous_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+        rpc_get_anomalous_sessions(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn blacklisted_status(&self) -> Result<bool, String> {
+        rpc_get_blacklisted_status(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+        rpc_get_blacklisted_sessions(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// The sessions of a `get_whitelist_exceptions` answer
+/// (`{"success": true, "exceptions": [...]}`), or why there are none to
+/// read. A daemon older than 2.3.5 answers a bare list, which the typed
+/// client already refuses.
+pub(crate) fn exceptions_from_envelope(answer: &str) -> Result<Vec<SessionInfoAPI>, String> {
+    let envelope = whitelist_envelope(answer)?;
+    let exceptions = envelope
+        .get("exceptions")
+        .cloned()
+        .ok_or_else(|| "the daemon's answer carries no exception list".to_string())?;
+    serde_json::from_value(exceptions)
+        .map_err(|e| format!("the daemon's exception list is unreadable ({})", e))
 }
 
 /// `get-sessions` from the daemon's answers: shows the sessions of `lan`
 /// (`show_sessions`: the formatted list on stdout), runs the gates asked for,
-/// each with its one line on stderr, and returns the exit code
-/// (`gates_exit`: a violation wins). A gate reads its status whatever the
-/// capture: a blacklisted or anomalous session the daemon still holds is a
-/// violation; only "none" needs a running capture to be certified. A
+/// each with its lines on stderr, and returns the exit code (`gates_exit`: a
+/// violation wins). A gate reads its status whatever the capture: a
+/// blacklisted or anomalous session the daemon still holds is a violation;
+/// only "none" needs a running capture to be certified. With `--since`, only
+/// the sessions active at or after it count (`held_sessions_count`). A
 /// session list the daemon did not answer is itself a check that could not
 /// certify (exit 2 unless a gate found a violation).
 pub(crate) fn get_sessions_report(
     lan: Result<LANSessionsAPI, String>,
     show_sessions: impl FnOnce(Vec<SessionInfoAPI>),
     gates: SessionGates,
-    whitelist_conformance: impl FnOnce() -> Result<bool, String>,
-    anomalous_status: impl FnOnce() -> Result<bool, String>,
-    blacklisted_status: impl FnOnce() -> Result<bool, String>,
+    reads: &impl SessionGateReads,
 ) -> i32 {
     let mut outcomes = Vec::new();
     let lan_state = match lan {
@@ -119,6 +199,10 @@ pub(crate) fn get_sessions_report(
         }
     };
     let capturing = lan_state.as_ref().map(|(_, capturing)| *capturing);
+    let in_scope = match gates.since {
+        Some(since) => format!(" (active since {})", since.to_rfc3339()),
+        None => String::new(),
+    };
 
     if gates.whitelist {
         let gate = match &lan_state {
@@ -127,31 +211,45 @@ pub(crate) fn get_sessions_report(
                     .to_string(),
             ),
             Some((active_whitelist, capturing)) => {
-                whitelist_session_gate(active_whitelist, *capturing, whitelist_conformance)
+                whitelist_session_gate(active_whitelist, *capturing, gates.since, reads)
             }
         };
         let violation = match &lan_state {
             Some((active_whitelist, _)) => format!(
-                "Non-conforming sessions detected (whitelist '{}')",
-                active_whitelist
+                "Non-conforming sessions detected (whitelist '{}'){}",
+                active_whitelist, in_scope
             ),
-            None => "Non-conforming sessions detected".to_string(),
+            None => format!("Non-conforming sessions detected{}", in_scope),
         };
         outcomes.push(report_session_gate("--fail-on-whitelist", &violation, gate));
     }
     if gates.anomalous {
-        let gate = session_gate("anomalous", capturing, anomalous_status);
+        let gate = session_gate(
+            "--fail-on-anomalous",
+            "anomalous",
+            capturing,
+            gates.since,
+            || reads.anomalous_status(),
+            || reads.anomalous_sessions(),
+        );
         outcomes.push(report_session_gate(
             "--fail-on-anomalous",
-            "Anomalous sessions detected",
+            &format!("Anomalous sessions detected{}", in_scope),
             gate,
         ));
     }
     if gates.blacklist {
-        let gate = session_gate("blacklisted", capturing, blacklisted_status);
+        let gate = session_gate(
+            "--fail-on-blacklist",
+            "blacklisted",
+            capturing,
+            gates.since,
+            || reads.blacklisted_status(),
+            || reads.blacklisted_sessions(),
+        );
         outcomes.push(report_session_gate(
             "--fail-on-blacklist",
-            "Blacklisted sessions detected",
+            &format!("Blacklisted sessions detected{}", in_scope),
             gate,
         ));
     }
@@ -188,24 +286,31 @@ pub(crate) enum SessionGate {
 /// `--fail-on-anomalous` and `--fail-on-blacklist`: the status is read
 /// whatever the capture. The daemon keeps the blacklisted and anomalous
 /// sessions it saw when the capture stops, so a positive is a violation
-/// with the capture on or off. "None" is certified only while the capture
-/// that observes the sessions runs (`capturing`, `None` when its state could
-/// not be read); a status call that failed certifies nothing.
+/// with the capture on or off; with `since`, only when one of the sessions
+/// behind it was active at or after `since` (`held_sessions_count`). "None"
+/// is certified only while the capture that observes the sessions runs
+/// (`capturing`, `None` when its state could not be read); a status call
+/// that failed certifies nothing.
 pub(crate) fn session_gate(
+    flag: &str,
     kind: &str,
     capturing: Option<bool>,
+    since: Option<crate::gate_scope::UtcTime>,
     status: impl FnOnce() -> Result<bool, String>,
+    sessions: impl FnOnce() -> Result<Vec<SessionInfoAPI>, String>,
 ) -> SessionGate {
     match status() {
-        Ok(true) => SessionGate::Violation,
-        Ok(false) => match capturing {
-            Some(true) => SessionGate::Clean,
-            Some(false) => SessionGate::CannotCertify(capture_off_refusal(kind)),
-            None => SessionGate::CannotCertify(format!(
-                "the capture state could not be read: no {} session is known, but none can be ruled out",
-                kind
-            )),
+        Ok(true) => match since {
+            None => SessionGate::Violation,
+            Some(scope) => {
+                if held_sessions_count(flag, kind, scope, sessions()) {
+                    SessionGate::Violation
+                } else {
+                    none_held(kind, capturing, since)
+                }
+            }
         },
+        Ok(false) => none_held(kind, capturing, since),
         Err(e) => SessionGate::CannotCertify(format!(
             "the daemon did not answer the {} session check ({}): {} sessions cannot be ruled out",
             kind, e, kind
@@ -213,24 +318,143 @@ pub(crate) fn session_gate(
     }
 }
 
+/// No such session in the gate's scope: certified only while the capture
+/// runs.
+fn none_held(
+    kind: &str,
+    capturing: Option<bool>,
+    since: Option<crate::gate_scope::UtcTime>,
+) -> SessionGate {
+    match capturing {
+        Some(true) => SessionGate::Clean,
+        Some(false) => SessionGate::CannotCertify(capture_off_refusal(kind, since)),
+        None => SessionGate::CannotCertify(format!(
+            "the capture state could not be read: no {} session{} is known, but none can be ruled out",
+            kind,
+            active_since(since)
+        )),
+    }
+}
+
+/// " active since <time>" for a scoped gate's messages, empty otherwise.
+fn active_since(since: Option<crate::gate_scope::UtcTime>) -> String {
+    since
+        .map(|since| format!(" active since {}", since.to_rfc3339()))
+        .unwrap_or_default()
+}
+
 /// Why a session check certifies "none" only with a capture (`get-sessions`
-/// and the daemon's live gate): the daemon holds no such session, and no
-/// capture runs to see a new one.
-pub(crate) fn capture_off_refusal(kind: &str) -> String {
+/// and the daemon's live gate): the daemon holds no such session (in the
+/// gate's scope, when it has one), and no capture runs to see a new one.
+pub(crate) fn capture_off_refusal(kind: &str, since: Option<crate::gate_scope::UtcTime>) -> String {
     format!(
-        "the capture is not running: no {} session is known, but none can be ruled out",
-        kind
+        "the capture is not running: no {} session{} is known, but none can be ruled out",
+        kind,
+        active_since(since)
     )
+}
+
+/// At most this many sessions of each kind are written out per gate; the
+/// rest are counted.
+const MAX_LISTED_SESSIONS: usize = 10;
+
+/// A scoped gate whose status says the daemon holds such sessions: whether
+/// any counts, that is was active at or after `since` or cannot be dated.
+/// The older ones are written to stderr as warnings, the ones that count
+/// are listed. Whatever cannot be dated counts, as an undated finding does:
+/// a list the daemon did not answer, or one that shows none of the sessions
+/// the status reports.
+fn held_sessions_count(
+    flag: &str,
+    kind: &str,
+    since: crate::gate_scope::UtcTime,
+    sessions: Result<Vec<SessionInfoAPI>, String>,
+) -> bool {
+    let since_text = since.to_rfc3339();
+    let sessions = match sessions {
+        Ok(sessions) if !sessions.is_empty() => sessions,
+        Ok(_) => {
+            eprintln!(
+                "{}: the daemon reports {} sessions but lists none to tell those active since {} from older ones: they count",
+                flag, kind, since_text
+            );
+            return true;
+        }
+        Err(e) => {
+            eprintln!(
+                "{}: the {} sessions could not be listed to tell those active since {} from older ones ({}): they count",
+                flag, kind, since_text, e
+            );
+            return true;
+        }
+    };
+    let scoped = crate::gate_scope::scope_sessions(sessions, since);
+    for session in scoped.older.iter().take(MAX_LISTED_SESSIONS) {
+        eprintln!(
+            "WARNING: {}: {} {} last active before {}: it does not fail this gate. Dismiss it if it is benign.",
+            flag,
+            kind,
+            crate::gate_scope::describe_session(session),
+            since_text
+        );
+    }
+    if scoped.older.len() > MAX_LISTED_SESSIONS {
+        eprintln!(
+            "WARNING: {}: {} more {} session(s) last active before {}",
+            flag,
+            scoped.older.len() - MAX_LISTED_SESSIONS,
+            kind,
+            since_text
+        );
+    }
+    if scoped.current.is_empty() {
+        eprintln!(
+            "{}: all {} {} session(s) the daemon holds were last active before {}: reported as warnings, not failing this gate",
+            flag,
+            scoped.older.len(),
+            kind,
+            since_text
+        );
+        return false;
+    }
+    for session in scoped.current.iter().take(MAX_LISTED_SESSIONS) {
+        eprintln!(
+            "{}: {} {}",
+            flag,
+            kind,
+            crate::gate_scope::describe_session(session)
+        );
+    }
+    if scoped.current.len() > MAX_LISTED_SESSIONS {
+        eprintln!(
+            "{}: {} more {} session(s) active since {}",
+            flag,
+            scoped.current.len() - MAX_LISTED_SESSIONS,
+            kind,
+            since_text
+        );
+    }
+    let undated = scoped.undated();
+    if undated > 0 {
+        eprintln!(
+            "{}: {} {} session(s) carry no readable last activity: they count",
+            flag, undated, kind
+        );
+    }
+    true
 }
 
 /// `--fail-on-whitelist` in `get-sessions`. The daemon serves no whitelist
 /// state without a capture (its conformance is not certified and its
 /// session list is empty), so with the capture off there is no known
 /// non-conforming session to read: `whitelist_gate` refuses before the read.
+/// With `since`, a non-conforming answer fails only when one of the
+/// sessions outside the whitelist was active at or after it.
 fn whitelist_session_gate(
     active_whitelist: &str,
     capturing: bool,
-    conformance: impl FnOnce() -> Result<bool, String>,
+    since: Option<crate::gate_scope::UtcTime>,
+    reads: &impl SessionGateReads,
 ) -> SessionGate {
     match whitelist_gate(active_whitelist, capturing) {
         WhitelistGate::NothingToCheck => {
@@ -238,9 +462,23 @@ fn whitelist_session_gate(
             SessionGate::Clean
         }
         WhitelistGate::CannotCertify(reason) => SessionGate::CannotCertify(reason),
-        WhitelistGate::Check => match conformance() {
+        WhitelistGate::Check => match reads.whitelist_conformance() {
             Ok(true) => SessionGate::Clean,
-            Ok(false) => SessionGate::Violation,
+            Ok(false) => match since {
+                None => SessionGate::Violation,
+                Some(since) => {
+                    if held_sessions_count(
+                        "--fail-on-whitelist",
+                        "non-conforming",
+                        since,
+                        reads.whitelist_exceptions(),
+                    ) {
+                        SessionGate::Violation
+                    } else {
+                        SessionGate::Clean
+                    }
+                }
+            },
             Err(e) => SessionGate::CannotCertify(format!(
                 "the daemon did not answer the whitelist check ({}): conformance cannot be certified",
                 e
@@ -5034,14 +5272,61 @@ mod whitelist_tests {
         }
     }
 
-    /// A read the gates must not make (a gate not asked for, a whitelist
-    /// with nothing to check).
-    fn not_called() -> Result<bool, String> {
-        panic!("a status the gates were not asked for was read")
+    /// What the daemon answers to each gate read. `None`: a read the gates
+    /// must not make (a gate not asked for, a whitelist with nothing to
+    /// check, a list of a status that needs no scoping); making it panics.
+    #[derive(Default)]
+    struct FakeGateReads {
+        conformance: Option<Result<bool, String>>,
+        exceptions: Option<Result<Vec<SessionInfoAPI>, String>>,
+        anomalous: Option<Result<bool, String>>,
+        anomalous_sessions: Option<Result<Vec<SessionInfoAPI>, String>>,
+        blacklisted: Option<Result<bool, String>>,
+        blacklisted_sessions: Option<Result<Vec<SessionInfoAPI>, String>>,
     }
 
-    fn rpc_error() -> Result<bool, String> {
-        Err("connection refused".to_string())
+    fn answer<T: Clone>(read: &Option<Result<T, String>>, what: &str) -> Result<T, String> {
+        read.clone()
+            .unwrap_or_else(|| panic!("a read the gates must not make: {what}"))
+    }
+
+    impl SessionGateReads for FakeGateReads {
+        fn whitelist_conformance(&self) -> Result<bool, String> {
+            answer(&self.conformance, "conformance")
+        }
+        fn whitelist_exceptions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            answer(&self.exceptions, "exceptions")
+        }
+        fn anomalous_status(&self) -> Result<bool, String> {
+            answer(&self.anomalous, "anomalous status")
+        }
+        fn anomalous_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            answer(&self.anomalous_sessions, "anomalous sessions")
+        }
+        fn blacklisted_status(&self) -> Result<bool, String> {
+            answer(&self.blacklisted, "blacklisted status")
+        }
+        fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            answer(&self.blacklisted_sessions, "blacklisted sessions")
+        }
+    }
+
+    /// The daemon answers these reads, and no other.
+    fn reads(
+        conformance: Option<Result<bool, String>>,
+        anomalous: Option<Result<bool, String>>,
+        blacklisted: Option<Result<bool, String>>,
+    ) -> FakeGateReads {
+        FakeGateReads {
+            conformance,
+            anomalous,
+            blacklisted,
+            ..Default::default()
+        }
+    }
+
+    fn rpc_error<T>() -> Option<Result<T, String>> {
+        Some(Err("connection refused".to_string()))
     }
 
     /// The daemon's session list answer, with no session in it.
@@ -5065,56 +5350,98 @@ mod whitelist_tests {
         whitelist: false,
         anomalous: true,
         blacklist: false,
+        since: None,
     };
     const BLACKLIST: SessionGates = SessionGates {
         whitelist: false,
         anomalous: false,
         blacklist: true,
+        since: None,
     };
     const WHITELIST: SessionGates = SessionGates {
         whitelist: true,
         anomalous: false,
         blacklist: false,
+        since: None,
     };
     const ALL: SessionGates = SessionGates {
         whitelist: true,
         anomalous: true,
         blacklist: true,
+        since: None,
     };
 
+    fn at(text: &str) -> crate::gate_scope::UtcTime {
+        crate::gate_scope::UtcTime::parse_rfc3339(text).expect("a time")
+    }
+
     /// Each `--fail-on-*` flag of `get-sessions` turns on its own gate and no
-    /// other.
+    /// other; `--since` scopes them, needs one of them, and must be a time
+    /// that is not in the future.
     #[test]
     fn get_sessions_flags_select_their_own_gates() {
-        let gates_of = |flags: &[&str]| {
+        let parse = |flags: &[&str]| {
             let mut args = vec!["edamame_posture", "get-sessions"];
             args.extend_from_slice(flags);
-            let matches = crate::cli::build_cli()
-                .try_get_matches_from(args)
-                .expect("get-sessions parses");
+            crate::cli::build_cli().try_get_matches_from(args)
+        };
+        let gates_of = |flags: &[&str]| {
+            let matches = parse(flags).expect("get-sessions parses");
             let (name, sub_matches) = matches.subcommand().expect("a subcommand");
             assert_eq!(name, "background-get-sessions");
             SessionGates::from_matches(sub_matches)
         };
-        assert_eq!(gates_of(&[]), SessionGates::default());
-        assert_eq!(gates_of(&["--fail-on-blacklist"]), BLACKLIST);
-        assert_eq!(gates_of(&["--fail-on-anomalous"]), ANOMALOUS);
-        assert_eq!(gates_of(&["--fail-on-whitelist"]), WHITELIST);
+        assert_eq!(gates_of(&[]), Ok(SessionGates::default()));
+        assert_eq!(gates_of(&["--fail-on-blacklist"]), Ok(BLACKLIST));
+        assert_eq!(gates_of(&["--fail-on-anomalous"]), Ok(ANOMALOUS));
+        assert_eq!(gates_of(&["--fail-on-whitelist"]), Ok(WHITELIST));
         assert_eq!(
             gates_of(&[
                 "--fail-on-whitelist",
                 "--fail-on-blacklist",
                 "--fail-on-anomalous"
             ]),
-            ALL
+            Ok(ALL)
         );
+        for gate in [
+            "--fail-on-whitelist",
+            "--fail-on-blacklist",
+            "--fail-on-anomalous",
+        ] {
+            let gates =
+                gates_of(&[gate, "--since", "2026-09-29T08:00:00Z"]).expect("a valid --since");
+            assert_eq!(gates.since, Some(at("2026-09-29T08:00:00Z")), "{gate}");
+        }
+        assert_eq!(
+            gates_of(&[
+                "--fail-on-anomalous",
+                "--fail-on-blacklist",
+                "--since",
+                "2026-09-29T10:00:00+02:00"
+            ]),
+            Ok(SessionGates {
+                anomalous: true,
+                blacklist: true,
+                since: Some(at("2026-09-29T08:00:00Z")),
+                ..SessionGates::default()
+            })
+        );
+        // A scope without a gate means nothing.
+        assert!(parse(&["--since", "2026-09-29T08:00:00Z"]).is_err());
+        // Not a time, or in the future: refused before anything is read.
+        let err = gates_of(&["--fail-on-blacklist", "--since", "yesterday"]).unwrap_err();
+        assert!(err.contains("not an RFC 3339 date-time"), "{err}");
+        let err =
+            gates_of(&["--fail-on-blacklist", "--since", "2999-01-01T00:00:00Z"]).unwrap_err();
+        assert!(err.contains("in the future"), "{err}");
     }
 
     /// `get-sessions --fail-on-anomalous` / `--fail-on-blacklist`, from the
     /// daemon's session list answer to the exit code: the capture state is
     /// the answer's. A session the daemon holds is a violation with the
     /// capture on or off; "none" passes only while the capture runs; a status
-    /// call that failed refuses.
+    /// call that failed refuses. Without `--since` the sessions behind a
+    /// positive status are not read.
     #[test]
     fn session_gates_fail_closed() {
         for gates in [ANOMALOUS, BLACKLIST] {
@@ -5123,43 +5450,44 @@ mod whitelist_tests {
             } else {
                 "blacklist"
             };
-            let report = |lan, status: fn() -> Result<bool, String>| {
-                if gates.anomalous {
-                    get_sessions_report(lan, |_| {}, gates, not_called, status, not_called)
+            let report = |lan, status: Option<Result<bool, String>>| {
+                let reads = if gates.anomalous {
+                    reads(None, status, None)
                 } else {
-                    get_sessions_report(lan, |_| {}, gates, not_called, not_called, status)
-                }
+                    reads(None, None, status)
+                };
+                get_sessions_report(lan, |_| {}, gates, &reads)
             };
-            assert_eq!(report(lan("", true), || Ok(false)), 0, "{which}: clean");
+            assert_eq!(report(lan("", true), Some(Ok(false))), 0, "{which}: clean");
             assert_eq!(
-                report(lan("", true), || Ok(true)),
+                report(lan("", true), Some(Ok(true))),
                 ERROR_CODE_MISMATCH,
                 "{which}: violation"
             );
             assert_eq!(
-                report(lan("", false), || Ok(false)),
+                report(lan("", false), Some(Ok(false))),
                 ERROR_CODE_SERVER_ERROR,
                 "{which}: capture off, none known"
             );
             assert_eq!(
-                report(lan("", false), || Ok(true)),
+                report(lan("", false), Some(Ok(true))),
                 ERROR_CODE_MISMATCH,
                 "{which}: capture off, a session the daemon still holds"
             );
             assert_eq!(
-                report(lan("", true), rpc_error),
+                report(lan("", true), rpc_error()),
                 ERROR_CODE_SERVER_ERROR,
                 "{which}: status RPC error"
             );
             // The session list itself unanswered: "none" certifies nothing,
             // a known session is still a violation.
             assert_eq!(
-                report(Err("connection refused".to_string()), || Ok(false)),
+                report(Err("connection refused".to_string()), Some(Ok(false))),
                 ERROR_CODE_SERVER_ERROR,
                 "{which}: no session list"
             );
             assert_eq!(
-                report(Err("connection refused".to_string()), || Ok(true)),
+                report(Err("connection refused".to_string()), Some(Ok(true))),
                 ERROR_CODE_MISMATCH,
                 "{which}: no session list, a known session"
             );
@@ -5169,51 +5497,38 @@ mod whitelist_tests {
     /// `--fail-on-whitelist` through the same report.
     #[test]
     fn whitelist_gate_reads_the_daemons_answer() {
-        let report = |lan, conformance: fn() -> Result<bool, String>| {
-            get_sessions_report(lan, |_| {}, WHITELIST, conformance, not_called, not_called)
+        let report = |lan, conformance: Option<Result<bool, String>>| {
+            get_sessions_report(lan, |_| {}, WHITELIST, &reads(conformance, None, None))
         };
-        assert_eq!(report(lan("", false), not_called), 0, "nothing to check");
-        assert_eq!(report(lan("custom_whitelist", true), || Ok(true)), 0);
+        assert_eq!(report(lan("", false), None), 0, "nothing to check");
+        assert_eq!(report(lan("custom_whitelist", true), Some(Ok(true))), 0);
         assert_eq!(
-            report(lan("custom_whitelist", true), || Ok(false)),
+            report(lan("custom_whitelist", true), Some(Ok(false))),
             ERROR_CODE_MISMATCH
         );
         // Capture off: the daemon serves no whitelist state, so nothing is
         // read and nothing is certified.
         assert_eq!(
-            report(lan("custom_whitelist", false), not_called),
+            report(lan("custom_whitelist", false), None),
             ERROR_CODE_SERVER_ERROR
         );
         assert_eq!(
-            report(lan("custom_whitelist", true), rpc_error),
+            report(lan("custom_whitelist", true), rpc_error()),
             ERROR_CODE_SERVER_ERROR
         );
         assert_eq!(
-            report(Err("connection refused".to_string()), not_called),
+            report(Err("connection refused".to_string()), None),
             ERROR_CODE_SERVER_ERROR
         );
         // No gate asked for: the session list alone decides.
         let none = SessionGates::default();
+        let unread = FakeGateReads::default();
         assert_eq!(
-            get_sessions_report(
-                lan("", false),
-                |_| {},
-                none,
-                not_called,
-                not_called,
-                not_called
-            ),
+            get_sessions_report(lan("", false), |_| {}, none, &unread),
             0
         );
         assert_eq!(
-            get_sessions_report(
-                Err("connection refused".to_string()),
-                |_| {},
-                none,
-                not_called,
-                not_called,
-                not_called
-            ),
+            get_sessions_report(Err("connection refused".to_string()), |_| {}, none, &unread),
             ERROR_CODE_SERVER_ERROR
         );
     }
@@ -5222,63 +5537,41 @@ mod whitelist_tests {
     /// whatever the order the gates ran in; every gate asked for is read.
     #[test]
     fn a_violation_wins_over_a_refusal() {
+        let report = |lan, reads: FakeGateReads| get_sessions_report(lan, |_| {}, ALL, &reads);
         // Whitelist violation, then a blacklist status error.
         assert_eq!(
-            get_sessions_report(
+            report(
                 lan("custom_whitelist", true),
-                |_| {},
-                ALL,
-                || Ok(false),
-                || Ok(false),
-                rpc_error
+                reads(Some(Ok(false)), Some(Ok(false)), rpc_error())
             ),
             ERROR_CODE_MISMATCH
         );
         // Anomalous violation, then the blacklist refused (capture off).
         assert_eq!(
-            get_sessions_report(
-                lan("", false),
-                |_| {},
-                ALL,
-                not_called,
-                || Ok(true),
-                || Ok(false)
-            ),
+            report(lan("", false), reads(None, Some(Ok(true)), Some(Ok(false)))),
             ERROR_CODE_MISMATCH
         );
         // Whitelist refused (capture off), then a blacklisted session held.
         assert_eq!(
-            get_sessions_report(
+            report(
                 lan("custom_whitelist", false),
-                |_| {},
-                ALL,
-                not_called,
-                || Ok(false),
-                || Ok(true)
+                reads(None, Some(Ok(false)), Some(Ok(true)))
             ),
             ERROR_CODE_MISMATCH
         );
         // The conformance call failed: the other gates are still read.
         assert_eq!(
-            get_sessions_report(
+            report(
                 lan("custom_whitelist", true),
-                |_| {},
-                ALL,
-                rpc_error,
-                || Ok(false),
-                || Ok(true)
+                reads(rpc_error(), Some(Ok(false)), Some(Ok(true)))
             ),
             ERROR_CODE_MISMATCH
         );
         // Refusals and clean answers only: 2.
         assert_eq!(
-            get_sessions_report(
+            report(
                 lan("custom_whitelist", true),
-                |_| {},
-                ALL,
-                || Ok(true),
-                rpc_error,
-                || Ok(false)
+                reads(Some(Ok(true)), rpc_error(), Some(Ok(false)))
             ),
             ERROR_CODE_SERVER_ERROR
         );
@@ -5301,16 +5594,30 @@ mod whitelist_tests {
         assert_eq!(gates_exit(&[]), 0);
     }
 
+    fn no_list() -> Result<Vec<SessionInfoAPI>, String> {
+        panic!("a list the gate must not read")
+    }
+
     #[test]
     fn session_gate_says_why_it_cannot_certify() {
-        match session_gate("anomalous", Some(false), || Ok(false)) {
+        let gate = |capturing, status: Result<bool, String>| {
+            session_gate(
+                "--fail-on-anomalous",
+                "anomalous",
+                capturing,
+                None,
+                || status,
+                no_list,
+            )
+        };
+        match gate(Some(false), Ok(false)) {
             SessionGate::CannotCertify(reason) => {
                 assert!(reason.contains("capture is not running"), "{}", reason);
                 assert!(reason.contains("anomalous"), "{}", reason);
             }
             other => panic!("expected CannotCertify, got {:?}", other),
         }
-        match session_gate("blacklisted", None, || Ok(false)) {
+        match gate(None, Ok(false)) {
             SessionGate::CannotCertify(reason) => {
                 assert!(
                     reason.contains("capture state could not be read"),
@@ -5320,7 +5627,7 @@ mod whitelist_tests {
             }
             other => panic!("expected CannotCertify, got {:?}", other),
         }
-        match session_gate("blacklisted", Some(true), || Err("timeout".to_string())) {
+        match gate(Some(true), Err("timeout".to_string())) {
             SessionGate::CannotCertify(reason) => {
                 assert!(reason.contains("did not answer"), "{}", reason);
                 assert!(reason.contains("timeout"), "{}", reason);
@@ -5328,17 +5635,249 @@ mod whitelist_tests {
             }
             other => panic!("expected CannotCertify, got {:?}", other),
         }
-        assert_eq!(
-            session_gate("blacklisted", Some(true), || Ok(false)),
-            SessionGate::Clean
-        );
+        assert_eq!(gate(Some(true), Ok(false)), SessionGate::Clean);
         for capturing in [Some(true), Some(false), None] {
             assert_eq!(
-                session_gate("blacklisted", capturing, || Ok(true)),
+                gate(capturing, Ok(true)),
                 SessionGate::Violation,
                 "a known session is a violation ({capturing:?})"
             );
         }
+        // Scoped, with only older sessions held and the capture off: the
+        // reason names the scope.
+        match session_gate(
+            "--fail-on-blacklist",
+            "blacklisted",
+            Some(false),
+            Some(at("2026-09-29T08:00:00Z")),
+            || Ok(true),
+            || Ok(vec![older()]),
+        ) {
+            SessionGate::CannotCertify(reason) => {
+                assert!(reason.contains("capture is not running"), "{reason}");
+                assert!(
+                    reason.contains(
+                        "no blacklisted session active since 2026-09-29T08:00:00Z is known"
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected CannotCertify, got {:?}", other),
+        }
+    }
+
+    use crate::gate_scope::test_sessions::session_active;
+
+    /// Last active at 07:59:59, before the 08:00 scope start.
+    fn older() -> SessionInfoAPI {
+        session_active(
+            "earlier-job",
+            "2026-09-29T07:00:00Z",
+            "2026-09-29T07:59:59Z",
+        )
+    }
+
+    /// Opened before the scope start, active after it.
+    fn carries_on() -> SessionInfoAPI {
+        session_active("carries-on", "2026-09-29T07:00:00Z", "2026-09-29T08:30:00Z")
+    }
+
+    fn undated() -> SessionInfoAPI {
+        session_active("undated", "2026-09-29T07:00:00Z", "not reported")
+    }
+
+    /// `--since` on the anomalous and blacklist gates: a positive status
+    /// fails only when a session behind it was active at or after the scope
+    /// start (by its last activity, not its start), or cannot be dated; the
+    /// sessions are listed only for a positive status; only older sessions
+    /// held is "none" in the scope, which needs the capture.
+    #[test]
+    fn scoped_session_gates_count_sessions_active_since_the_start() {
+        let since = at("2026-09-29T08:00:00Z");
+        for unscoped in [ANOMALOUS, BLACKLIST] {
+            let gates = SessionGates {
+                since: Some(since),
+                ..unscoped
+            };
+            let which = if gates.anomalous {
+                "anomalous"
+            } else {
+                "blacklist"
+            };
+            let report =
+                |lan,
+                 gates: SessionGates,
+                 status: Option<Result<bool, String>>,
+                 sessions: Option<Result<Vec<SessionInfoAPI>, String>>| {
+                    let reads = if gates.anomalous {
+                        FakeGateReads {
+                            anomalous: status,
+                            anomalous_sessions: sessions,
+                            ..Default::default()
+                        }
+                    } else {
+                        FakeGateReads {
+                            blacklisted: status,
+                            blacklisted_sessions: sessions,
+                            ..Default::default()
+                        }
+                    };
+                    get_sessions_report(lan, |_| {}, gates, &reads)
+                };
+            let held = |sessions: Vec<SessionInfoAPI>| Some(Ok(sessions));
+
+            // Older only: a warning, not a violation; "none" in the scope
+            // passes with the capture on, refuses with it off.
+            assert_eq!(
+                report(lan("", true), gates, Some(Ok(true)), held(vec![older()])),
+                0,
+                "{which}: an earlier job's session"
+            );
+            assert_eq!(
+                report(lan("", false), gates, Some(Ok(true)), held(vec![older()])),
+                ERROR_CODE_SERVER_ERROR,
+                "{which}: an earlier job's session, the capture off"
+            );
+            // Still active in the scope (opened before it), or undated: a
+            // violation, beside an older one, with the capture on or off.
+            for capturing in [true, false] {
+                for current in [carries_on(), undated()] {
+                    assert_eq!(
+                        report(
+                            lan("", capturing),
+                            gates,
+                            Some(Ok(true)),
+                            held(vec![older(), current.clone()])
+                        ),
+                        ERROR_CODE_MISMATCH,
+                        "{which}: {} (capturing {capturing})",
+                        current.uid
+                    );
+                }
+            }
+            // The scope start before and after the same session.
+            assert_eq!(
+                report(
+                    lan("", true),
+                    SessionGates {
+                        since: Some(at("2026-09-29T08:29:59Z")),
+                        ..gates
+                    },
+                    Some(Ok(true)),
+                    held(vec![carries_on()])
+                ),
+                ERROR_CODE_MISMATCH,
+                "{which}: the scope starts before its last activity"
+            );
+            assert_eq!(
+                report(
+                    lan("", true),
+                    SessionGates {
+                        since: Some(at("2026-09-29T08:30:01Z")),
+                        ..gates
+                    },
+                    Some(Ok(true)),
+                    held(vec![carries_on()])
+                ),
+                0,
+                "{which}: the scope starts after its last activity"
+            );
+            // What cannot be dated counts: no list, or a list that shows
+            // none of the sessions the status reports.
+            assert_eq!(
+                report(lan("", true), gates, Some(Ok(true)), rpc_error()),
+                ERROR_CODE_MISMATCH,
+                "{which}: the sessions could not be listed"
+            );
+            assert_eq!(
+                report(lan("", true), gates, Some(Ok(true)), held(Vec::new())),
+                ERROR_CODE_MISMATCH,
+                "{which}: the list shows none"
+            );
+            // A negative status is not listed; it is read as without --since.
+            assert_eq!(report(lan("", true), gates, Some(Ok(false)), None), 0);
+            assert_eq!(
+                report(lan("", false), gates, Some(Ok(false)), None),
+                ERROR_CODE_SERVER_ERROR
+            );
+            assert_eq!(
+                report(lan("", true), gates, rpc_error(), None),
+                ERROR_CODE_SERVER_ERROR
+            );
+            // Without --since, an earlier job's session fails the gate, unread.
+            assert_eq!(
+                report(lan("", true), unscoped, Some(Ok(true)), None),
+                ERROR_CODE_MISMATCH,
+                "{which}: unscoped"
+            );
+        }
+    }
+
+    /// `--since` on the whitelist gate: a non-conforming answer fails only
+    /// when one of the sessions outside the whitelist was active at or after
+    /// the scope start, or cannot be dated.
+    #[test]
+    fn scoped_whitelist_gate_counts_sessions_active_since_the_start() {
+        let gates = SessionGates {
+            since: Some(at("2026-09-29T08:00:00Z")),
+            ..WHITELIST
+        };
+        let report =
+            |conformance: Option<Result<bool, String>>,
+             exceptions: Option<Result<Vec<SessionInfoAPI>, String>>| {
+                let reads = FakeGateReads {
+                    conformance,
+                    exceptions,
+                    ..Default::default()
+                };
+                get_sessions_report(lan("custom_whitelist", true), |_| {}, gates, &reads)
+            };
+        assert_eq!(report(Some(Ok(false)), Some(Ok(vec![older()]))), 0);
+        assert_eq!(
+            report(Some(Ok(false)), Some(Ok(vec![older(), carries_on()]))),
+            ERROR_CODE_MISMATCH
+        );
+        assert_eq!(
+            report(Some(Ok(false)), Some(Ok(vec![undated()]))),
+            ERROR_CODE_MISMATCH
+        );
+        assert_eq!(report(Some(Ok(false)), rpc_error()), ERROR_CODE_MISMATCH);
+        assert_eq!(
+            report(Some(Ok(false)), Some(Ok(Vec::new()))),
+            ERROR_CODE_MISMATCH
+        );
+        // Conforming: nothing listed.
+        assert_eq!(report(Some(Ok(true)), None), 0);
+        assert_eq!(report(rpc_error(), None), ERROR_CODE_SERVER_ERROR);
+        // The capture off: refused before any read, scope or not.
+        assert_eq!(
+            get_sessions_report(
+                lan("custom_whitelist", false),
+                |_| {},
+                gates,
+                &FakeGateReads::default()
+            ),
+            ERROR_CODE_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn exceptions_are_read_from_their_envelope() {
+        let session = older();
+        let answer =
+            serde_json::json!({"success": true, "exceptions": [session.clone()]}).to_string();
+        assert_eq!(exceptions_from_envelope(&answer), Ok(vec![session]));
+        assert_eq!(
+            exceptions_from_envelope(r#"{"success":true,"exceptions":[]}"#),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            exceptions_from_envelope(r#"{"success":false,"error":"capture not running"}"#),
+            Err("capture not running".to_string())
+        );
+        assert!(exceptions_from_envelope(r#"{"success":true}"#).is_err());
+        assert!(exceptions_from_envelope(r#"{"success":true,"exceptions":3}"#).is_err());
+        assert!(exceptions_from_envelope("[]").is_err());
     }
 
     #[test]

@@ -70,6 +70,13 @@ pub fn background_process(
             gate_since.origin
         );
     }
+    if cancel_on_violation && (fail_on_whitelist || fail_on_blacklist) {
+        info!(
+            "Live session checks: count sessions active since {} ({}); older sessions the daemon holds are logged as warnings",
+            gate_since.since.to_rfc3339(),
+            gate_since.origin
+        );
+    }
 
     // We are using the logger as we are in the background process
 
@@ -268,6 +275,7 @@ pub fn background_process(
         blacklist: fail_on_blacklist,
         findings: fail_on_findings,
         include_local_traffic: local_traffic,
+        scope: gate_since,
     };
     loop {
         // Sleep for 5 seconds
@@ -346,6 +354,10 @@ struct PolicyViolations {
     /// Why the attack pattern detector's count certifies nothing this cycle
     /// (off, stalled, withheld past its budget, unreadable).
     detector_refusal: Option<String>,
+    /// Sessions a check found but left out: last active before the gate's
+    /// scope start (`LiveGateChecks::scope`). They cancel nothing and are
+    /// logged once each.
+    older_sessions: Vec<(LiveCheck, SessionInfoAPI)>,
 }
 
 impl PolicyViolations {
@@ -406,6 +418,10 @@ struct LiveGateChecks {
     blacklist: bool,
     findings: bool,
     include_local_traffic: bool,
+    /// Where the session checks' scope starts (`GateSince::for_this_daemon`,
+    /// the findings check's too): a session last active before it cancels
+    /// nothing.
+    scope: crate::gate_scope::GateSince,
 }
 
 /// A check of the live gate, as its log names it.
@@ -435,10 +451,12 @@ impl LiveCheck {
 /// What each live-gate check could not certify, logged as news: when a
 /// refusal starts, when its reason changes, and once when it ends; never
 /// every cycle. A reason that differs only in a duration (a wait that
-/// grows) is the same reason (`reason_shape`).
+/// grows) is the same reason (`reason_shape`). The sessions a check left
+/// out as older than its scope are logged once each (`note_older`).
 #[derive(Default)]
 struct RefusalLog {
     current: std::collections::BTreeMap<LiveCheck, String>,
+    older_logged: std::collections::BTreeSet<(LiveCheck, String)>,
 }
 
 impl RefusalLog {
@@ -478,6 +496,28 @@ impl RefusalLog {
             }
         }
         lines
+    }
+
+    /// The lines for the sessions left out as older than `scope` that were
+    /// not logged yet, one per check and session uid.
+    fn note_older(
+        &mut self,
+        older: &[(LiveCheck, SessionInfoAPI)],
+        scope: &crate::gate_scope::GateSince,
+    ) -> Vec<String> {
+        older
+            .iter()
+            .filter(|(check, session)| self.older_logged.insert((*check, session.uid.clone())))
+            .map(|(check, session)| {
+                format!(
+                    "Live gate: {} leaves out a session last active before {} ({}): {}. It does not cancel the pipeline.",
+                    check.label(),
+                    scope.since.to_rfc3339(),
+                    scope.origin,
+                    crate::gate_scope::describe_session(session)
+                )
+            })
+            .collect()
     }
 }
 
@@ -548,7 +588,8 @@ fn live_gate_cycle(
     refusal_log: &mut RefusalLog,
 ) -> LiveGateCycle {
     let violations = collect_policy_violations(reads, findings, checks);
-    let log = refusal_log.note(&violations.refusals());
+    let mut log = refusal_log.note(&violations.refusals());
+    log.extend(refusal_log.note_older(&violations.older_sessions, &checks.scope));
     LiveGateCycle { violations, log }
 }
 
@@ -646,6 +687,8 @@ struct SessionChecks {
     blacklisted: usize,
     whitelist_refusal: Option<String>,
     blacklist_refusal: Option<String>,
+    /// Found, but last active before the scope start: no violation.
+    older: Vec<(LiveCheck, SessionInfoAPI)>,
 }
 
 /// Fails closed, as `get-sessions` does, each check on its own: a read the
@@ -654,49 +697,68 @@ struct SessionChecks {
 /// (on, off, or its state unanswered): the daemon keeps those it saw when
 /// the capture stops, and a session it holds is a violation; only "none"
 /// needs a running capture. The whitelist check refuses without a capture
-/// (`whitelist_gate`): the daemon serves no whitelist state then.
+/// (`whitelist_gate`): the daemon serves no whitelist state then. A session
+/// either check finds counts only when it was active at or after the
+/// scope start, or cannot be dated (`gate_scope::scope_sessions`); an older
+/// one is set aside, and "none" in the scope needs the capture as "none"
+/// does.
 fn collect_session_violations(
     reads: &impl LiveSessionReads,
-    fail_on_whitelist: bool,
-    fail_on_blacklist: bool,
-    include_local_traffic: bool,
+    live_checks: &LiveGateChecks,
 ) -> SessionChecks {
     let mut checks = SessionChecks::default();
-    if !fail_on_whitelist && !fail_on_blacklist {
+    if !live_checks.whitelist && !live_checks.blacklist {
         return checks;
     }
+    let since = live_checks.scope.since;
     let capturing = reads.is_capturing();
 
-    if fail_on_whitelist {
-        match whitelist_violations(reads, &capturing, include_local_traffic) {
+    if live_checks.whitelist {
+        match whitelist_violations(reads, &capturing, live_checks.include_local_traffic) {
             Ok(non_conforming) => {
-                checks.non_conforming = non_conforming.len();
-                checks.sessions.extend(non_conforming);
+                let scoped = crate::gate_scope::scope_sessions(non_conforming, since);
+                checks.non_conforming = scoped.current.len();
+                checks.sessions.extend(scoped.current);
+                checks.older.extend(
+                    scoped
+                        .older
+                        .into_iter()
+                        .map(|session| (LiveCheck::Whitelist, session)),
+                );
             }
             Err(refusal) => checks.whitelist_refusal = Some(refusal),
         }
     }
 
-    if fail_on_blacklist {
+    if live_checks.blacklist {
         match reads.blacklisted_sessions() {
             Ok(mut blacklisted) => {
-                if !include_local_traffic {
+                if !live_checks.include_local_traffic {
                     blacklisted = filter_global_sessions(blacklisted);
                 }
-                if !blacklisted.is_empty() {
-                    checks.blacklisted = blacklisted.len();
-                    checks.sessions.extend(blacklisted);
+                let scoped = crate::gate_scope::scope_sessions(blacklisted, since);
+                checks.older.extend(
+                    scoped
+                        .older
+                        .into_iter()
+                        .map(|session| (LiveCheck::Blacklist, session)),
+                );
+                if !scoped.current.is_empty() {
+                    checks.blacklisted = scoped.current.len();
+                    checks.sessions.extend(scoped.current);
                 } else {
                     match &capturing {
                         Ok(true) => {}
                         Ok(false) => {
-                            checks.blacklist_refusal =
-                                Some(crate::background::capture_off_refusal("blacklisted"))
+                            checks.blacklist_refusal = Some(
+                                crate::background::capture_off_refusal("blacklisted", Some(since)),
+                            )
                         }
                         Err(e) => {
                             checks.blacklist_refusal = Some(format!(
-                                "the capture state could not be read ({}): no blacklisted session is known, but none can be ruled out",
-                                e
+                                "the capture state could not be read ({}): no blacklisted session active since {} is known, but none can be ruled out",
+                                e,
+                                since.to_rfc3339()
                             ))
                         }
                     }
@@ -776,12 +838,7 @@ fn collect_policy_violations(
     findings: impl FnOnce() -> Result<(u64, String), String>,
     checks: &LiveGateChecks,
 ) -> PolicyViolations {
-    let sessions = collect_session_violations(
-        reads,
-        checks.whitelist,
-        checks.blacklist,
-        checks.include_local_traffic,
-    );
+    let sessions = collect_session_violations(reads, checks);
 
     let mut vulnerability_findings = 0u64;
     let mut vulnerability_label = "HIGH/CRITICAL severity".to_string();
@@ -805,6 +862,7 @@ fn collect_policy_violations(
         whitelist_refusal: sessions.whitelist_refusal,
         blacklist_refusal: sessions.blacklist_refusal,
         detector_refusal,
+        older_sessions: sessions.older,
     }
 }
 
@@ -1709,6 +1767,25 @@ mod live_gate_tests {
         }
     }
 
+    fn scope_from(since: &str) -> crate::gate_scope::GateSince {
+        crate::gate_scope::GateSince {
+            since: crate::gate_scope::UtcTime::parse_rfc3339(since).expect("a time"),
+            origin: "this job's setup",
+        }
+    }
+
+    /// The session checks asked for, scoped from before any session of
+    /// these tests; no findings check.
+    fn asked(whitelist: bool, blacklist: bool, include_local_traffic: bool) -> LiveGateChecks {
+        LiveGateChecks {
+            whitelist,
+            blacklist,
+            findings: false,
+            include_local_traffic,
+            scope: scope_from("1970-01-01T00:00:00Z"),
+        }
+    }
+
     fn refusal_says(refusal: &Option<String>, words: &[&str]) {
         let refusal = refusal.as_deref().expect("a refusal");
         for word in words {
@@ -1722,7 +1799,7 @@ mod live_gate_tests {
     /// a clean answer passes, a non-conforming session is a violation.
     #[test]
     fn live_whitelist_check_fails_closed() {
-        let checks = collect_session_violations(&capture_off(), true, false, true);
+        let checks = collect_session_violations(&capture_off(), &asked(true, false, true));
         assert!(checks.sessions.is_empty());
         refusal_says(
             &checks.whitelist_refusal,
@@ -1735,13 +1812,13 @@ mod live_gate_tests {
             let mut none_active = capture_off();
             none_active.capturing = capturing;
             none_active.whitelist = Ok(String::new());
-            let checks = collect_session_violations(&none_active, true, false, true);
+            let checks = collect_session_violations(&none_active, &asked(true, false, true));
             assert!(checks.sessions.is_empty() && checks.whitelist_refusal.is_none());
         }
 
         let mut no_state = capturing_clean();
         no_state.capturing = failed();
-        let checks = collect_session_violations(&no_state, true, false, true);
+        let checks = collect_session_violations(&no_state, &asked(true, false, true));
         refusal_says(
             &checks.whitelist_refusal,
             &["capture state could not be read", "connection refused"],
@@ -1749,7 +1826,7 @@ mod live_gate_tests {
 
         let mut no_name = capturing_clean();
         no_name.whitelist = failed();
-        let checks = collect_session_violations(&no_name, true, false, true);
+        let checks = collect_session_violations(&no_name, &asked(true, false, true));
         refusal_says(
             &checks.whitelist_refusal,
             &["active whitelist could not be read"],
@@ -1757,7 +1834,7 @@ mod live_gate_tests {
 
         let mut no_conformance = capturing_clean();
         no_conformance.conformance = failed();
-        let checks = collect_session_violations(&no_conformance, true, false, true);
+        let checks = collect_session_violations(&no_conformance, &asked(true, false, true));
         refusal_says(
             &checks.whitelist_refusal,
             &["did not answer the whitelist check"],
@@ -1766,12 +1843,12 @@ mod live_gate_tests {
         let mut no_list = capturing_clean();
         no_list.conformance = Ok(false);
         no_list.lan = failed();
-        let checks = collect_session_violations(&no_list, true, false, true);
+        let checks = collect_session_violations(&no_list, &asked(true, false, true));
         assert!(checks.sessions.is_empty());
         refusal_says(&checks.whitelist_refusal, &["could not be read"]);
 
         // Clean.
-        let checks = collect_session_violations(&capturing_clean(), true, false, true);
+        let checks = collect_session_violations(&capturing_clean(), &asked(true, false, true));
         assert!(checks.sessions.is_empty() && checks.whitelist_refusal.is_none());
 
         // Violation: the non-conforming session is listed and counted.
@@ -1781,7 +1858,7 @@ mod live_gate_tests {
             session("conforming", WhitelistState::Conforming),
             session("outside", WhitelistState::NonConforming),
         ]);
-        let checks = collect_session_violations(&violation, true, false, true);
+        let checks = collect_session_violations(&violation, &asked(true, false, true));
         assert!(checks.whitelist_refusal.is_none());
         assert_eq!(checks.sessions.len(), 1);
         assert_eq!(checks.sessions[0].uid, "outside");
@@ -1794,7 +1871,7 @@ mod live_gate_tests {
     /// the daemon did not answer is a refusal of this check.
     #[test]
     fn live_blacklist_check_reads_what_the_daemon_holds() {
-        let checks = collect_session_violations(&capture_off(), false, true, true);
+        let checks = collect_session_violations(&capture_off(), &asked(false, true, true));
         assert!(checks.sessions.is_empty());
         refusal_says(
             &checks.blacklist_refusal,
@@ -1805,7 +1882,7 @@ mod live_gate_tests {
             let mut held = capture_off();
             held.capturing = capturing.clone();
             held.blacklisted = Ok(vec![session("held", WhitelistState::Unknown)]);
-            let checks = collect_session_violations(&held, false, true, true);
+            let checks = collect_session_violations(&held, &asked(false, true, true));
             assert_eq!(checks.blacklist_refusal, None, "{capturing:?}");
             assert_eq!(checks.sessions.len(), 1, "{capturing:?}");
             assert_eq!(checks.sessions[0].uid, "held");
@@ -1815,7 +1892,7 @@ mod live_gate_tests {
         // The capture state unanswered and none held: a refusal.
         let mut unknown = capture_off();
         unknown.capturing = failed();
-        let checks = collect_session_violations(&unknown, false, true, true);
+        let checks = collect_session_violations(&unknown, &asked(false, true, true));
         assert!(checks.sessions.is_empty());
         refusal_says(
             &checks.blacklist_refusal,
@@ -1827,7 +1904,7 @@ mod live_gate_tests {
             let mut no_list = capturing_clean();
             no_list.capturing = capturing;
             no_list.blacklisted = failed();
-            let checks = collect_session_violations(&no_list, false, true, true);
+            let checks = collect_session_violations(&no_list, &asked(false, true, true));
             assert!(checks.sessions.is_empty());
             refusal_says(
                 &checks.blacklist_refusal,
@@ -1838,7 +1915,7 @@ mod live_gate_tests {
             );
         }
 
-        let checks = collect_session_violations(&capturing_clean(), false, true, true);
+        let checks = collect_session_violations(&capturing_clean(), &asked(false, true, true));
         assert!(checks.sessions.is_empty() && checks.blacklist_refusal.is_none());
     }
 
@@ -1854,25 +1931,25 @@ mod live_gate_tests {
 
         let mut local_only = capture_off();
         local_only.blacklisted = Ok(vec![local.clone()]);
-        let checks = collect_session_violations(&local_only, false, true, false);
+        let checks = collect_session_violations(&local_only, &asked(false, true, false));
         assert!(checks.sessions.is_empty());
         refusal_says(&checks.blacklist_refusal, &["capture is not running"]);
 
         // The same list with local traffic included: a violation.
-        let checks = collect_session_violations(&local_only, false, true, true);
+        let checks = collect_session_violations(&local_only, &asked(false, true, true));
         assert_eq!(checks.blacklist_refusal, None);
         assert_eq!(checks.sessions.len(), 1);
 
         // Capture on, only local sessions held: clean.
         let mut capturing_local = capturing_clean();
         capturing_local.blacklisted = Ok(vec![local.clone()]);
-        let checks = collect_session_violations(&capturing_local, false, true, false);
+        let checks = collect_session_violations(&capturing_local, &asked(false, true, false));
         assert!(checks.sessions.is_empty() && checks.blacklist_refusal.is_none());
 
         // A global session held beside it: a violation, the local one left out.
         let mut both = capture_off();
         both.blacklisted = Ok(vec![local, global]);
-        let checks = collect_session_violations(&both, false, true, false);
+        let checks = collect_session_violations(&both, &asked(false, true, false));
         assert_eq!(checks.blacklist_refusal, None);
         assert_eq!(checks.sessions.len(), 1);
         assert_eq!(checks.sessions[0].uid, "global");
@@ -1888,17 +1965,200 @@ mod live_gate_tests {
             lan: not_read(),
             blacklisted: not_read(),
         };
-        let checks = collect_session_violations(&unread, false, false, true);
+        let checks = collect_session_violations(&unread, &asked(false, false, true));
         assert!(checks.sessions.is_empty());
         assert!(checks.whitelist_refusal.is_none() && checks.blacklist_refusal.is_none());
     }
 
-    const EVERY_CHECK: LiveGateChecks = LiveGateChecks {
-        whitelist: true,
-        blacklist: true,
-        findings: true,
-        include_local_traffic: true,
-    };
+    /// A session with the given whitelist state, started at `start` and last
+    /// active at `last_activity`.
+    fn session_at(
+        uid: &str,
+        state: WhiteListStateAPI,
+        start: &str,
+        last_activity: &str,
+    ) -> SessionInfoAPI {
+        let mut session =
+            crate::gate_scope::test_sessions::session_active(uid, start, last_activity);
+        session.is_whitelisted = state;
+        session
+    }
+
+    /// The session checks with this job's scope (from 08:00).
+    fn scoped(whitelist: bool, blacklist: bool) -> LiveGateChecks {
+        LiveGateChecks {
+            scope: scope_from("2026-09-29T08:00:00Z"),
+            ..asked(whitelist, blacklist, true)
+        }
+    }
+
+    /// On a persistent runner the daemon holds the sessions of earlier jobs.
+    /// A blacklisted or non-conforming session last active before the
+    /// scope start is set aside and cancels nothing; one active at or after
+    /// it counts, one opened before it and still active after it included,
+    /// and so does one that cannot be dated. "None" in the scope still needs
+    /// the capture.
+    #[test]
+    fn live_session_checks_count_only_sessions_active_in_their_scope() {
+        let older = || {
+            session_at(
+                "earlier-job",
+                WhiteListStateAPI::NonConforming,
+                "2026-09-29T07:00:00Z",
+                "2026-09-29T07:59:59Z",
+            )
+        };
+        let carries_on = session_at(
+            "carries-on",
+            WhiteListStateAPI::NonConforming,
+            "2026-09-29T07:00:00Z",
+            "2026-09-29T08:00:30Z",
+        );
+        let undated = session_at(
+            "undated",
+            WhiteListStateAPI::NonConforming,
+            "2026-09-29T07:00:00Z",
+            "not reported",
+        );
+
+        // An older blacklisted session held, the capture on: nothing to
+        // cancel, nothing refused, the session set aside.
+        let mut held = capturing_clean();
+        held.blacklisted = Ok(vec![older()]);
+        let checks = collect_session_violations(&held, &scoped(false, true));
+        assert!(checks.sessions.is_empty());
+        assert_eq!(checks.blacklisted, 0);
+        assert_eq!(checks.blacklist_refusal, None);
+        assert_eq!(checks.older.len(), 1);
+        assert_eq!(checks.older[0].0, LiveCheck::Blacklist);
+        assert_eq!(checks.older[0].1.uid, "earlier-job");
+
+        // The same with the capture off: no session in the scope is known,
+        // and none can be ruled out.
+        let mut held_off = capture_off();
+        held_off.blacklisted = Ok(vec![older()]);
+        let checks = collect_session_violations(&held_off, &scoped(false, true));
+        assert!(checks.sessions.is_empty());
+        refusal_says(
+            &checks.blacklist_refusal,
+            &[
+                "capture is not running",
+                "active since 2026-09-29T08:00:00Z",
+            ],
+        );
+
+        // Still active in the scope, or undated: a violation, with the
+        // capture on or off.
+        for current in [carries_on.clone(), undated.clone()] {
+            for mut reads in [capturing_clean(), capture_off()] {
+                reads.blacklisted = Ok(vec![older(), current.clone()]);
+                let checks = collect_session_violations(&reads, &scoped(false, true));
+                assert_eq!(checks.blacklisted, 1, "{}", current.uid);
+                assert_eq!(checks.sessions[0].uid, current.uid);
+                assert_eq!(checks.blacklist_refusal, None);
+                assert_eq!(checks.older.len(), 1);
+            }
+        }
+
+        // The whitelist check: only the sessions outside the whitelist that
+        // were active in the scope count.
+        let mut outside = capturing_clean();
+        outside.conformance = Ok(false);
+        outside.lan = Ok(vec![older(), carries_on.clone(), undated.clone()]);
+        let checks = collect_session_violations(&outside, &scoped(true, false));
+        assert_eq!(checks.non_conforming, 2);
+        let uids: Vec<_> = checks.sessions.iter().map(|s| s.uid.as_str()).collect();
+        assert_eq!(uids, ["carries-on", "undated"]);
+        assert_eq!(checks.older.len(), 1);
+        assert_eq!(checks.older[0].0, LiveCheck::Whitelist);
+
+        let mut only_older = capturing_clean();
+        only_older.conformance = Ok(false);
+        only_older.lan = Ok(vec![older()]);
+        let checks = collect_session_violations(&only_older, &scoped(true, false));
+        assert!(checks.sessions.is_empty() && checks.whitelist_refusal.is_none());
+        assert_eq!(checks.older.len(), 1);
+
+        // Without a scope that starts after it, the same session counts.
+        let checks = collect_session_violations(&held, &asked(false, true, true));
+        assert_eq!(checks.blacklisted, 1);
+        assert!(checks.older.is_empty());
+    }
+
+    /// A cycle with an older session held cancels nothing and logs the
+    /// session once, without its command line; a session active in the
+    /// scope cancels.
+    #[test]
+    fn a_live_gate_cycle_logs_an_older_session_once_and_cancels_on_a_current_one() {
+        let checks = LiveGateChecks {
+            findings: false,
+            ..scoped(true, true)
+        };
+        let mut older = session_at(
+            "earlier-job",
+            WhiteListStateAPI::Unknown,
+            "2026-09-29T07:00:00Z",
+            "2026-09-29T07:30:00Z",
+        );
+        let mut l7 = edamame_core::api::api_flodbadd::SessionL7API::from(
+            flodbadd::sessions::SessionL7::default(),
+        );
+        l7.process_name = "curl".to_string();
+        l7.cmd = vec!["curl".to_string(), "--secret-argv".to_string()];
+        older.l7 = Some(l7);
+        let mut held = capturing_clean();
+        held.blacklisted = Ok(vec![older.clone()]);
+        let mut log = RefusalLog::default();
+
+        let cycle = live_gate_cycle(&held, || unreachable!(), &checks, &mut log);
+        assert!(
+            cycle.violations.is_empty(),
+            "an older session cancels nothing"
+        );
+        assert_eq!(cycle.log.len(), 1, "{:?}", cycle.log);
+        let line = &cycle.log[0];
+        assert!(line.contains("the blacklist check leaves out a session last active before 2026-09-29T08:00:00Z (this job's setup)"), "{line}");
+        assert!(
+            line.contains("earlier-job") && line.contains("process curl"),
+            "{line}"
+        );
+        assert!(!line.contains("--secret-argv"), "{line}");
+
+        // The next cycles: logged once.
+        let cycle = live_gate_cycle(&held, || unreachable!(), &checks, &mut log);
+        assert!(
+            cycle.violations.is_empty() && cycle.log.is_empty(),
+            "{:?}",
+            cycle.log
+        );
+
+        // A session active since the scope start held beside it: a cancel.
+        held.blacklisted = Ok(vec![
+            older,
+            session_at(
+                "this-job",
+                WhiteListStateAPI::Unknown,
+                "2026-09-29T08:05:00Z",
+                "2026-09-29T08:06:00Z",
+            ),
+        ]);
+        let cycle = live_gate_cycle(&held, || unreachable!(), &checks, &mut log);
+        assert_eq!(cycle.violations.blacklisted, 1);
+        assert_eq!(cycle.violations.sessions[0].uid, "this-job");
+        assert!(cycle.log.is_empty(), "{:?}", cycle.log);
+    }
+
+    /// Every check, with a scope that starts before any session of these
+    /// tests.
+    fn every_check() -> LiveGateChecks {
+        LiveGateChecks {
+            whitelist: true,
+            blacklist: true,
+            findings: true,
+            include_local_traffic: true,
+            scope: scope_from("1970-01-01T00:00:00Z"),
+        }
+    }
 
     fn detector_off() -> Result<(u64, String), String> {
         Err("Attack pattern detector is not running".to_string())
@@ -1921,7 +2181,7 @@ mod live_gate_tests {
         let cycle = live_gate_cycle(
             &no_state,
             two_findings,
-            &EVERY_CHECK,
+            &every_check(),
             &mut RefusalLog::default(),
         );
         let violations = &cycle.violations;
@@ -1943,7 +2203,7 @@ mod live_gate_tests {
         let cycle = live_gate_cycle(
             &down,
             two_findings,
-            &EVERY_CHECK,
+            &every_check(),
             &mut RefusalLog::default(),
         );
         assert_eq!(cycle.violations.vulnerability_findings, 2);
@@ -1960,7 +2220,7 @@ mod live_gate_tests {
         let cycle = live_gate_cycle(
             &no_blacklist,
             || Ok((0, "HIGH/CRITICAL severity".to_string())),
-            &EVERY_CHECK,
+            &every_check(),
             &mut RefusalLog::default(),
         );
         assert_eq!(cycle.violations.non_conforming, 1);
@@ -1974,7 +2234,7 @@ mod live_gate_tests {
         let cycle = live_gate_cycle(
             &no_name,
             detector_off,
-            &EVERY_CHECK,
+            &every_check(),
             &mut RefusalLog::default(),
         );
         assert_eq!(cycle.violations.blacklisted, 1);
@@ -1991,7 +2251,7 @@ mod live_gate_tests {
         let mut log = RefusalLog::default();
 
         // Capture off, nothing held, detector off: three refusals, no cancel.
-        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&capture_off(), detector_off, &every_check(), &mut log);
         assert!(cycle.violations.is_empty(), "a refusal cancels nothing");
         assert_eq!(cycle.log.len(), 3, "{:?}", cycle.log);
         assert!(
@@ -2011,14 +2271,14 @@ mod live_gate_tests {
         );
 
         // The same state again: nothing is news.
-        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&capture_off(), detector_off, &every_check(), &mut log);
         assert!(cycle.log.is_empty(), "{:?}", cycle.log);
 
         // The capture state unanswered: both session checks still refuse,
         // for another reason; the detector's refusal is unchanged.
         let mut no_state = capture_off();
         no_state.capturing = failed();
-        let cycle = live_gate_cycle(&no_state, detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&no_state, detector_off, &every_check(), &mut log);
         assert!(cycle.violations.is_empty());
         assert_eq!(cycle.log.len(), 2, "{:?}", cycle.log);
         assert!(cycle
@@ -2034,7 +2294,7 @@ mod live_gate_tests {
         // cancels; the blacklist check certifies again.
         let mut held = capture_off();
         held.blacklisted = Ok(vec![session("held", WhitelistState::Unknown)]);
-        let cycle = live_gate_cycle(&held, detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&held, detector_off, &every_check(), &mut log);
         assert!(
             !cycle.violations.is_empty(),
             "a held blacklisted session cancels"
@@ -2054,7 +2314,7 @@ mod live_gate_tests {
         let cycle = live_gate_cycle(
             &capturing_clean(),
             || Ok((0, "HIGH/CRITICAL severity".to_string())),
-            &EVERY_CHECK,
+            &every_check(),
             &mut log,
         );
         assert!(cycle.violations.is_empty());
@@ -2074,6 +2334,7 @@ mod live_gate_tests {
             blacklist: true,
             findings: false,
             include_local_traffic: true,
+            scope: scope_from("1970-01-01T00:00:00Z"),
         };
         let cycle = live_gate_cycle(
             &capturing_clean(),
@@ -2091,7 +2352,7 @@ mod live_gate_tests {
     fn a_cycle_reaches_the_log_with_the_reason_of_its_cancel() {
         let mut written = Vec::new();
         let mut log = RefusalLog::default();
-        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&capture_off(), detector_off, &every_check(), &mut log);
         let expected = cycle.log.clone();
         assert_eq!(expected.len(), 3);
         let cancel = report_live_gate_cycle(cycle, |line| written.push(line.to_string()));
@@ -2106,7 +2367,7 @@ mod live_gate_tests {
         ]);
         held.blacklisted = Ok(vec![session("held-secret-argv", WhitelistState::Unknown)]);
         let mut written = Vec::new();
-        let cycle = live_gate_cycle(&held, two_findings, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&held, two_findings, &every_check(), &mut log);
         let lines = cycle.log.clone();
         let cancel = report_live_gate_cycle(cycle, |line| written.push(line.to_string()))
             .expect("violations cancel");
@@ -2138,7 +2399,7 @@ mod live_gate_tests {
         let cycle = live_gate_cycle(
             &capturing_clean(),
             two_findings,
-            &EVERY_CHECK,
+            &every_check(),
             &mut RefusalLog::default(),
         );
         let mut written = Vec::new();

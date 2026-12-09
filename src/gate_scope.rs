@@ -1,4 +1,4 @@
-//! Job scope of the attack pattern gates.
+//! Job scope of the attack pattern gates and the session gates.
 //!
 //! On a persistent CI runner the daemon and its finding history outlive the
 //! job: a finding an earlier job left active (never triaged, never dismissed)
@@ -20,7 +20,25 @@
 //! `first_detected` (RFC 3339 UTC), reported since edamame_core 2.0.3. A
 //! finding without a readable one counts: an undated finding is never assumed
 //! to be old.
+//!
+//! The session gates are scoped the same way, from the same start: the
+//! daemon keeps the sessions it saw, so a blacklisted, anomalous or
+//! non-conforming session of an earlier job would fail every later job on
+//! that runner.
+//!
+//! - `get-sessions --fail-on-* --since <RFC 3339>`: edamame_posture_action
+//!   passes its job's setup time, as it does to the findings gate.
+//! - The daemon's live session checks (`--fail-on-whitelist`,
+//!   `--fail-on-blacklist` with `--cancel-on-violation`): the live gate's
+//!   start above.
+//!
+//! A session counts when it was active at or after the scope start: its last
+//! activity (`stats.last_activity`), not its start, so a connection opened
+//! before the job that carries traffic during it counts. A session without a
+//! readable last activity counts. Older sessions are reported as warnings;
+//! nothing is dismissed.
 
+use edamame_core::api::api_flodbadd::SessionInfoAPI;
 use serde_json::Value;
 
 /// The start of the CI job's setup, RFC 3339 UTC. Exported by
@@ -42,7 +60,7 @@ pub fn parse_since(text: &str) -> Result<UtcTime, String> {
     })?;
     if since > UtcTime::now().plus_secs(MAX_FUTURE_SKEW_SECS) {
         return Err(format!(
-            "--since '{}' is in the future: no finding could fail the gate",
+            "--since '{}' is in the future: nothing could fail the gate",
             text
         ));
     }
@@ -226,7 +244,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// Where a gate's scope starts, and why.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateSince {
     pub since: UtcTime,
     /// What the time is, for the messages: "this job's setup" or "this
@@ -370,6 +388,74 @@ pub fn scope_findings(report_json: &str, since: UtcTime) -> Option<ScopedFinding
         }
     }
     Some(scoped)
+}
+
+/// The sessions a session gate found, split at a scope start by their last
+/// activity.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScopedSessions {
+    /// Active at or after the scope start, or without a readable last
+    /// activity: these fail the gate.
+    pub current: Vec<SessionInfoAPI>,
+    /// Last active before the scope start: warnings only.
+    pub older: Vec<SessionInfoAPI>,
+}
+
+impl ScopedSessions {
+    pub fn undated(&self) -> usize {
+        self.current
+            .iter()
+            .filter(|session| session_last_activity(session).is_none())
+            .count()
+    }
+}
+
+/// A session's last activity, when readable. Its start is not used: a
+/// connection opened before the scope start that is still carrying traffic
+/// after it was active in the scope.
+pub fn session_last_activity(session: &SessionInfoAPI) -> Option<UtcTime> {
+    UtcTime::parse_rfc3339(&session.stats.last_activity)
+}
+
+/// Split `sessions` at `since`: last active before it is older; at or after
+/// it, or undated, is current.
+pub fn scope_sessions(sessions: Vec<SessionInfoAPI>, since: UtcTime) -> ScopedSessions {
+    let mut scoped = ScopedSessions::default();
+    for session in sessions {
+        match session_last_activity(&session) {
+            Some(last) if last < since => scoped.older.push(session),
+            _ => scoped.current.push(session),
+        }
+    }
+    scoped
+}
+
+/// One line for a session in a gate's report: its uid, where it went, the
+/// process, and its last activity. Never the command line, which can carry
+/// secrets.
+pub fn describe_session(session: &SessionInfoAPI) -> String {
+    let destination = session
+        .dst_domain
+        .as_deref()
+        .filter(|domain| !domain.is_empty())
+        .unwrap_or(&session.session.dst_ip);
+    let mut line = format!(
+        "session {} to {}:{}",
+        session.uid, destination, session.session.dst_port
+    );
+    if let Some(process) = session
+        .l7
+        .as_ref()
+        .map(|l7| l7.process_name.as_str())
+        .filter(|process| !process.is_empty())
+    {
+        line.push_str(&format!(", process {}", process));
+    }
+    match session_last_activity(session) {
+        Some(_) => line.push_str(&format!(", last active {}", session.stats.last_activity)),
+        None => line.push_str(", last active at an unknown time"),
+    }
+    line
 }
 
 #[cfg(test)]
@@ -530,5 +616,100 @@ mod tests {
         assert_eq!(scope_findings(r#"{"error": "boom"}"#, since), None);
         assert_eq!(scope_findings("not json", since), None);
         assert_eq!(scope_findings(r#"{"findings": 3}"#, since), None);
+    }
+
+    use super::test_sessions::session_active;
+
+    /// A session counts by its last activity: before the scope start it is
+    /// older, at or after it (a connection opened before the start and still
+    /// carrying traffic included) it counts, and so does a session whose last
+    /// activity cannot be read.
+    #[test]
+    fn sessions_split_at_the_scope_start_by_their_last_activity() {
+        let since = at("2026-09-29T08:00:00Z");
+        let sessions = vec![
+            session_active(
+                "ended-before",
+                "2026-09-29T07:00:00Z",
+                "2026-09-29T07:59:59Z",
+            ),
+            session_active("after", "2026-09-29T08:10:00Z", "2026-09-29T08:12:00Z"),
+            // Opened before the start, still active after it.
+            session_active(
+                "carries-on",
+                "2026-09-28T20:00:00+00:00",
+                "2026-09-29T09:30:00.5+00:00",
+            ),
+            session_active(
+                "at-the-start",
+                "2026-09-29T07:00:00Z",
+                "2026-09-29T08:00:00Z",
+            ),
+            session_active("undated", "2026-09-29T07:00:00Z", "not a time"),
+            session_active("empty", "2026-09-29T07:00:00Z", ""),
+        ];
+        let scoped = scope_sessions(sessions, since);
+        let uids = |list: &[SessionInfoAPI]| -> Vec<String> {
+            list.iter().map(|session| session.uid.clone()).collect()
+        };
+        assert_eq!(
+            uids(&scoped.current),
+            ["after", "carries-on", "at-the-start", "undated", "empty"]
+        );
+        assert_eq!(uids(&scoped.older), ["ended-before"]);
+        assert_eq!(scoped.undated(), 2);
+
+        // The same sessions with the start moved before all of them: none is
+        // older; after all of them: only the undated ones count.
+        let all = [scoped.current.clone(), scoped.older.clone()].concat();
+        assert!(scope_sessions(all.clone(), at("2026-09-01T00:00:00Z"))
+            .older
+            .is_empty());
+        let late = scope_sessions(all, at("2026-10-01T00:00:00Z"));
+        assert_eq!(uids(&late.current), ["undated", "empty"]);
+        assert_eq!(late.older.len(), 4);
+    }
+
+    #[test]
+    fn a_session_is_described_without_its_command_line() {
+        let mut session = session_active("u1", "2026-09-29T07:00:00Z", "2026-09-29T08:00:00Z");
+        session.dst_domain = Some("evil.example".to_string());
+        session.session.dst_port = 443;
+        let mut l7 = edamame_core::api::api_flodbadd::SessionL7API::from(
+            flodbadd::sessions::SessionL7::default(),
+        );
+        l7.process_name = "curl".to_string();
+        l7.cmd = vec!["curl".to_string(), "--token=SECRET".to_string()];
+        session.l7 = Some(l7);
+        let line = describe_session(&session);
+        assert_eq!(
+            line,
+            "session u1 to evil.example:443, process curl, last active 2026-09-29T08:00:00Z"
+        );
+        assert!(!line.contains("SECRET"));
+
+        session.dst_domain = None;
+        session.l7 = None;
+        session.stats.last_activity = "garbage".to_string();
+        let line = describe_session(&session);
+        assert!(line.starts_with("session u1 to 127.0.0.1:443"), "{line}");
+        assert!(line.ends_with("last active at an unknown time"), "{line}");
+    }
+}
+
+/// Sessions with chosen activity times, for the gates' tests.
+#[cfg(test)]
+pub(crate) mod test_sessions {
+    use edamame_core::api::api_flodbadd::SessionInfoAPI;
+
+    /// A session that started at `start` and was last active at
+    /// `last_activity` (both as the daemon reports them, RFC 3339).
+    pub(crate) fn session_active(uid: &str, start: &str, last_activity: &str) -> SessionInfoAPI {
+        let mut session = flodbadd::sessions::SessionInfo::default();
+        session.uid = uid.to_string();
+        let mut session = SessionInfoAPI::from(session);
+        session.stats.start_time = start.to_string();
+        session.stats.last_activity = last_activity.to_string();
+        session
     }
 }

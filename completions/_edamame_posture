@@ -275,6 +275,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (background-get-sessions)
 _arguments "${_arguments_options[@]}" : \
+'--since=[With a --fail-on-* flag\: only sessions active at or after this time (e.g. 2026-09-29T08\:00\:00Z, the CI job'\''s start) fail the gate, by their last activity; older sessions the daemon still holds are printed as warnings, and a session without a readable last activity counts]:RFC3339:_default' \
 '--zeek-format[Output sessions in Zeek format]' \
 '--include-local-traffic[Include local traffic in the output]' \
 '--fail-on-whitelist[Exit with code 1 if whitelist violations are detected]' \
