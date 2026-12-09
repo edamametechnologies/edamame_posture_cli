@@ -21,16 +21,14 @@
 //! finding without a readable one counts: an undated finding is never assumed
 //! to be old.
 //!
-//! The session gates are scoped the same way, from the same start: the
-//! daemon keeps the sessions it saw, so a blacklisted, anomalous or
-//! non-conforming session of an earlier job would fail every later job on
-//! that runner.
-//!
-//! - `get-sessions --fail-on-* --since <RFC 3339>`: edamame_posture_action
-//!   passes its job's setup time, as it does to the findings gate.
-//! - The daemon's live session checks (`--fail-on-whitelist`,
-//!   `--fail-on-blacklist` with `--cancel-on-violation`): the live gate's
-//!   start above.
+//! `get-sessions --fail-on-* --since <RFC 3339>` scopes the session gates
+//! the same way: the daemon keeps the sessions it saw, so a blacklisted,
+//! anomalous or non-conforming session of an earlier job would fail every
+//! later job on that runner. edamame_posture_action passes its job's setup
+//! time, as it does to the findings gate. The daemon's live session checks
+//! are not scoped: every session the daemon holds was captured after its
+//! start, so a scope read once at that start would leave none out; scoping
+//! them to a job needs the daemon to learn each job's start.
 //!
 //! A session counts when it was active at or after the scope start: its last
 //! activity (`stats.last_activity`), not its start, so a connection opened

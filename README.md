@@ -962,7 +962,7 @@ The checks need the packet capture: without it, the daemon still reports the bla
 
 A blacklisted session the daemon holds cancels the pipeline, including one it saw before the packet capture stopped. With the capture (`--packet-capture`) not running and no such session held, the blacklist check cannot rule them out; the whitelist check, while a whitelist is active, cannot certify conformance without the capture. Each check decides on its own: a read the daemon does not answer leaves only the check that needed it uncertified, and the attack pattern check (`--fail-on-findings`) runs whatever the session reads answered. A check that cannot certify cancels nothing: the daemon writes a warning to its log when that starts, when its reason changes, and once when it ends. Before a cancel, the daemon writes to its log what each check found (counts, not the sessions).
 
-The live whitelist and blacklist checks count only the sessions active since the job's setup time when the daemon inherited `EDAMAME_POSTURE_SETUP_TIME` (edamame_posture_action exports it), otherwise since the daemon's own start, by each session's last activity, as `get-sessions --since` does. A session the daemon still holds from before is written to its log once as a warning and cancels nothing; a session without a readable last activity counts.
+The live whitelist and blacklist checks count every session the daemon holds, which covers everything it captured since it started; they are not scoped to a job as `get-sessions --since` is. On a runner whose daemon outlives jobs, a session an earlier job left (a blacklisted one, for instance) still counts in a later job's live checks.
 
 ```bash
 # Start with automatic cancellation on violation
