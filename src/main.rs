@@ -795,19 +795,11 @@ fn run_base() {
         Some(("background-get-sessions", sub_matches)) => {
             let zeek_format = sub_matches.get_flag("zeek-format");
             let local_traffic = sub_matches.get_flag("include-local-traffic");
-            let fail_on_anomalous = sub_matches.get_flag("fail-on-anomalous");
-            let fail_on_blacklist = sub_matches.get_flag("fail-on-blacklist");
-            let fail_on_whitelist = sub_matches.get_flag("fail-on-whitelist");
+            let gates = SessionGates::from_matches(sub_matches);
 
             // Initialize the core with all options disabled
             initialize_core("".to_string(), false, false, false, false, false, verbose);
-            exit_code = background_get_sessions(
-                zeek_format,
-                local_traffic,
-                fail_on_anomalous,
-                fail_on_blacklist,
-                fail_on_whitelist,
-            );
+            exit_code = background_get_sessions(zeek_format, local_traffic, gates);
             is_background = true;
         }
         Some(("background-get-exceptions", sub_matches)) => {

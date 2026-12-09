@@ -23,13 +23,7 @@ use std::thread::sleep;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-pub fn background_get_sessions(
-    zeek_format: bool,
-    local_traffic: bool,
-    fail_on_anomalous: bool,
-    fail_on_blacklist: bool,
-    fail_on_whitelisted: bool,
-) -> i32 {
+pub fn background_get_sessions(zeek_format: bool, local_traffic: bool, gates: SessionGates) -> i32 {
     let lan = rpc_get_lan_sessions(
         true,
         &EDAMAME_CA_PEM,
@@ -41,11 +35,7 @@ pub fn background_get_sessions(
     get_sessions_report(
         lan,
         |sessions| background_display_sessions(sessions, zeek_format, local_traffic, false),
-        SessionGates {
-            whitelist: fail_on_whitelisted,
-            anomalous: fail_on_anomalous,
-            blacklist: fail_on_blacklist,
-        },
+        gates,
         || {
             rpc_get_whitelist_conformance(
                 &EDAMAME_CA_PEM,
@@ -77,11 +67,23 @@ pub fn background_get_sessions(
 }
 
 /// The `--fail-on-*` gates `get-sessions` was asked to run.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SessionGates {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionGates {
     pub(crate) whitelist: bool,
     pub(crate) anomalous: bool,
     pub(crate) blacklist: bool,
+}
+
+impl SessionGates {
+    /// The gates of a parsed `get-sessions` command: each `--fail-on-*`
+    /// flag turns on its own gate.
+    pub fn from_matches(matches: &clap::ArgMatches) -> Self {
+        SessionGates {
+            whitelist: matches.get_flag("fail-on-whitelist"),
+            anomalous: matches.get_flag("fail-on-anomalous"),
+            blacklist: matches.get_flag("fail-on-blacklist"),
+        }
+    }
 }
 
 /// `get-sessions` from the daemon's answers: shows the sessions of `lan`
@@ -5079,6 +5081,34 @@ mod whitelist_tests {
         anomalous: true,
         blacklist: true,
     };
+
+    /// Each `--fail-on-*` flag of `get-sessions` turns on its own gate and no
+    /// other.
+    #[test]
+    fn get_sessions_flags_select_their_own_gates() {
+        let gates_of = |flags: &[&str]| {
+            let mut args = vec!["edamame_posture", "get-sessions"];
+            args.extend_from_slice(flags);
+            let matches = crate::cli::build_cli()
+                .try_get_matches_from(args)
+                .expect("get-sessions parses");
+            let (name, sub_matches) = matches.subcommand().expect("a subcommand");
+            assert_eq!(name, "background-get-sessions");
+            SessionGates::from_matches(sub_matches)
+        };
+        assert_eq!(gates_of(&[]), SessionGates::default());
+        assert_eq!(gates_of(&["--fail-on-blacklist"]), BLACKLIST);
+        assert_eq!(gates_of(&["--fail-on-anomalous"]), ANOMALOUS);
+        assert_eq!(gates_of(&["--fail-on-whitelist"]), WHITELIST);
+        assert_eq!(
+            gates_of(&[
+                "--fail-on-whitelist",
+                "--fail-on-blacklist",
+                "--fail-on-anomalous"
+            ]),
+            ALL
+        );
+    }
 
     /// `get-sessions --fail-on-anomalous` / `--fail-on-blacklist`, from the
     /// daemon's session list answer to the exit code: the capture state is
