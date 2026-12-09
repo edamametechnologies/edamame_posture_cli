@@ -94,7 +94,9 @@ jobs:
           # One pool per target: three legs share the ubuntu-24.04 runner
           # (OS and architecture), so a pool named after the runner alone
           # was written by each leg in turn and kept only the last one's
-          # learning.
+          # learning. The aarch64 leg, alone on its runner, takes the same
+          # scheme on purpose (one naming scheme for every leg); its pool
+          # under the former name is not read again and starts anew.
           auto_whitelist_artifact_name: edamame-auto-whitelist-${{ matrix.runs-on }}-${{ matrix.target }}
           auto_remediate: true
           checkout: true
