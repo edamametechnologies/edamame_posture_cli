@@ -23,115 +23,240 @@ use std::thread::sleep;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-pub fn background_get_sessions(
-    zeek_format: bool,
-    local_traffic: bool,
-    fail_on_anomalous: bool,
-    fail_on_blacklist: bool,
-    fail_on_whitelisted: bool,
-) -> i32 {
-    let sessions = match rpc_get_lan_sessions(
+pub fn background_get_sessions(zeek_format: bool, local_traffic: bool, gates: SessionGates) -> i32 {
+    let lan = rpc_get_lan_sessions(
         true,
         &EDAMAME_CA_PEM,
         &EDAMAME_CLIENT_PEM,
         &EDAMAME_CLIENT_KEY,
         &EDAMAME_TARGET,
-    ) {
-        Ok(sessions) => sessions,
+    )
+    .map_err(|e| e.to_string());
+    get_sessions_report(
+        lan,
+        |sessions| background_display_sessions(sessions, zeek_format, local_traffic, false),
+        gates,
+        || {
+            rpc_get_whitelist_conformance(
+                &EDAMAME_CA_PEM,
+                &EDAMAME_CLIENT_PEM,
+                &EDAMAME_CLIENT_KEY,
+                &EDAMAME_TARGET,
+            )
+            .map_err(|e| e.to_string())
+        },
+        || {
+            rpc_get_anomalous_status(
+                &EDAMAME_CA_PEM,
+                &EDAMAME_CLIENT_PEM,
+                &EDAMAME_CLIENT_KEY,
+                &EDAMAME_TARGET,
+            )
+            .map_err(|e| e.to_string())
+        },
+        || {
+            rpc_get_blacklisted_status(
+                &EDAMAME_CA_PEM,
+                &EDAMAME_CLIENT_PEM,
+                &EDAMAME_CLIENT_KEY,
+                &EDAMAME_TARGET,
+            )
+            .map_err(|e| e.to_string())
+        },
+    )
+}
+
+/// The `--fail-on-*` gates `get-sessions` was asked to run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionGates {
+    pub(crate) whitelist: bool,
+    pub(crate) anomalous: bool,
+    pub(crate) blacklist: bool,
+}
+
+impl SessionGates {
+    /// The gates of a parsed `get-sessions` command: each `--fail-on-*`
+    /// flag turns on its own gate.
+    pub fn from_matches(matches: &clap::ArgMatches) -> Self {
+        SessionGates {
+            whitelist: matches.get_flag("fail-on-whitelist"),
+            anomalous: matches.get_flag("fail-on-anomalous"),
+            blacklist: matches.get_flag("fail-on-blacklist"),
+        }
+    }
+}
+
+/// `get-sessions` from the daemon's answers: shows the sessions of `lan`
+/// (`show_sessions`: the formatted list on stdout), runs the gates asked for,
+/// each with its one line on stderr, and returns the exit code
+/// (`gates_exit`: a violation wins). A gate reads its status whatever the
+/// capture: a blacklisted or anomalous session the daemon still holds is a
+/// violation; only "none" needs a running capture to be certified. A
+/// session list the daemon did not answer is itself a check that could not
+/// certify (exit 2 unless a gate found a violation).
+pub(crate) fn get_sessions_report(
+    lan: Result<LANSessionsAPI, String>,
+    show_sessions: impl FnOnce(Vec<SessionInfoAPI>),
+    gates: SessionGates,
+    whitelist_conformance: impl FnOnce() -> Result<bool, String>,
+    anomalous_status: impl FnOnce() -> Result<bool, String>,
+    blacklisted_status: impl FnOnce() -> Result<bool, String>,
+) -> i32 {
+    let mut outcomes = Vec::new();
+    let lan_state = match lan {
+        Ok(lan) => {
+            let state = (lan.whitelist.clone(), lan.is_capturing);
+            show_sessions(lan.sessions);
+            Some(state)
+        }
         Err(e) => {
             eprintln!("Error getting LAN sessions: {}", e);
-            return ERROR_CODE_SERVER_ERROR;
+            outcomes.push(SessionGate::CannotCertify(format!(
+                "the daemon did not answer the session list ({})",
+                e
+            )));
+            None
         }
     };
+    let capturing = lan_state.as_ref().map(|(_, capturing)| *capturing);
 
-    let active_whitelist = sessions.whitelist.clone();
-    let capturing = sessions.is_capturing;
-
-    // Filter and display sessions (normal mode)
-    background_display_sessions(sessions.sessions, zeek_format, local_traffic, false);
-
-    // Determine exit code based on checks
-    let mut exit_code = 0;
-
-    if fail_on_whitelisted {
-        match whitelist_gate(&active_whitelist, capturing) {
-            WhitelistGate::NothingToCheck => {
-                eprintln!(
-                    "--fail-on-whitelist: no whitelist is active in the daemon; nothing to check"
-                );
-            }
-            WhitelistGate::CannotCertify(reason) => {
-                eprintln!("--fail-on-whitelist: {}", reason);
-                exit_code = ERROR_CODE_SERVER_ERROR;
-            }
-            WhitelistGate::Check => {
-                let whitelist_conformance = match rpc_get_whitelist_conformance(
-                    &EDAMAME_CA_PEM,
-                    &EDAMAME_CLIENT_PEM,
-                    &EDAMAME_CLIENT_KEY,
-                    &EDAMAME_TARGET,
-                ) {
-                    Ok(conformance) => conformance,
-                    Err(e) => {
-                        eprintln!("Error getting whitelist conformance: {}", e);
-                        return ERROR_CODE_SERVER_ERROR;
-                    }
-                };
-
-                if !whitelist_conformance {
-                    eprintln!(
-                        "Non-conforming sessions detected (whitelist '{}')",
-                        active_whitelist
-                    );
-                    exit_code = ERROR_CODE_MISMATCH;
-                }
-            }
-        }
-    }
-
-    // Check for anomalous sessions if requested
-    if fail_on_anomalous {
-        let anomalous_status = match rpc_get_anomalous_status(
-            &EDAMAME_CA_PEM,
-            &EDAMAME_CLIENT_PEM,
-            &EDAMAME_CLIENT_KEY,
-            &EDAMAME_TARGET,
-        ) {
-            Ok(status) => status,
-            Err(e) => {
-                eprintln!("Error checking anomalous session status: {}", e);
-                false
+    if gates.whitelist {
+        let gate = match &lan_state {
+            None => SessionGate::CannotCertify(
+                "the active whitelist could not be read: conformance cannot be certified"
+                    .to_string(),
+            ),
+            Some((active_whitelist, capturing)) => {
+                whitelist_session_gate(active_whitelist, *capturing, whitelist_conformance)
             }
         };
-
-        if anomalous_status {
-            eprintln!("Anomalous sessions detected");
-            exit_code = ERROR_CODE_MISMATCH;
-        }
-    }
-
-    // Check for blacklisted sessions if requested
-    if fail_on_blacklist {
-        let blacklisted_status = match rpc_get_blacklisted_status(
-            &EDAMAME_CA_PEM,
-            &EDAMAME_CLIENT_PEM,
-            &EDAMAME_CLIENT_KEY,
-            &EDAMAME_TARGET,
-        ) {
-            Ok(status) => status,
-            Err(e) => {
-                eprintln!("Error checking blacklisted session status: {}", e);
-                false
-            }
+        let violation = match &lan_state {
+            Some((active_whitelist, _)) => format!(
+                "Non-conforming sessions detected (whitelist '{}')",
+                active_whitelist
+            ),
+            None => "Non-conforming sessions detected".to_string(),
         };
-
-        if blacklisted_status {
-            eprintln!("Blacklisted sessions detected");
-            exit_code = ERROR_CODE_MISMATCH;
-        }
+        outcomes.push(report_session_gate("--fail-on-whitelist", &violation, gate));
     }
+    if gates.anomalous {
+        let gate = session_gate("anomalous", capturing, anomalous_status);
+        outcomes.push(report_session_gate(
+            "--fail-on-anomalous",
+            "Anomalous sessions detected",
+            gate,
+        ));
+    }
+    if gates.blacklist {
+        let gate = session_gate("blacklisted", capturing, blacklisted_status);
+        outcomes.push(report_session_gate(
+            "--fail-on-blacklist",
+            "Blacklisted sessions detected",
+            gate,
+        ));
+    }
+    gates_exit(&outcomes)
+}
 
-    return exit_code;
+/// The exit code of checks run together: a violation wins (1), then a
+/// check that could not certify (2), then 0. The order the gates ran in
+/// does not matter.
+pub(crate) fn gates_exit(outcomes: &[SessionGate]) -> i32 {
+    if outcomes.contains(&SessionGate::Violation) {
+        ERROR_CODE_MISMATCH
+    } else if outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, SessionGate::CannotCertify(_)))
+    {
+        ERROR_CODE_SERVER_ERROR
+    } else {
+        0
+    }
+}
+
+/// What one `--fail-on-*` gate made of the daemon's state.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SessionGate {
+    /// Nothing to report: no such session observed, or nothing to check.
+    Clean,
+    /// The daemon holds at least one such session.
+    Violation,
+    /// Nothing certifies the absence of such a session.
+    CannotCertify(String),
+}
+
+/// `--fail-on-anomalous` and `--fail-on-blacklist`: the status is read
+/// whatever the capture. The daemon keeps the blacklisted and anomalous
+/// sessions it saw when the capture stops, so a positive is a violation
+/// with the capture on or off. "None" is certified only while the capture
+/// that observes the sessions runs (`capturing`, `None` when its state could
+/// not be read); a status call that failed certifies nothing.
+pub(crate) fn session_gate(
+    kind: &str,
+    capturing: Option<bool>,
+    status: impl FnOnce() -> Result<bool, String>,
+) -> SessionGate {
+    match status() {
+        Ok(true) => SessionGate::Violation,
+        Ok(false) => match capturing {
+            Some(true) => SessionGate::Clean,
+            Some(false) => SessionGate::CannotCertify(capture_off_refusal(kind)),
+            None => SessionGate::CannotCertify(format!(
+                "the capture state could not be read: no {} session is known, but none can be ruled out",
+                kind
+            )),
+        },
+        Err(e) => SessionGate::CannotCertify(format!(
+            "the daemon did not answer the {} session check ({}): {} sessions cannot be ruled out",
+            kind, e, kind
+        )),
+    }
+}
+
+/// Why a session check certifies "none" only with a capture (`get-sessions`
+/// and the daemon's live gate): the daemon holds no such session, and no
+/// capture runs to see a new one.
+pub(crate) fn capture_off_refusal(kind: &str) -> String {
+    format!(
+        "the capture is not running: no {} session is known, but none can be ruled out",
+        kind
+    )
+}
+
+/// `--fail-on-whitelist` in `get-sessions`. The daemon serves no whitelist
+/// state without a capture (its conformance is not certified and its
+/// session list is empty), so with the capture off there is no known
+/// non-conforming session to read: `whitelist_gate` refuses before the read.
+fn whitelist_session_gate(
+    active_whitelist: &str,
+    capturing: bool,
+    conformance: impl FnOnce() -> Result<bool, String>,
+) -> SessionGate {
+    match whitelist_gate(active_whitelist, capturing) {
+        WhitelistGate::NothingToCheck => {
+            eprintln!("--fail-on-whitelist: no whitelist is active in the daemon; nothing to check");
+            SessionGate::Clean
+        }
+        WhitelistGate::CannotCertify(reason) => SessionGate::CannotCertify(reason),
+        WhitelistGate::Check => match conformance() {
+            Ok(true) => SessionGate::Clean,
+            Ok(false) => SessionGate::Violation,
+            Err(e) => SessionGate::CannotCertify(format!(
+                "the daemon did not answer the whitelist check ({}): conformance cannot be certified",
+                e
+            )),
+        },
+    }
+}
+
+/// A gate's one line on stderr, if it has one; returns the gate.
+fn report_session_gate(flag: &str, violation: &str, gate: SessionGate) -> SessionGate {
+    match &gate {
+        SessionGate::Clean => {}
+        SessionGate::Violation => eprintln!("{}", violation),
+        SessionGate::CannotCertify(reason) => eprintln!("{}: {}", flag, reason),
+    }
+    gate
 }
 
 /// What `--fail-on-whitelist` can do with the daemon's state.
@@ -4906,6 +5031,313 @@ mod whitelist_tests {
                 assert!(reason.contains("capture is not running"), "{}", reason)
             }
             other => panic!("expected CannotCertify, got {:?}", other),
+        }
+    }
+
+    /// A read the gates must not make (a gate not asked for, a whitelist
+    /// with nothing to check).
+    fn not_called() -> Result<bool, String> {
+        panic!("a status the gates were not asked for was read")
+    }
+
+    fn rpc_error() -> Result<bool, String> {
+        Err("connection refused".to_string())
+    }
+
+    /// The daemon's session list answer, with no session in it.
+    fn lan(whitelist: &str, capturing: bool) -> Result<LANSessionsAPI, String> {
+        Ok(LANSessionsAPI {
+            sessions: Vec::new(),
+            session_filter: SessionFilterAPI::GlobalOnly,
+            whitelist: whitelist.to_string(),
+            is_capturing: capturing,
+            whitelist_conformance: false,
+            whitelist_exceptions: Vec::new(),
+            anomalous: false,
+            anomalous_sessions: Vec::new(),
+            blacklisted: false,
+            blacklisted_sessions: Vec::new(),
+            last_capture: String::new(),
+        })
+    }
+
+    const ANOMALOUS: SessionGates = SessionGates {
+        whitelist: false,
+        anomalous: true,
+        blacklist: false,
+    };
+    const BLACKLIST: SessionGates = SessionGates {
+        whitelist: false,
+        anomalous: false,
+        blacklist: true,
+    };
+    const WHITELIST: SessionGates = SessionGates {
+        whitelist: true,
+        anomalous: false,
+        blacklist: false,
+    };
+    const ALL: SessionGates = SessionGates {
+        whitelist: true,
+        anomalous: true,
+        blacklist: true,
+    };
+
+    /// Each `--fail-on-*` flag of `get-sessions` turns on its own gate and no
+    /// other.
+    #[test]
+    fn get_sessions_flags_select_their_own_gates() {
+        let gates_of = |flags: &[&str]| {
+            let mut args = vec!["edamame_posture", "get-sessions"];
+            args.extend_from_slice(flags);
+            let matches = crate::cli::build_cli()
+                .try_get_matches_from(args)
+                .expect("get-sessions parses");
+            let (name, sub_matches) = matches.subcommand().expect("a subcommand");
+            assert_eq!(name, "background-get-sessions");
+            SessionGates::from_matches(sub_matches)
+        };
+        assert_eq!(gates_of(&[]), SessionGates::default());
+        assert_eq!(gates_of(&["--fail-on-blacklist"]), BLACKLIST);
+        assert_eq!(gates_of(&["--fail-on-anomalous"]), ANOMALOUS);
+        assert_eq!(gates_of(&["--fail-on-whitelist"]), WHITELIST);
+        assert_eq!(
+            gates_of(&[
+                "--fail-on-whitelist",
+                "--fail-on-blacklist",
+                "--fail-on-anomalous"
+            ]),
+            ALL
+        );
+    }
+
+    /// `get-sessions --fail-on-anomalous` / `--fail-on-blacklist`, from the
+    /// daemon's session list answer to the exit code: the capture state is
+    /// the answer's. A session the daemon holds is a violation with the
+    /// capture on or off; "none" passes only while the capture runs; a status
+    /// call that failed refuses.
+    #[test]
+    fn session_gates_fail_closed() {
+        for gates in [ANOMALOUS, BLACKLIST] {
+            let which = if gates.anomalous {
+                "anomalous"
+            } else {
+                "blacklist"
+            };
+            let report = |lan, status: fn() -> Result<bool, String>| {
+                if gates.anomalous {
+                    get_sessions_report(lan, |_| {}, gates, not_called, status, not_called)
+                } else {
+                    get_sessions_report(lan, |_| {}, gates, not_called, not_called, status)
+                }
+            };
+            assert_eq!(report(lan("", true), || Ok(false)), 0, "{which}: clean");
+            assert_eq!(
+                report(lan("", true), || Ok(true)),
+                ERROR_CODE_MISMATCH,
+                "{which}: violation"
+            );
+            assert_eq!(
+                report(lan("", false), || Ok(false)),
+                ERROR_CODE_SERVER_ERROR,
+                "{which}: capture off, none known"
+            );
+            assert_eq!(
+                report(lan("", false), || Ok(true)),
+                ERROR_CODE_MISMATCH,
+                "{which}: capture off, a session the daemon still holds"
+            );
+            assert_eq!(
+                report(lan("", true), rpc_error),
+                ERROR_CODE_SERVER_ERROR,
+                "{which}: status RPC error"
+            );
+            // The session list itself unanswered: "none" certifies nothing,
+            // a known session is still a violation.
+            assert_eq!(
+                report(Err("connection refused".to_string()), || Ok(false)),
+                ERROR_CODE_SERVER_ERROR,
+                "{which}: no session list"
+            );
+            assert_eq!(
+                report(Err("connection refused".to_string()), || Ok(true)),
+                ERROR_CODE_MISMATCH,
+                "{which}: no session list, a known session"
+            );
+        }
+    }
+
+    /// `--fail-on-whitelist` through the same report.
+    #[test]
+    fn whitelist_gate_reads_the_daemons_answer() {
+        let report = |lan, conformance: fn() -> Result<bool, String>| {
+            get_sessions_report(lan, |_| {}, WHITELIST, conformance, not_called, not_called)
+        };
+        assert_eq!(report(lan("", false), not_called), 0, "nothing to check");
+        assert_eq!(report(lan("custom_whitelist", true), || Ok(true)), 0);
+        assert_eq!(
+            report(lan("custom_whitelist", true), || Ok(false)),
+            ERROR_CODE_MISMATCH
+        );
+        // Capture off: the daemon serves no whitelist state, so nothing is
+        // read and nothing is certified.
+        assert_eq!(
+            report(lan("custom_whitelist", false), not_called),
+            ERROR_CODE_SERVER_ERROR
+        );
+        assert_eq!(
+            report(lan("custom_whitelist", true), rpc_error),
+            ERROR_CODE_SERVER_ERROR
+        );
+        assert_eq!(
+            report(Err("connection refused".to_string()), not_called),
+            ERROR_CODE_SERVER_ERROR
+        );
+        // No gate asked for: the session list alone decides.
+        let none = SessionGates::default();
+        assert_eq!(
+            get_sessions_report(
+                lan("", false),
+                |_| {},
+                none,
+                not_called,
+                not_called,
+                not_called
+            ),
+            0
+        );
+        assert_eq!(
+            get_sessions_report(
+                Err("connection refused".to_string()),
+                |_| {},
+                none,
+                not_called,
+                not_called,
+                not_called
+            ),
+            ERROR_CODE_SERVER_ERROR
+        );
+    }
+
+    /// Several gates: a violation wins over a check that could not certify,
+    /// whatever the order the gates ran in; every gate asked for is read.
+    #[test]
+    fn a_violation_wins_over_a_refusal() {
+        // Whitelist violation, then a blacklist status error.
+        assert_eq!(
+            get_sessions_report(
+                lan("custom_whitelist", true),
+                |_| {},
+                ALL,
+                || Ok(false),
+                || Ok(false),
+                rpc_error
+            ),
+            ERROR_CODE_MISMATCH
+        );
+        // Anomalous violation, then the blacklist refused (capture off).
+        assert_eq!(
+            get_sessions_report(
+                lan("", false),
+                |_| {},
+                ALL,
+                not_called,
+                || Ok(true),
+                || Ok(false)
+            ),
+            ERROR_CODE_MISMATCH
+        );
+        // Whitelist refused (capture off), then a blacklisted session held.
+        assert_eq!(
+            get_sessions_report(
+                lan("custom_whitelist", false),
+                |_| {},
+                ALL,
+                not_called,
+                || Ok(false),
+                || Ok(true)
+            ),
+            ERROR_CODE_MISMATCH
+        );
+        // The conformance call failed: the other gates are still read.
+        assert_eq!(
+            get_sessions_report(
+                lan("custom_whitelist", true),
+                |_| {},
+                ALL,
+                rpc_error,
+                || Ok(false),
+                || Ok(true)
+            ),
+            ERROR_CODE_MISMATCH
+        );
+        // Refusals and clean answers only: 2.
+        assert_eq!(
+            get_sessions_report(
+                lan("custom_whitelist", true),
+                |_| {},
+                ALL,
+                || Ok(true),
+                rpc_error,
+                || Ok(false)
+            ),
+            ERROR_CODE_SERVER_ERROR
+        );
+        assert_eq!(
+            gates_exit(&[
+                SessionGate::CannotCertify("x".to_string()),
+                SessionGate::Violation,
+                SessionGate::Clean
+            ]),
+            ERROR_CODE_MISMATCH
+        );
+        assert_eq!(
+            gates_exit(&[
+                SessionGate::Clean,
+                SessionGate::CannotCertify("x".to_string())
+            ]),
+            ERROR_CODE_SERVER_ERROR
+        );
+        assert_eq!(gates_exit(&[SessionGate::Clean]), 0);
+        assert_eq!(gates_exit(&[]), 0);
+    }
+
+    #[test]
+    fn session_gate_says_why_it_cannot_certify() {
+        match session_gate("anomalous", Some(false), || Ok(false)) {
+            SessionGate::CannotCertify(reason) => {
+                assert!(reason.contains("capture is not running"), "{}", reason);
+                assert!(reason.contains("anomalous"), "{}", reason);
+            }
+            other => panic!("expected CannotCertify, got {:?}", other),
+        }
+        match session_gate("blacklisted", None, || Ok(false)) {
+            SessionGate::CannotCertify(reason) => {
+                assert!(
+                    reason.contains("capture state could not be read"),
+                    "{}",
+                    reason
+                );
+            }
+            other => panic!("expected CannotCertify, got {:?}", other),
+        }
+        match session_gate("blacklisted", Some(true), || Err("timeout".to_string())) {
+            SessionGate::CannotCertify(reason) => {
+                assert!(reason.contains("did not answer"), "{}", reason);
+                assert!(reason.contains("timeout"), "{}", reason);
+                assert!(!reason.contains('\n'), "one line: {}", reason);
+            }
+            other => panic!("expected CannotCertify, got {:?}", other),
+        }
+        assert_eq!(
+            session_gate("blacklisted", Some(true), || Ok(false)),
+            SessionGate::Clean
+        );
+        for capturing in [Some(true), Some(false), None] {
+            assert_eq!(
+                session_gate("blacklisted", capturing, || Ok(true)),
+                SessionGate::Violation,
+                "a known session is a violation ({capturing:?})"
+            );
         }
     }
 

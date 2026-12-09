@@ -262,6 +262,13 @@ pub fn background_process(
     let mut violation_check_counter = 0u64;
     const VIOLATION_CHECK_INTERVAL: u64 = 10; // seconds (reduced from 30 for faster response)
     let mut live_gate = LiveGateState::default();
+    let mut refusal_log = RefusalLog::default();
+    let checks = LiveGateChecks {
+        whitelist: fail_on_whitelist,
+        blacklist: fail_on_blacklist,
+        findings: fail_on_findings,
+        include_local_traffic: local_traffic,
+    };
     loop {
         // Sleep for 5 seconds
         sleep(Duration::from_secs(5));
@@ -269,49 +276,38 @@ pub fn background_process(
 
         if cancel_on_violation && violation_check_counter >= VIOLATION_CHECK_INTERVAL {
             violation_check_counter = 0;
-            match collect_policy_violations(
-                fail_on_whitelist,
-                fail_on_blacklist,
-                fail_on_findings,
-                local_traffic,
-                &gate_since,
-                &mut live_gate,
-            ) {
-                Ok(violations) => {
-                    if let Some(refusal) = &violations.detector_refusal {
-                        eprintln!("Error checking policy violations: {}", refusal);
-                    }
-                    if !violations.is_empty() {
-                        if !violations.sessions.is_empty() {
-                            println!("\n=== Violating Sessions Detected ===");
-                            background_display_sessions(
-                                violations.sessions,
-                                false,
-                                local_traffic,
-                                false,
-                            );
-                        }
-                        if violations.vulnerability_findings > 0 {
-                            println!(
-                                "\nActive vulnerability findings detected: {} ({})",
-                                violations.vulnerability_findings, violations.vulnerability_label
-                            );
-                        }
-                        println!("Live violations detected by background daemon. Attempting to cancel CI pipeline...");
-                        let reason = if violations.vulnerability_findings > 0 {
-                            "edamame_posture background daemon detected vulnerability findings"
-                        } else {
-                            "edamame_posture background daemon detected policy violations"
-                        };
-                        if let Err(e) = halt_ci_pipeline(reason) {
-                            eprintln!("Failed to cancel pipeline: {}", e);
-                        }
-                        crate::exit_process(ERROR_CODE_MISMATCH);
-                    }
+            let cycle = live_gate_cycle(
+                &DaemonRpc,
+                || attack_pattern_findings_for_gate(&gate_since, &mut live_gate),
+                &checks,
+                &mut refusal_log,
+            );
+            // The cycle's lines go to the daemon's log, which the action
+            // collects (stdout and stderr are /dev/null in background mode):
+            // a check that cannot certify, when it is news (`RefusalLog`),
+            // and the reason of a cancel.
+            if let Some(violations) = report_live_gate_cycle(cycle, |line| warn!("{}", line)) {
+                if !violations.sessions.is_empty() {
+                    println!("\n=== Violating Sessions Detected ===");
+                    background_display_sessions(violations.sessions, false, local_traffic, false);
                 }
-                Err(e) => {
-                    eprintln!("Error checking policy violations: {}", e);
+                if violations.vulnerability_findings > 0 {
+                    println!(
+                        "\nActive vulnerability findings detected: {} ({})",
+                        violations.vulnerability_findings, violations.vulnerability_label
+                    );
                 }
+                println!("Live violations detected by background daemon. Attempting to cancel CI pipeline...");
+                let reason = if violations.vulnerability_findings > 0 {
+                    "edamame_posture background daemon detected vulnerability findings"
+                } else {
+                    "edamame_posture background daemon detected policy violations"
+                };
+                if let Err(e) = halt_ci_pipeline(reason) {
+                    warn!("Live gate: the pipeline could not be cancelled: {}", e);
+                    eprintln!("Failed to cancel pipeline: {}", e);
+                }
+                crate::exit_process(ERROR_CODE_MISMATCH);
             }
         }
     }
@@ -331,12 +327,24 @@ fn exit_if_managed_policy_refuses(agentic_mode: &str) {
 
 struct PolicyViolations {
     sessions: Vec<SessionInfoAPI>,
+    /// How many of `sessions` the whitelist check found (outside the
+    /// whitelist) and the blacklist check found (blacklisted). The reason of
+    /// a cancel gives these counts, never the sessions: a session's command
+    /// line can carry secrets.
+    non_conforming: usize,
+    blacklisted: usize,
     vulnerability_findings: u64,
     vulnerability_label: String,
+    /// Why the whitelist check certifies nothing this cycle: a whitelist is
+    /// active and the capture that evaluates it is not running, or a read
+    /// it needs was not answered.
+    whitelist_refusal: Option<String>,
+    /// Why the blacklist check certifies nothing this cycle: the daemon
+    /// holds no blacklisted session and the capture is not running (or its
+    /// state was not answered), or the list was not answered.
+    blacklist_refusal: Option<String>,
     /// Why the attack pattern detector's count certifies nothing this cycle
-    /// (off, stalled, withheld past its budget, unreadable). Reported every
-    /// cycle, never read as clean, and never hides the session violations
-    /// found alongside it.
+    /// (off, stalled, withheld past its budget, unreadable).
     detector_refusal: Option<String>,
 }
 
@@ -344,73 +352,442 @@ impl PolicyViolations {
     fn is_empty(&self) -> bool {
         self.sessions.is_empty() && self.vulnerability_findings == 0
     }
+
+    /// Every check that certifies nothing this cycle, with its reason. A
+    /// refusal is never read as clean, never hides the violations found
+    /// alongside it, and cancels nothing by itself.
+    fn refusals(&self) -> Vec<(LiveCheck, String)> {
+        [
+            (LiveCheck::Whitelist, &self.whitelist_refusal),
+            (LiveCheck::Blacklist, &self.blacklist_refusal),
+            (LiveCheck::AttackPatterns, &self.detector_refusal),
+        ]
+        .into_iter()
+        .filter_map(|(check, refusal)| refusal.clone().map(|reason| (check, reason)))
+        .collect()
+    }
+
+    /// The log line of a cancel: what each check found, as counts.
+    fn cancel_reason(&self) -> String {
+        let mut found = Vec::new();
+        if self.non_conforming > 0 {
+            found.push(format!(
+                "{} session(s) outside the whitelist ({})",
+                self.non_conforming,
+                LiveCheck::Whitelist.label()
+            ));
+        }
+        if self.blacklisted > 0 {
+            found.push(format!(
+                "{} blacklisted session(s) ({})",
+                self.blacklisted,
+                LiveCheck::Blacklist.label()
+            ));
+        }
+        if self.vulnerability_findings > 0 {
+            found.push(format!(
+                "{} attack pattern finding(s), {} ({})",
+                self.vulnerability_findings,
+                self.vulnerability_label,
+                LiveCheck::AttackPatterns.label()
+            ));
+        }
+        format!(
+            "Live gate: violations found, cancelling the pipeline: {}",
+            found.join("; ")
+        )
+    }
 }
 
-fn collect_policy_violations(
-    fail_on_whitelist: bool,
-    fail_on_blacklist: bool,
-    fail_on_findings: bool,
+/// The checks the live gate was started with.
+#[derive(Debug, Clone, Copy)]
+struct LiveGateChecks {
+    whitelist: bool,
+    blacklist: bool,
+    findings: bool,
     include_local_traffic: bool,
-    gate_since: &crate::gate_scope::GateSince,
-    live_gate: &mut LiveGateState,
-) -> Result<PolicyViolations, String> {
-    let mut violating_sessions: Vec<SessionInfoAPI> = Vec::new();
-    let mut vulnerability_findings = 0u64;
-    let mut vulnerability_label = "HIGH/CRITICAL severity".to_string();
+}
 
-    if fail_on_whitelist {
-        let conforms = rpc_get_whitelist_conformance(
+/// A check of the live gate, as its log names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LiveCheck {
+    Whitelist,
+    Blacklist,
+    AttackPatterns,
+}
+
+impl LiveCheck {
+    const ALL: [LiveCheck; 3] = [
+        LiveCheck::Whitelist,
+        LiveCheck::Blacklist,
+        LiveCheck::AttackPatterns,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            LiveCheck::Whitelist => "the whitelist check",
+            LiveCheck::Blacklist => "the blacklist check",
+            LiveCheck::AttackPatterns => "the attack pattern check",
+        }
+    }
+}
+
+/// What each live-gate check could not certify, logged as news: when a
+/// refusal starts, when its reason changes, and once when it ends; never
+/// every cycle. A reason that differs only in a duration (a wait that
+/// grows) is the same reason (`reason_shape`).
+#[derive(Default)]
+struct RefusalLog {
+    current: std::collections::BTreeMap<LiveCheck, String>,
+}
+
+impl RefusalLog {
+    /// The lines this cycle's refusals are news for.
+    fn note(&mut self, refusals: &[(LiveCheck, String)]) -> Vec<String> {
+        let mut lines = Vec::new();
+        for check in LiveCheck::ALL {
+            let now = refusals
+                .iter()
+                .find(|(refused, _)| *refused == check)
+                .map(|(_, reason)| reason);
+            match (self.current.get(&check), now) {
+                (None, Some(reason)) => lines.push(format!(
+                    "Live gate: {} certifies nothing: {}",
+                    check.label(),
+                    reason
+                )),
+                (Some(before), Some(reason)) if reason_shape(before) != reason_shape(reason) => {
+                    lines.push(format!(
+                        "Live gate: {} still certifies nothing, now: {}",
+                        check.label(),
+                        reason
+                    ))
+                }
+                (Some(_), None) => {
+                    lines.push(format!("Live gate: {} certifies again", check.label()))
+                }
+                _ => {}
+            }
+            match now {
+                Some(reason) => {
+                    self.current.insert(check, reason.clone());
+                }
+                None => {
+                    self.current.remove(&check);
+                }
+            }
+        }
+        lines
+    }
+}
+
+/// The time units a duration in a refusal is written with.
+const DURATION_UNITS: [&str; 14] = [
+    "ms", "s", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute", "minutes", "h",
+    "hour", "hours",
+];
+
+/// A reason with each duration ("130s", "5 minutes") read as `#` and its
+/// unit: "withheld for 130s" and "withheld for 140s" are the same refusal,
+/// a wait that grows on its own. Every other number is kept: another OS
+/// error code, port or whitelist name is another reason.
+fn reason_shape(reason: &str) -> String {
+    let chars: Vec<char> = reason.chars().collect();
+    let mut shape = String::with_capacity(reason.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let starts_number =
+            chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_alphanumeric());
+        if !starts_number {
+            shape.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut number_end = i;
+        while number_end < chars.len()
+            && (chars[number_end].is_ascii_digit()
+                || (chars[number_end] == '.'
+                    && number_end + 1 < chars.len()
+                    && chars[number_end + 1].is_ascii_digit()))
+        {
+            number_end += 1;
+        }
+        let mut unit_start = number_end;
+        if unit_start < chars.len() && chars[unit_start] == ' ' {
+            unit_start += 1;
+        }
+        let mut unit_end = unit_start;
+        while unit_end < chars.len() && chars[unit_end].is_ascii_alphabetic() {
+            unit_end += 1;
+        }
+        let unit: String = chars[unit_start..unit_end].iter().collect();
+        let bounded = unit_end == chars.len() || !chars[unit_end].is_alphanumeric();
+        if bounded && DURATION_UNITS.contains(&unit.as_str()) {
+            shape.push('#');
+            shape.extend(&chars[number_end..unit_end]);
+            i = unit_end;
+        } else {
+            shape.extend(&chars[i..number_end]);
+            i = number_end;
+        }
+    }
+    shape
+}
+
+/// One live-gate check: the violations to act on and the lines to log
+/// (`RefusalLog`).
+struct LiveGateCycle {
+    violations: PolicyViolations,
+    log: Vec<String>,
+}
+
+fn live_gate_cycle(
+    reads: &impl LiveSessionReads,
+    findings: impl FnOnce() -> Result<(u64, String), String>,
+    checks: &LiveGateChecks,
+    refusal_log: &mut RefusalLog,
+) -> LiveGateCycle {
+    let violations = collect_policy_violations(reads, findings, checks);
+    let log = refusal_log.note(&violations.refusals());
+    LiveGateCycle { violations, log }
+}
+
+/// Writes a cycle's lines through `log` (the daemon's `warn!`), and returns
+/// the violations the loop cancels on, after writing the cancel's reason
+/// (`PolicyViolations::cancel_reason`). `None`: nothing to cancel on.
+fn report_live_gate_cycle(
+    cycle: LiveGateCycle,
+    mut log: impl FnMut(&str),
+) -> Option<PolicyViolations> {
+    for line in &cycle.log {
+        log(line);
+    }
+    if cycle.violations.is_empty() {
+        return None;
+    }
+    log(&cycle.violations.cancel_reason());
+    Some(cycle.violations)
+}
+
+/// What the live gate's session checks read from the daemon: its RPC
+/// server in the daemon, a fake in the tests.
+trait LiveSessionReads {
+    fn is_capturing(&self) -> Result<bool, String>;
+    fn whitelist_name(&self) -> Result<String, String>;
+    fn whitelist_conformance(&self) -> Result<bool, String>;
+    fn lan_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
+    fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
+}
+
+/// The daemon's own RPC server.
+struct DaemonRpc;
+
+impl LiveSessionReads for DaemonRpc {
+    fn is_capturing(&self) -> Result<bool, String> {
+        rpc_is_capturing(
             &EDAMAME_CA_PEM,
             &EDAMAME_CLIENT_PEM,
             &EDAMAME_CLIENT_KEY,
             &EDAMAME_TARGET,
         )
-        .map_err(|e| format!("Error getting whitelist conformance: {}", e))?;
+        .map_err(|e| e.to_string())
+    }
 
-        if !conforms {
-            let mut sessions = rpc_get_lan_sessions(
-                true,
-                &EDAMAME_CA_PEM,
-                &EDAMAME_CLIENT_PEM,
-                &EDAMAME_CLIENT_KEY,
-                &EDAMAME_TARGET,
-            )
-            .map_err(|e| format!("Error retrieving LAN sessions: {}", e))?
-            .sessions;
+    fn whitelist_name(&self) -> Result<String, String> {
+        rpc_get_whitelist_name(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
 
-            if !include_local_traffic {
-                sessions = filter_global_sessions(sessions);
+    fn whitelist_conformance(&self) -> Result<bool, String> {
+        rpc_get_whitelist_conformance(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn lan_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+        rpc_get_lan_sessions(
+            true,
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map(|lan| lan.sessions)
+        .map_err(|e| e.to_string())
+    }
+
+    fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+        rpc_get_blacklisted_sessions(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// The live gate's session checks: the sessions that break the active
+/// whitelist or reach a blacklisted destination, and why a check
+/// certifies nothing this cycle.
+#[derive(Debug, Default)]
+struct SessionChecks {
+    sessions: Vec<SessionInfoAPI>,
+    non_conforming: usize,
+    blacklisted: usize,
+    whitelist_refusal: Option<String>,
+    blacklist_refusal: Option<String>,
+}
+
+/// Fails closed, as `get-sessions` does, each check on its own: a read the
+/// daemon did not answer is a refusal of the check that needed it, never
+/// of the others. The blacklisted sessions are read whatever the capture
+/// (on, off, or its state unanswered): the daemon keeps those it saw when
+/// the capture stops, and a session it holds is a violation; only "none"
+/// needs a running capture. The whitelist check refuses without a capture
+/// (`whitelist_gate`): the daemon serves no whitelist state then.
+fn collect_session_violations(
+    reads: &impl LiveSessionReads,
+    fail_on_whitelist: bool,
+    fail_on_blacklist: bool,
+    include_local_traffic: bool,
+) -> SessionChecks {
+    let mut checks = SessionChecks::default();
+    if !fail_on_whitelist && !fail_on_blacklist {
+        return checks;
+    }
+    let capturing = reads.is_capturing();
+
+    if fail_on_whitelist {
+        match whitelist_violations(reads, &capturing, include_local_traffic) {
+            Ok(non_conforming) => {
+                checks.non_conforming = non_conforming.len();
+                checks.sessions.extend(non_conforming);
             }
-
-            let non_conforming: Vec<SessionInfoAPI> = sessions
-                .into_iter()
-                .filter(|session| session.is_whitelisted != WhiteListStateAPI::Conforming)
-                .collect();
-
-            violating_sessions.extend(non_conforming);
+            Err(refusal) => checks.whitelist_refusal = Some(refusal),
         }
     }
 
     if fail_on_blacklist {
-        let mut blacklisted = rpc_get_blacklisted_sessions(
-            &EDAMAME_CA_PEM,
-            &EDAMAME_CLIENT_PEM,
-            &EDAMAME_CLIENT_KEY,
-            &EDAMAME_TARGET,
-        )
-        .map_err(|e| format!("Error retrieving blacklisted sessions: {}", e))?;
-
-        if !blacklisted.is_empty() {
-            if !include_local_traffic {
-                blacklisted = filter_global_sessions(blacklisted);
+        match reads.blacklisted_sessions() {
+            Ok(mut blacklisted) => {
+                if !include_local_traffic {
+                    blacklisted = filter_global_sessions(blacklisted);
+                }
+                if !blacklisted.is_empty() {
+                    checks.blacklisted = blacklisted.len();
+                    checks.sessions.extend(blacklisted);
+                } else {
+                    match &capturing {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            checks.blacklist_refusal =
+                                Some(crate::background::capture_off_refusal("blacklisted"))
+                        }
+                        Err(e) => {
+                            checks.blacklist_refusal = Some(format!(
+                                "the capture state could not be read ({}): no blacklisted session is known, but none can be ruled out",
+                                e
+                            ))
+                        }
+                    }
+                }
             }
-            violating_sessions.extend(blacklisted);
+            Err(e) => {
+                checks.blacklist_refusal = Some(format!(
+                    "the blacklisted sessions could not be read ({}): none can be ruled out",
+                    e
+                ))
+            }
         }
     }
 
+    checks
+}
+
+/// The whitelist check of one cycle: the sessions outside the active
+/// whitelist (none when no whitelist is active), or why it certifies
+/// nothing.
+fn whitelist_violations(
+    reads: &impl LiveSessionReads,
+    capturing: &Result<bool, String>,
+    include_local_traffic: bool,
+) -> Result<Vec<SessionInfoAPI>, String> {
+    let active_whitelist = reads.whitelist_name().map_err(|e| {
+        format!(
+            "the active whitelist could not be read ({}): conformance cannot be certified",
+            e
+        )
+    })?;
+    let capturing = match capturing {
+        Ok(capturing) => *capturing,
+        // No whitelist active: nothing to check, whatever the capture.
+        Err(_) if active_whitelist.is_empty() => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "whitelist '{}' is active but the capture state could not be read ({}): conformance cannot be certified",
+                active_whitelist, e
+            ))
+        }
+    };
+    match crate::background::whitelist_gate(&active_whitelist, capturing) {
+        crate::background::WhitelistGate::NothingToCheck => Ok(Vec::new()),
+        crate::background::WhitelistGate::CannotCertify(reason) => Err(reason),
+        crate::background::WhitelistGate::Check => {
+            let conforming = reads.whitelist_conformance().map_err(|e| {
+                format!(
+                    "the daemon did not answer the whitelist check ({}): conformance cannot be certified",
+                    e
+                )
+            })?;
+            if conforming {
+                return Ok(Vec::new());
+            }
+            let mut sessions = reads.lan_sessions().map_err(|e| {
+                format!(
+                    "the sessions outside whitelist '{}' could not be read ({}): conformance cannot be certified",
+                    active_whitelist, e
+                )
+            })?;
+            if !include_local_traffic {
+                sessions = filter_global_sessions(sessions);
+            }
+            Ok(sessions
+                .into_iter()
+                .filter(|session| session.is_whitelisted != WhiteListStateAPI::Conforming)
+                .collect())
+        }
+    }
+}
+
+/// The session checks, then the attack pattern findings, which are read in
+/// process: they run whatever the session reads answered.
+fn collect_policy_violations(
+    reads: &impl LiveSessionReads,
+    findings: impl FnOnce() -> Result<(u64, String), String>,
+    checks: &LiveGateChecks,
+) -> PolicyViolations {
+    let sessions = collect_session_violations(
+        reads,
+        checks.whitelist,
+        checks.blacklist,
+        checks.include_local_traffic,
+    );
+
+    let mut vulnerability_findings = 0u64;
+    let mut vulnerability_label = "HIGH/CRITICAL severity".to_string();
     let mut detector_refusal = None;
-    if fail_on_findings {
-        match attack_pattern_findings_for_gate(gate_since, live_gate) {
+    if checks.findings {
+        match findings() {
             Ok((count, label)) => {
                 vulnerability_findings = count;
                 vulnerability_label = label;
@@ -419,12 +796,16 @@ fn collect_policy_violations(
         }
     }
 
-    Ok(PolicyViolations {
-        sessions: violating_sessions,
+    PolicyViolations {
+        sessions: sessions.sessions,
+        non_conforming: sessions.non_conforming,
+        blacklisted: sessions.blacklisted,
         vulnerability_findings,
         vulnerability_label,
+        whitelist_refusal: sessions.whitelist_refusal,
+        blacklist_refusal: sessions.blacklist_refusal,
         detector_refusal,
-    })
+    }
 }
 
 /// What the live gate keeps from one policy cycle to the next.
@@ -1246,5 +1627,597 @@ mod tests {
             0
         );
         let _ = std::fs::remove_file(&pid_file);
+    }
+}
+
+#[cfg(test)]
+mod live_gate_tests {
+    use super::*;
+    use flodbadd::sessions::{SessionInfo, WhitelistState};
+
+    /// What the daemon answers, per read. A read the check must not make
+    /// answers an error, so making it shows as a refusal or a failed test.
+    struct FakeReads {
+        capturing: Result<bool, String>,
+        whitelist: Result<String, String>,
+        conformance: Result<bool, String>,
+        lan: Result<Vec<SessionInfoAPI>, String>,
+        blacklisted: Result<Vec<SessionInfoAPI>, String>,
+    }
+
+    impl LiveSessionReads for FakeReads {
+        fn is_capturing(&self) -> Result<bool, String> {
+            self.capturing.clone()
+        }
+        fn whitelist_name(&self) -> Result<String, String> {
+            self.whitelist.clone()
+        }
+        fn whitelist_conformance(&self) -> Result<bool, String> {
+            self.conformance.clone()
+        }
+        fn lan_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            self.lan.clone()
+        }
+        fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            self.blacklisted.clone()
+        }
+    }
+
+    fn not_read<T>() -> Result<T, String> {
+        Err("read that the check must not make".to_string())
+    }
+
+    fn failed<T>() -> Result<T, String> {
+        Err("connection refused".to_string())
+    }
+
+    fn session(uid: &str, state: WhitelistState) -> SessionInfoAPI {
+        let mut session = SessionInfo::default();
+        session.uid = uid.to_string();
+        session.is_whitelisted = state;
+        SessionInfoAPI::from(session)
+    }
+
+    /// A session between two LAN addresses (local traffic), or to a public
+    /// address.
+    fn session_between(uid: &str, src: &str, dst: &str) -> SessionInfoAPI {
+        let mut session = SessionInfo::default();
+        session.uid = uid.to_string();
+        session.session.src_ip = src.parse().unwrap();
+        session.session.dst_ip = dst.parse().unwrap();
+        SessionInfoAPI::from(session)
+    }
+
+    /// The capture is off; the daemon holds no blacklisted session.
+    fn capture_off() -> FakeReads {
+        FakeReads {
+            capturing: Ok(false),
+            whitelist: Ok("custom_whitelist".to_string()),
+            conformance: not_read(),
+            lan: not_read(),
+            blacklisted: Ok(Vec::new()),
+        }
+    }
+
+    fn capturing_clean() -> FakeReads {
+        FakeReads {
+            capturing: Ok(true),
+            whitelist: Ok("custom_whitelist".to_string()),
+            conformance: Ok(true),
+            lan: not_read(),
+            blacklisted: Ok(Vec::new()),
+        }
+    }
+
+    fn refusal_says(refusal: &Option<String>, words: &[&str]) {
+        let refusal = refusal.as_deref().expect("a refusal");
+        for word in words {
+            assert!(refusal.contains(word), "{word}: {refusal}");
+        }
+    }
+
+    /// With the capture off the whitelist check refuses without reading:
+    /// the daemon serves no whitelist state then. Each read that fails is a
+    /// refusal of this check, never "nothing to check" or "no violation";
+    /// a clean answer passes, a non-conforming session is a violation.
+    #[test]
+    fn live_whitelist_check_fails_closed() {
+        let checks = collect_session_violations(&capture_off(), true, false, true);
+        assert!(checks.sessions.is_empty());
+        refusal_says(
+            &checks.whitelist_refusal,
+            &["capture is not running", "custom_whitelist"],
+        );
+        assert_eq!(checks.blacklist_refusal, None);
+
+        // No whitelist active: nothing to check, whatever the capture.
+        for capturing in [Ok(false), failed()] {
+            let mut none_active = capture_off();
+            none_active.capturing = capturing;
+            none_active.whitelist = Ok(String::new());
+            let checks = collect_session_violations(&none_active, true, false, true);
+            assert!(checks.sessions.is_empty() && checks.whitelist_refusal.is_none());
+        }
+
+        let mut no_state = capturing_clean();
+        no_state.capturing = failed();
+        let checks = collect_session_violations(&no_state, true, false, true);
+        refusal_says(
+            &checks.whitelist_refusal,
+            &["capture state could not be read", "connection refused"],
+        );
+
+        let mut no_name = capturing_clean();
+        no_name.whitelist = failed();
+        let checks = collect_session_violations(&no_name, true, false, true);
+        refusal_says(
+            &checks.whitelist_refusal,
+            &["active whitelist could not be read"],
+        );
+
+        let mut no_conformance = capturing_clean();
+        no_conformance.conformance = failed();
+        let checks = collect_session_violations(&no_conformance, true, false, true);
+        refusal_says(
+            &checks.whitelist_refusal,
+            &["did not answer the whitelist check"],
+        );
+
+        let mut no_list = capturing_clean();
+        no_list.conformance = Ok(false);
+        no_list.lan = failed();
+        let checks = collect_session_violations(&no_list, true, false, true);
+        assert!(checks.sessions.is_empty());
+        refusal_says(&checks.whitelist_refusal, &["could not be read"]);
+
+        // Clean.
+        let checks = collect_session_violations(&capturing_clean(), true, false, true);
+        assert!(checks.sessions.is_empty() && checks.whitelist_refusal.is_none());
+
+        // Violation: the non-conforming session is listed and counted.
+        let mut violation = capturing_clean();
+        violation.conformance = Ok(false);
+        violation.lan = Ok(vec![
+            session("conforming", WhitelistState::Conforming),
+            session("outside", WhitelistState::NonConforming),
+        ]);
+        let checks = collect_session_violations(&violation, true, false, true);
+        assert!(checks.whitelist_refusal.is_none());
+        assert_eq!(checks.sessions.len(), 1);
+        assert_eq!(checks.sessions[0].uid, "outside");
+        assert_eq!((checks.non_conforming, checks.blacklisted), (1, 0));
+    }
+
+    /// The blacklist check reads the daemon's list whatever the capture: on,
+    /// off, or its state unanswered. A blacklisted session the daemon holds
+    /// is a violation; "none" is a refusal unless the capture runs; a list
+    /// the daemon did not answer is a refusal of this check.
+    #[test]
+    fn live_blacklist_check_reads_what_the_daemon_holds() {
+        let checks = collect_session_violations(&capture_off(), false, true, true);
+        assert!(checks.sessions.is_empty());
+        refusal_says(
+            &checks.blacklist_refusal,
+            &["capture is not running", "blacklisted"],
+        );
+
+        for capturing in [Ok(true), Ok(false), failed()] {
+            let mut held = capture_off();
+            held.capturing = capturing.clone();
+            held.blacklisted = Ok(vec![session("held", WhitelistState::Unknown)]);
+            let checks = collect_session_violations(&held, false, true, true);
+            assert_eq!(checks.blacklist_refusal, None, "{capturing:?}");
+            assert_eq!(checks.sessions.len(), 1, "{capturing:?}");
+            assert_eq!(checks.sessions[0].uid, "held");
+            assert_eq!((checks.non_conforming, checks.blacklisted), (0, 1));
+        }
+
+        // The capture state unanswered and none held: a refusal.
+        let mut unknown = capture_off();
+        unknown.capturing = failed();
+        let checks = collect_session_violations(&unknown, false, true, true);
+        assert!(checks.sessions.is_empty());
+        refusal_says(
+            &checks.blacklist_refusal,
+            &["capture state could not be read", "none can be ruled out"],
+        );
+
+        // The list unanswered: a refusal, with the capture on or off.
+        for capturing in [Ok(true), Ok(false)] {
+            let mut no_list = capturing_clean();
+            no_list.capturing = capturing;
+            no_list.blacklisted = failed();
+            let checks = collect_session_violations(&no_list, false, true, true);
+            assert!(checks.sessions.is_empty());
+            refusal_says(
+                &checks.blacklist_refusal,
+                &[
+                    "blacklisted sessions could not be read",
+                    "connection refused",
+                ],
+            );
+        }
+
+        let checks = collect_session_violations(&capturing_clean(), false, true, true);
+        assert!(checks.sessions.is_empty() && checks.blacklist_refusal.is_none());
+    }
+
+    /// Without `--include-local-traffic` the held list is filtered first:
+    /// only local blacklisted sessions held with the capture off rule out no
+    /// global one, so the check refuses; a global one held is a violation.
+    #[test]
+    fn live_blacklist_check_decides_after_the_local_traffic_filter() {
+        // The filter is the core's (`filter_global_sessions`).
+        edamame_foundation::runtime::init();
+        let local = session_between("local", "192.168.1.10", "192.168.1.20");
+        let global = session_between("global", "192.168.1.10", "8.8.8.8");
+
+        let mut local_only = capture_off();
+        local_only.blacklisted = Ok(vec![local.clone()]);
+        let checks = collect_session_violations(&local_only, false, true, false);
+        assert!(checks.sessions.is_empty());
+        refusal_says(&checks.blacklist_refusal, &["capture is not running"]);
+
+        // The same list with local traffic included: a violation.
+        let checks = collect_session_violations(&local_only, false, true, true);
+        assert_eq!(checks.blacklist_refusal, None);
+        assert_eq!(checks.sessions.len(), 1);
+
+        // Capture on, only local sessions held: clean.
+        let mut capturing_local = capturing_clean();
+        capturing_local.blacklisted = Ok(vec![local.clone()]);
+        let checks = collect_session_violations(&capturing_local, false, true, false);
+        assert!(checks.sessions.is_empty() && checks.blacklist_refusal.is_none());
+
+        // A global session held beside it: a violation, the local one left out.
+        let mut both = capture_off();
+        both.blacklisted = Ok(vec![local, global]);
+        let checks = collect_session_violations(&both, false, true, false);
+        assert_eq!(checks.blacklist_refusal, None);
+        assert_eq!(checks.sessions.len(), 1);
+        assert_eq!(checks.sessions[0].uid, "global");
+    }
+
+    /// No check asked for reads nothing.
+    #[test]
+    fn live_session_checks_read_nothing_unasked() {
+        let unread = FakeReads {
+            capturing: not_read(),
+            whitelist: not_read(),
+            conformance: not_read(),
+            lan: not_read(),
+            blacklisted: not_read(),
+        };
+        let checks = collect_session_violations(&unread, false, false, true);
+        assert!(checks.sessions.is_empty());
+        assert!(checks.whitelist_refusal.is_none() && checks.blacklist_refusal.is_none());
+    }
+
+    const EVERY_CHECK: LiveGateChecks = LiveGateChecks {
+        whitelist: true,
+        blacklist: true,
+        findings: true,
+        include_local_traffic: true,
+    };
+
+    fn detector_off() -> Result<(u64, String), String> {
+        Err("Attack pattern detector is not running".to_string())
+    }
+
+    fn two_findings() -> Result<(u64, String), String> {
+        Ok((2, "HIGH/CRITICAL severity".to_string()))
+    }
+
+    /// A read the daemon did not answer is a refusal of its own check only:
+    /// the other session check and the findings, read in process, still
+    /// decide, and a violation they find cancels.
+    #[test]
+    fn a_failed_read_refuses_its_own_check_only() {
+        // The capture state unanswered: the whitelist check refuses; a held
+        // blacklisted session and new findings still count.
+        let mut no_state = capture_off();
+        no_state.capturing = failed();
+        no_state.blacklisted = Ok(vec![session("held", WhitelistState::Unknown)]);
+        let cycle = live_gate_cycle(
+            &no_state,
+            two_findings,
+            &EVERY_CHECK,
+            &mut RefusalLog::default(),
+        );
+        let violations = &cycle.violations;
+        assert!(!violations.is_empty(), "the cycle cancels");
+        assert_eq!(violations.blacklisted, 1);
+        assert_eq!(violations.vulnerability_findings, 2);
+        assert!(violations.whitelist_refusal.is_some());
+        assert!(violations.blacklist_refusal.is_none());
+        assert!(violations.detector_refusal.is_none());
+
+        // Every session read unanswered: the findings still run and cancel.
+        let down = FakeReads {
+            capturing: failed(),
+            whitelist: failed(),
+            conformance: failed(),
+            lan: failed(),
+            blacklisted: failed(),
+        };
+        let cycle = live_gate_cycle(
+            &down,
+            two_findings,
+            &EVERY_CHECK,
+            &mut RefusalLog::default(),
+        );
+        assert_eq!(cycle.violations.vulnerability_findings, 2);
+        assert!(!cycle.violations.is_empty(), "the findings cancel");
+        assert!(cycle.violations.whitelist_refusal.is_some());
+        assert!(cycle.violations.blacklist_refusal.is_some());
+        assert_eq!(cycle.log.len(), 2, "{:?}", cycle.log);
+
+        // The blacklist unanswered: a whitelist violation still cancels.
+        let mut no_blacklist = capturing_clean();
+        no_blacklist.conformance = Ok(false);
+        no_blacklist.lan = Ok(vec![session("outside", WhitelistState::NonConforming)]);
+        no_blacklist.blacklisted = failed();
+        let cycle = live_gate_cycle(
+            &no_blacklist,
+            || Ok((0, "HIGH/CRITICAL severity".to_string())),
+            &EVERY_CHECK,
+            &mut RefusalLog::default(),
+        );
+        assert_eq!(cycle.violations.non_conforming, 1);
+        assert!(cycle.violations.blacklist_refusal.is_some());
+        assert!(!cycle.violations.is_empty());
+
+        // The whitelist name unanswered: the blacklist check still decides.
+        let mut no_name = capture_off();
+        no_name.whitelist = failed();
+        no_name.blacklisted = Ok(vec![session("held", WhitelistState::Unknown)]);
+        let cycle = live_gate_cycle(
+            &no_name,
+            detector_off,
+            &EVERY_CHECK,
+            &mut RefusalLog::default(),
+        );
+        assert_eq!(cycle.violations.blacklisted, 1);
+        assert!(cycle.violations.whitelist_refusal.is_some());
+        assert!(cycle.violations.detector_refusal.is_some());
+    }
+
+    /// Cycles of the live gate with the daemon's reads faked: a held
+    /// blacklisted session cancels with the capture off; each check that
+    /// cannot certify is logged when it starts, when its reason changes and
+    /// once when it ends, and never makes the cycle cancel by itself.
+    #[test]
+    fn live_gate_cycles_log_refusals_as_news_and_cancel_on_held_sessions() {
+        let mut log = RefusalLog::default();
+
+        // Capture off, nothing held, detector off: three refusals, no cancel.
+        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        assert!(cycle.violations.is_empty(), "a refusal cancels nothing");
+        assert_eq!(cycle.log.len(), 3, "{:?}", cycle.log);
+        assert!(
+            cycle.log[0].contains("whitelist check certifies nothing"),
+            "{:?}",
+            cycle.log
+        );
+        assert!(
+            cycle.log[1].contains("blacklist check certifies nothing"),
+            "{:?}",
+            cycle.log
+        );
+        assert!(
+            cycle.log[2].contains("attack pattern check certifies nothing"),
+            "{:?}",
+            cycle.log
+        );
+
+        // The same state again: nothing is news.
+        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        assert!(cycle.log.is_empty(), "{:?}", cycle.log);
+
+        // The capture state unanswered: both session checks still refuse,
+        // for another reason; the detector's refusal is unchanged.
+        let mut no_state = capture_off();
+        no_state.capturing = failed();
+        let cycle = live_gate_cycle(&no_state, detector_off, &EVERY_CHECK, &mut log);
+        assert!(cycle.violations.is_empty());
+        assert_eq!(cycle.log.len(), 2, "{:?}", cycle.log);
+        assert!(cycle
+            .log
+            .iter()
+            .all(|line| line.contains("still certifies nothing, now")));
+        assert!(cycle
+            .log
+            .iter()
+            .all(|line| line.contains("connection refused")));
+
+        // A blacklisted session held with the capture off: the cycle
+        // cancels; the blacklist check certifies again.
+        let mut held = capture_off();
+        held.blacklisted = Ok(vec![session("held", WhitelistState::Unknown)]);
+        let cycle = live_gate_cycle(&held, detector_off, &EVERY_CHECK, &mut log);
+        assert!(
+            !cycle.violations.is_empty(),
+            "a held blacklisted session cancels"
+        );
+        assert_eq!(cycle.violations.sessions[0].uid, "held");
+        assert_eq!(cycle.log.len(), 2, "{:?}", cycle.log);
+        assert!(cycle
+            .log
+            .iter()
+            .any(|line| line.contains("whitelist check still certifies nothing, now")));
+        assert!(cycle
+            .log
+            .iter()
+            .any(|line| line.contains("blacklist check certifies again")));
+
+        // The capture runs and the detector answers: everything certifies.
+        let cycle = live_gate_cycle(
+            &capturing_clean(),
+            || Ok((0, "HIGH/CRITICAL severity".to_string())),
+            &EVERY_CHECK,
+            &mut log,
+        );
+        assert!(cycle.violations.is_empty());
+        assert_eq!(cycle.log.len(), 2, "{:?}", cycle.log);
+        assert!(cycle
+            .log
+            .iter()
+            .any(|line| line.contains("whitelist check certifies again")));
+        assert!(cycle
+            .log
+            .iter()
+            .any(|line| line.contains("attack pattern check certifies again")));
+
+        // A check not asked for is not run.
+        let only_blacklist = LiveGateChecks {
+            whitelist: false,
+            blacklist: true,
+            findings: false,
+            include_local_traffic: true,
+        };
+        let cycle = live_gate_cycle(
+            &capturing_clean(),
+            || -> Result<(u64, String), String> { panic!("findings not asked for") },
+            &only_blacklist,
+            &mut RefusalLog::default(),
+        );
+        assert!(cycle.violations.is_empty() && cycle.log.is_empty());
+    }
+
+    /// What the loop writes to the daemon's log: every line of the cycle,
+    /// then, when it cancels, the reason as counts per check and nothing of
+    /// the sessions themselves.
+    #[test]
+    fn a_cycle_reaches_the_log_with_the_reason_of_its_cancel() {
+        let mut written = Vec::new();
+        let mut log = RefusalLog::default();
+        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        let expected = cycle.log.clone();
+        assert_eq!(expected.len(), 3);
+        let cancel = report_live_gate_cycle(cycle, |line| written.push(line.to_string()));
+        assert!(cancel.is_none(), "refusals cancel nothing");
+        assert_eq!(written, expected, "every line of the cycle is logged");
+
+        let mut held = capturing_clean();
+        held.conformance = Ok(false);
+        held.lan = Ok(vec![
+            session("outside-1", WhitelistState::NonConforming),
+            session("outside-2", WhitelistState::NonConforming),
+        ]);
+        held.blacklisted = Ok(vec![session("held-secret-argv", WhitelistState::Unknown)]);
+        let mut written = Vec::new();
+        let cycle = live_gate_cycle(&held, two_findings, &EVERY_CHECK, &mut log);
+        let lines = cycle.log.clone();
+        let cancel = report_live_gate_cycle(cycle, |line| written.push(line.to_string()))
+            .expect("violations cancel");
+        assert_eq!(cancel.sessions.len(), 3);
+        assert_eq!(written.len(), lines.len() + 1, "{written:?}");
+        assert_eq!(written[..lines.len()], lines[..]);
+        let reason = written.last().unwrap();
+        assert!(reason.contains("cancelling the pipeline"), "{reason}");
+        assert!(
+            reason.contains("2 session(s) outside the whitelist (the whitelist check)"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("1 blacklisted session(s) (the blacklist check)"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(
+                "2 attack pattern finding(s), HIGH/CRITICAL severity (the attack pattern check)"
+            ),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("held-secret-argv") && !reason.contains("outside-1"),
+            "{reason}"
+        );
+
+        // Findings alone: the reason names only the attack pattern check.
+        let cycle = live_gate_cycle(
+            &capturing_clean(),
+            two_findings,
+            &EVERY_CHECK,
+            &mut RefusalLog::default(),
+        );
+        let mut written = Vec::new();
+        assert!(report_live_gate_cycle(cycle, |line| written.push(line.to_string())).is_some());
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(
+            !written[0].contains("whitelist") && !written[0].contains("blacklist"),
+            "{written:?}"
+        );
+    }
+
+    /// The news rule: start, change, end, once each; a reason whose
+    /// duration alone moved is the same reason; any other number is not.
+    #[test]
+    fn refusal_log_logs_news_only() {
+        let mut log = RefusalLog::default();
+        let withheld = |secs: u32| {
+            vec![(
+                LiveCheck::AttackPatterns,
+                format!("adjudication withheld for {secs}s"),
+            )]
+        };
+        assert_eq!(log.note(&withheld(130)).len(), 1);
+        assert!(log.note(&withheld(140)).is_empty(), "only the wait grew");
+        assert!(log.note(&withheld(1400)).is_empty(), "a longer wait");
+        let changed = log.note(&[(LiveCheck::AttackPatterns, "the detector is off".to_string())]);
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].contains("still certifies nothing, now: the detector is off"));
+        let ended = log.note(&[]);
+        assert_eq!(
+            ended,
+            vec!["Live gate: the attack pattern check certifies again"]
+        );
+        assert!(log.note(&[]).is_empty(), "the end is logged once");
+
+        // Another error code is another reason.
+        let rpc = |code: u32| {
+            vec![(
+                LiveCheck::Blacklist,
+                format!("the blacklisted sessions could not be read (os error {code}): none can be ruled out"),
+            )]
+        };
+        assert_eq!(log.note(&rpc(61)).len(), 1);
+        assert!(log.note(&rpc(61)).is_empty());
+        let changed = log.note(&rpc(13));
+        assert_eq!(changed.len(), 1, "a new error code is logged");
+        assert!(changed[0].contains("os error 13"), "{changed:?}");
+    }
+
+    #[test]
+    fn reason_shape_folds_durations_only() {
+        for (first, second) in [
+            ("withheld for 130s (x)", "withheld for 140s (x)"),
+            ("no answer within 5 minutes", "no answer within 6 minutes"),
+            ("waited 1.5 s", "waited 2.25 s"),
+            ("after 250ms", "after 900ms"),
+            ("for 2h", "for 3h"),
+        ] {
+            assert_eq!(
+                reason_shape(first),
+                reason_shape(second),
+                "{first} / {second}"
+            );
+        }
+        for (first, second) in [
+            ("os error 61", "os error 13"),
+            ("127.0.0.1:443 refused", "127.0.0.1:8443 refused"),
+            ("whitelist 'ci-1' is active", "whitelist 'ci-2' is active"),
+            ("ipv4 at 10.0.0.1", "ipv4 at 10.0.0.2"),
+            ("12 sessions", "13 sessions"),
+            ("5 mice", "6 mice"),
+        ] {
+            assert_ne!(
+                reason_shape(first),
+                reason_shape(second),
+                "{first} / {second}"
+            );
+        }
+        assert_eq!(reason_shape("withheld for 130s"), "withheld for #s");
+        assert_eq!(reason_shape("os error 61"), "os error 61");
     }
 }
