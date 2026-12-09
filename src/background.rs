@@ -586,24 +586,46 @@ pub fn background_display_sessions(
 }
 
 pub fn background_get_exceptions(zeek_format: bool, local_traffic: bool) -> i32 {
-    let sessions = match rpc_get_lan_sessions(
+    let lan = rpc_get_lan_sessions(
         true,
         &EDAMAME_CA_PEM,
         &EDAMAME_CLIENT_PEM,
         &EDAMAME_CLIENT_KEY,
         &EDAMAME_TARGET,
-    ) {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            eprintln!("Error getting LAN sessions: {}", e);
-            return ERROR_CODE_SERVER_ERROR;
+    )
+    .map_err(|e| e.to_string());
+    get_exceptions_report(
+        lan,
+        // Display only exceptions
+        |sessions| background_display_sessions(sessions, zeek_format, local_traffic, true),
+        |line| eprintln!("{}", line),
+    )
+}
+
+/// `get-exceptions` from the daemon's session list answer: shows the
+/// sessions outside the whitelist (`show_exceptions`) and returns 0; it has
+/// no fail flag (the gate is `get-sessions --fail-on-whitelist`). With the
+/// capture off the daemon checked no session against the whitelist: its
+/// empty list must not read as "no exception", so one line on stderr
+/// (`note`) says so, as `get-sessions` does for its gates.
+pub(crate) fn get_exceptions_report(
+    lan: Result<LANSessionsAPI, String>,
+    show_exceptions: impl FnOnce(Vec<SessionInfoAPI>),
+    mut note: impl FnMut(&str),
+) -> i32 {
+    match lan {
+        Ok(lan) => {
+            if !lan.is_capturing {
+                note("get-exceptions: the capture is not running: no session was checked against the whitelist");
+            }
+            show_exceptions(lan.sessions);
+            0
         }
-    };
-
-    // Display only exceptions
-    background_display_sessions(sessions.sessions, zeek_format, local_traffic, true);
-
-    return 0;
+        Err(e) => {
+            note(&format!("Error getting LAN sessions: {}", e));
+            ERROR_CODE_SERVER_ERROR
+        }
+    }
 }
 
 pub fn background_get_threats_info() -> i32 {
@@ -5878,6 +5900,45 @@ mod whitelist_tests {
         assert!(exceptions_from_envelope(r#"{"success":true}"#).is_err());
         assert!(exceptions_from_envelope(r#"{"success":true,"exceptions":3}"#).is_err());
         assert!(exceptions_from_envelope("[]").is_err());
+    }
+
+    /// `get-exceptions` keeps its exit code; with the capture off it says on
+    /// stderr that no session was checked, so its empty output is not read
+    /// as "no exception".
+    #[test]
+    fn get_exceptions_says_when_nothing_was_checked() {
+        let mut lines = Vec::new();
+        let mut shown = None;
+        let code = get_exceptions_report(
+            lan("custom_whitelist", false),
+            |sessions| shown = Some(sessions.len()),
+            |line| lines.push(line.to_string()),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(shown, Some(0));
+        assert_eq!(
+            lines,
+            ["get-exceptions: the capture is not running: no session was checked against the whitelist"]
+        );
+
+        let mut lines = Vec::new();
+        let code = get_exceptions_report(
+            lan("custom_whitelist", true),
+            |_| {},
+            |line| lines.push(line.to_string()),
+        );
+        assert_eq!(code, 0);
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let mut lines = Vec::new();
+        let code = get_exceptions_report(
+            Err("connection refused".to_string()),
+            |_| panic!("nothing to show"),
+            |line| lines.push(line.to_string()),
+        );
+        assert_eq!(code, ERROR_CODE_SERVER_ERROR);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("connection refused"), "{lines:?}");
     }
 
     #[test]
