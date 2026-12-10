@@ -408,7 +408,7 @@ fn held_sessions_count(
     let scoped = crate::gate_scope::scope_sessions(sessions, since);
     for session in scoped.older.iter().take(MAX_LISTED_SESSIONS) {
         eprintln!(
-            "WARNING: {}: {} {} last active before {}: it does not fail this gate. Dismiss it if it is benign.",
+            "WARNING: {}: {} {} last active before {}: it does not fail this gate.",
             flag,
             kind,
             crate::gate_scope::describe_session(session),

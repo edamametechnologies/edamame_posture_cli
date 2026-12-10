@@ -942,7 +942,7 @@ edamame_posture start \
 **Exit Codes**:
 - `0`: No violation, and every selected check could certify it
 - `1`: Violation detected (whitelist/blacklist/anomalous as specified). A violation wins over a check that could not certify.
-- `2`: A selected check could not certify and none found a violation: the packet capture (`--packet-capture`) is not running (a whitelist is active, or no blacklisted or anomalous session is held), or the daemon did not answer
+- `2`: A selected check could not certify and none found a violation: the packet capture (`--packet-capture`) is not running (a whitelist is active, or no blacklisted or anomalous session is held, or, with `--since`, held in the scope), or the daemon did not answer. A command line the CLI cannot parse also exits 2 (a usage error): `--since` without a `--fail-on-*` flag, `--since` without a value, or `--since` given to an edamame_posture older than 2.3.5.
 - `3`: `--since` is not an RFC 3339 date-time, or is in the future
 
 The checks need the packet capture: without it, the daemon still reports the blacklisted and anomalous sessions it saw before the capture stopped (exit 1), but it cannot rule them out (exit 2), and it cannot certify whitelist conformance (exit 2).
