@@ -523,12 +523,16 @@ _edamame_posture() {
             return 0
             ;;
         edamame_posture__background__get__sessions)
-            opts="-v -h --zeek-format --include-local-traffic --fail-on-whitelist --fail-on-blacklist --fail-on-anomalous --verbose --help"
+            opts="-v -h --zeek-format --include-local-traffic --fail-on-whitelist --fail-on-blacklist --fail-on-anomalous --since --verbose --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --since)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

@@ -141,6 +141,7 @@ complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand backgrou
 complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand background-logs" -s h -l help -d 'Print help'
 complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand background-wait-for-connection" -s v -l verbose -d 'Verbosity level (-v: info, -vv: debug, -vvv: trace)'
 complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand background-wait-for-connection" -s h -l help -d 'Print help'
+complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand background-get-sessions" -l since -d 'With a --fail-on-* flag: only sessions active at or after this time (e.g. 2026-09-29T08:00:00Z, the CI job\'s start) fail the gate, by their last activity; older sessions the daemon still holds are printed as warnings, and a session without a readable last activity counts' -r
 complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand background-get-sessions" -l zeek-format -d 'Output sessions in Zeek format'
 complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand background-get-sessions" -l include-local-traffic -d 'Include local traffic in the output'
 complete -c edamame_posture -n "__fish_edamame_posture_using_subcommand background-get-sessions" -l fail-on-whitelist -d 'Exit with code 1 if whitelist violations are detected'

@@ -4,7 +4,7 @@ use crate::parse_fqdn;
 use crate::parse_signature;
 use crate::parse_username;
 use crate::CORE_VERSION;
-use clap::{arg, Arg, ArgAction, Command};
+use clap::{arg, Arg, ArgAction, ArgGroup, Command};
 use clap_complete::Shell;
 
 pub fn build_cli() -> Command {
@@ -255,6 +255,19 @@ pub fn build_cli() -> Command {
                 arg!(--"fail-on-anomalous" "Exit with code 1 if anomalous sessions are detected (also those seen before the capture stopped), 2 if none is known and they cannot be ruled out (capture not running, no answer from the daemon)")
                     .required(false)
                     .action(ArgAction::SetTrue),
+            )
+            .group(
+                ArgGroup::new("session-gates")
+                    .args(["fail-on-whitelist", "fail-on-blacklist", "fail-on-anomalous"])
+                    .multiple(true),
+            )
+            .arg(
+                Arg::new("since")
+                    .long("since")
+                    .value_name("RFC3339")
+                    .requires("session-gates")
+                    .help("With a --fail-on-* flag: only sessions active at or after this time (e.g. 2026-09-29T08:00:00Z, the CI job's start) fail the gate, by their last activity; older sessions the daemon still holds are printed as warnings, and a session without a readable last activity counts")
+                    .value_parser(clap::value_parser!(String)),
             ),
     )
     .subcommand(

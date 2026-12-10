@@ -691,7 +691,7 @@ fn collect_session_violations(
                         Ok(true) => {}
                         Ok(false) => {
                             checks.blacklist_refusal =
-                                Some(crate::background::capture_off_refusal("blacklisted"))
+                                Some(crate::background::capture_off_refusal("blacklisted", None))
                         }
                         Err(e) => {
                             checks.blacklist_refusal = Some(format!(
