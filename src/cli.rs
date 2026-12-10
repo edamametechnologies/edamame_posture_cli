@@ -1413,7 +1413,7 @@ fn start_common_args() -> Vec<Arg> {
             .value_parser(clap::value_parser!(String)),
         Arg::new("fail_on_whitelist")
             .long("fail-on-whitelist")
-            .help("Treat whitelist violations as fatal (defaults to true when --whitelist is provided)")
+            .help("Treat whitelist violations as fatal: with --cancel-on-violation the live gate checks the whitelist the daemon has loaded, the one --whitelist names or one set later (defaults to true when --whitelist is provided)")
             .action(ArgAction::SetTrue),
         Arg::new("fail_on_blacklist")
             .long("fail-on-blacklist")
@@ -1491,7 +1491,7 @@ fn disconnected_start_args() -> Vec<Arg> {
             .value_parser(clap::value_parser!(String)),
         Arg::new("fail_on_whitelist")
             .long("fail-on-whitelist")
-            .help("Treat whitelist violations as fatal (defaults to true when --whitelist is provided)")
+            .help("Treat whitelist violations as fatal: with --cancel-on-violation the live gate checks the whitelist the daemon has loaded, the one --whitelist names or one set later (defaults to true when --whitelist is provided)")
             .action(ArgAction::SetTrue),
         Arg::new("fail_on_blacklist")
             .long("fail-on-blacklist")
