@@ -71,6 +71,23 @@ impl SessionGates {
     }
 }
 
+/// `get-sessions` from its parsed arguments: a `--since` that is not an RFC
+/// 3339 time, or is in the future, exits `ERROR_CODE_PARAM` (3) with the
+/// reason on stderr, before anything is read; otherwise `run` reports the
+/// sessions with the gates and its exit code is the command's.
+pub(crate) fn get_sessions_command(
+    matches: &clap::ArgMatches,
+    run: impl FnOnce(SessionGates) -> i32,
+) -> i32 {
+    match SessionGates::from_matches(matches) {
+        Ok(gates) => run(gates),
+        Err(e) => {
+            eprintln!("{}", e);
+            ERROR_CODE_PARAM
+        }
+    }
+}
+
 /// What the `get-sessions` gates read from the daemon besides its session
 /// list: its RPC server (`DaemonSessionReads`), a fake in the tests. A status
 /// says whether the daemon holds such a session at all; the sessions behind a
@@ -5456,6 +5473,49 @@ mod whitelist_tests {
         let err =
             gates_of(&["--fail-on-blacklist", "--since", "2999-01-01T00:00:00Z"]).unwrap_err();
         assert!(err.contains("in the future"), "{err}");
+    }
+
+    /// A `--since` that does not parse exits 3 before anything is read; a
+    /// valid one runs the report, whose exit code is the command's.
+    #[test]
+    fn a_bad_since_exits_3_before_anything_is_read() {
+        let command = |flags: &[&str], answer: i32| {
+            let mut args = vec!["edamame_posture", "get-sessions"];
+            args.extend_from_slice(flags);
+            let matches = crate::cli::build_cli()
+                .try_get_matches_from(args)
+                .expect("get-sessions parses");
+            let (_, sub_matches) = matches.subcommand().expect("a subcommand");
+            let mut ran = None;
+            let code = get_sessions_command(sub_matches, |gates| {
+                ran = Some(gates);
+                answer
+            });
+            (code, ran)
+        };
+        for since in ["yesterday", "2026-09-29", "2999-01-01T00:00:00Z"] {
+            let (code, ran) = command(&["--fail-on-blacklist", "--since", since], 0);
+            assert_eq!(code, ERROR_CODE_PARAM, "{since}");
+            assert_eq!(code, 3, "{since}");
+            assert_eq!(ran, None, "{since}: nothing is read");
+        }
+        for answer in [0, ERROR_CODE_MISMATCH, ERROR_CODE_SERVER_ERROR] {
+            let (code, ran) = command(
+                &["--fail-on-blacklist", "--since", "2026-09-29T08:00:00Z"],
+                answer,
+            );
+            assert_eq!(code, answer);
+            assert_eq!(
+                ran,
+                Some(SessionGates {
+                    since: Some(at("2026-09-29T08:00:00Z")),
+                    ..BLACKLIST
+                })
+            );
+        }
+        let (code, ran) = command(&[], ERROR_CODE_MISMATCH);
+        assert_eq!(code, ERROR_CODE_MISMATCH);
+        assert_eq!(ran, Some(SessionGates::default()));
     }
 
     /// `get-sessions --fail-on-anomalous` / `--fail-on-blacklist`, from the
