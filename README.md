@@ -2830,7 +2830,8 @@ The EDAMAME Posture GitHub Action's **auto-whitelist mode** builds a whitelist f
 
 - **Mode decided at setup**: each run starts learning or enforcing, as the whitelist's saved state says.
 - **Learning runs**: the job's egress traffic is checked against the whitelist file the job downloaded, and what is outside it is learned (`augment-custom-whitelists-from-file --since <job start>`). A learning run that saw nothing outside the whitelist counts toward stability.
-- **Enforcing runs**: after `auto_whitelist_stability_consecutive_runs` stable learning runs in a row (default 3), or `auto_whitelist_max_iterations` learning runs (default 25, with a warning), a job that contacts an endpoint outside the whitelist fails (`evaluate-custom-whitelists-from-file --since <job start>`), and the endpoint is not learned. `promote_exceptions: true` adds and lists it instead of failing.
+- **Enforcing runs**: after `auto_whitelist_stability_consecutive_runs` stable learning runs in a row (default 3), a job that contacts an endpoint outside the whitelist fails (`evaluate-custom-whitelists-from-file --since <job start>`), and the endpoint is not learned. `promote_exceptions: true` adds and lists it instead of failing.
+- **A whitelist that does not settle**: after `auto_whitelist_max_iterations` learning runs (default 25) without settling, the whitelist keeps learning and each run warns with what the last runs added (`auto_whitelist_unsettled: learn`, the default); with `auto_whitelist_unsettled: enforce` it is enforced as it stands instead.
 - **Verdict**: each run records its result in `auto_whitelist_verdict.json`, in the artifact and the job summary.
 
 **Example GitHub Actions Workflow**:
@@ -2856,6 +2857,7 @@ jobs:
           auto_whitelist_artifact_name: my-project-whitelist
           # auto_whitelist_stability_consecutive_runs: "3"
           # auto_whitelist_max_iterations: "25"
+          # auto_whitelist_unsettled: "learn"       # or "enforce" it as it stands then
 
       - name: Build and Test
         run: |
