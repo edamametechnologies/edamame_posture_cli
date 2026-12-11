@@ -64,7 +64,8 @@ pub(crate) fn get_sessions_run(
 /// (`refresh_capture_sessions`, `GATE_REFRESH_BOUND_SECS`), so the gates
 /// read the traffic up to now and not only what the once-a-minute pass took
 /// in: at the end of a CI job, its last minute. A daemon older than 2.3.5
-/// does not know the call; a refusal (the capture not running, demo mode) or
+/// does not know the call; a refusal (the capture not running, demo mode,
+/// or the caller check refusing the call: the core reads it `degrading`) or
 /// a pass that did not end in time leaves the sessions as the last pass
 /// left them. Each is one line, and never an exit code: the gates decide.
 fn refresh_before_gates(reads: &impl SessionGateReads, note: &mut impl FnMut(&str)) {
@@ -383,6 +384,10 @@ pub(crate) fn get_sessions_report_noting(
         outcomes.push(report_session_gate("--fail-on-whitelist", &violation, gate));
     }
     if gates.anomalous {
+        // The model before the status: read after it, a model that finished
+        // its warm-up in between would read as trained, and the line would
+        // be missing from a pass the warm-up answered.
+        let model = reads.anomaly_model();
         let gate = session_gate(
             "--fail-on-anomalous",
             "anomalous",
@@ -397,7 +402,7 @@ pub(crate) fn get_sessions_report_noting(
             gate,
         );
         if gate == SessionGate::Clean {
-            if let Some(line) = anomaly_warm_up_note(reads.anomaly_model()) {
+            if let Some(line) = anomaly_warm_up_note(model) {
                 note(&line);
             }
         }
@@ -426,7 +431,7 @@ pub(crate) fn get_sessions_report_noting(
 /// gate still passes (exit 0) and says so. A model whose state cannot be
 /// read is said too, with the same exit. A ready model adds nothing. A held
 /// anomalous session fails the gate whatever the model, and "none" with the
-/// capture off still refuses: neither reads the model.
+/// capture off still refuses: neither adds the line.
 fn anomaly_warm_up_note(model: Result<AnomalyModel, String>) -> Option<String> {
     match model {
         Ok(AnomalyModel::Ready) => None,
@@ -5629,7 +5634,8 @@ mod whitelist_tests {
     /// judged. A model whose state cannot be read is said too, with the same
     /// exit; a trained one adds nothing. A held anomalous session is still
     /// a violation and "none" with the capture off still a refusal, and
-    /// neither reads the model.
+    /// neither adds the line. The model is read once, before the status, so
+    /// the line cannot miss a pass the warm-up answered.
     #[test]
     fn anomalous_gate_passes_during_the_warm_up_and_says_so() {
         let warming = FakeGateReads {
@@ -5638,6 +5644,11 @@ mod whitelist_tests {
             ..Default::default()
         };
         let (exit, notes) = anomalous_report(lan("", true), &warming);
+        assert_eq!(
+            *warming.calls.borrow(),
+            vec!["anomaly model".to_string(), "anomalous status".to_string()],
+            "the model is read before the status"
+        );
         assert_eq!(exit, 0, "a warm-up is not a violation");
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
@@ -5669,7 +5680,7 @@ mod whitelist_tests {
             "{notes:?}"
         );
 
-        // A held anomalous session: a violation, the model not read.
+        // A held anomalous session: a violation, without the line.
         let held = FakeGateReads {
             anomalous: Some(Ok(true)),
             model: warming_up(),
@@ -5678,7 +5689,7 @@ mod whitelist_tests {
         let (exit, notes) = anomalous_report(lan("", true), &held);
         assert_eq!(exit, ERROR_CODE_MISMATCH);
         assert!(notes.is_empty(), "{notes:?}");
-        assert_eq!(held.model_reads.get(), 0);
+        assert_eq!(held.model_reads.get(), 1);
 
         // None held with the capture off, or a status error: a refusal.
         for (lan_answer, status) in [
@@ -5693,7 +5704,7 @@ mod whitelist_tests {
             let (exit, notes) = anomalous_report(lan_answer, &refused);
             assert_eq!(exit, ERROR_CODE_SERVER_ERROR);
             assert!(notes.is_empty(), "{notes:?}");
-            assert_eq!(refused.model_reads.get(), 0);
+            assert_eq!(refused.model_reads.get(), 1);
         }
 
         // Another gate alone never reads the model.
@@ -5741,6 +5752,17 @@ mod whitelist_tests {
         }
     }
 
+    /// The gates' refresh asks for a bound core accepts. Core refuses a
+    /// bound outside 1 to 180 s (`WHITELIST_CHECK_REFRESH_BOUND` in
+    /// edamame_core's `core_manager_flodbadd.rs`, private to core, hence the
+    /// literal): with any other bound every gate would skip the refresh,
+    /// with one line, and read what the last pass left.
+    #[test]
+    fn the_gate_refresh_bound_is_one_core_accepts() {
+        let bound = GATE_REFRESH_BOUND_SECS;
+        assert!((1..=180).contains(&bound), "{bound}");
+    }
+
     /// `get-sessions` with any gate asks for one capture pass, bounded by
     /// `GATE_REFRESH_BOUND_SECS`, before it reads the session list and the
     /// gates; without a gate it asks for none. A daemon that does not know
@@ -5765,6 +5787,14 @@ mod whitelist_tests {
                 "no capture pass that began after the call ended within 30 s".to_string(),
             ))
         };
+        // The caller check's refusal (`degrading` class), as the client
+        // reports it, should refusals ever be enabled.
+        let caller_refused = || {
+            Some(Err(
+                "Error sending request to core: Status { code: PermissionDenied, message: \"refresh_capture_sessions: refused to this caller\", source: None }"
+                    .to_string(),
+            ))
+        };
         // Clean, a violation, a refusal: the same exit whatever the refresh.
         let cases: [(Option<Result<bool, String>>, bool, i32); 3] = [
             (Some(Ok(false)), true, 0),
@@ -5777,6 +5807,7 @@ mod whitelist_tests {
                 (not_found(), Some("older than 2.3.5")),
                 (refused(), Some("capture is not running")),
                 (late(), Some("within 30 s")),
+                (caller_refused(), Some("refused to this caller")),
             ] {
                 let reads = FakeGateReads {
                     anomalous: status.clone(),
