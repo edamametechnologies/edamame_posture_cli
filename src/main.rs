@@ -869,11 +869,7 @@ fn run_base() {
                 .unwrap_or_default();
             let network_scan = sub_matches.get_flag("network_scan");
             let packet_capture = sub_matches.get_flag("packet_capture");
-            let whitelist_name = sub_matches
-                .get_one::<String>("whitelist")
-                .map_or_else(|| "".to_string(), |v| v.to_string());
-            let fail_on_whitelist =
-                sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+            let (whitelist_name, fail_on_whitelist) = daemon::start_whitelist_settings(sub_matches);
             let fail_on_blacklist = sub_matches.get_flag("fail_on_blacklist");
             let fail_on_findings = sub_matches.get_flag("fail_on_findings");
             let cancel_on_violation = sub_matches.get_flag("cancel_on_violation");
@@ -932,11 +928,7 @@ fn run_base() {
         Some(("background-start-disconnected", sub_matches)) => {
             let network_scan = sub_matches.get_flag("network_scan");
             let packet_capture = sub_matches.get_flag("packet_capture");
-            let whitelist_name = sub_matches
-                .get_one::<String>("whitelist")
-                .map_or_else(|| "".to_string(), |v| v.to_string());
-            let fail_on_whitelist =
-                sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+            let (whitelist_name, fail_on_whitelist) = daemon::start_whitelist_settings(sub_matches);
             let fail_on_blacklist = sub_matches.get_flag("fail_on_blacklist");
             let fail_on_findings = sub_matches.get_flag("fail_on_findings");
             let cancel_on_violation = sub_matches.get_flag("cancel_on_violation");
@@ -1022,11 +1014,7 @@ fn run_base() {
                 .unwrap_or_default();
             let network_scan = sub_matches.get_flag("network_scan");
             let packet_capture = sub_matches.get_flag("packet_capture");
-            let whitelist_name = sub_matches
-                .get_one::<String>("whitelist")
-                .map_or_else(|| "".to_string(), |v| v.to_string());
-            let fail_on_whitelist =
-                sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+            let (whitelist_name, fail_on_whitelist) = daemon::start_whitelist_settings(sub_matches);
             let fail_on_blacklist = sub_matches.get_flag("fail_on_blacklist");
             let fail_on_findings = sub_matches.get_flag("fail_on_findings");
             let cancel_on_violation = sub_matches.get_flag("cancel_on_violation");

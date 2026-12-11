@@ -143,32 +143,30 @@ pub fn background_process(
     // daemon's own capture, and a start again would read as a capture stop
     // to the live gate. The other modes are applied further down, after the
     // Hub connection (see "Configure agentic AI").
-    for step in start_steps(&agentic_mode, packet_capture) {
-        match step {
-            StartStep::ProtectionOff => {
-                info!("AI Assistant mode 'off': turning agentic protection off");
-                if !crate::background::background_turn_agentic_protection_off() {
-                    // A lock that appeared since the start-up check refuses
-                    // the same way.
-                    exit_if_managed_policy_refuses(&agentic_mode);
-                    warn!("Failed to turn agentic protection off");
-                }
-            }
-            StartStep::Capture => {
-                if whitelist_name.is_empty() {
-                    info!("Packet capture enabled without whitelist enforcement.");
-                } else {
-                    set_whitelist(whitelist_name.clone());
-                }
-                set_filter(if local_traffic {
-                    SessionFilterAPI::All
-                } else {
-                    SessionFilterAPI::GlobalOnly
-                });
-                start_capture();
+    run_start_steps(&agentic_mode, packet_capture, |step| match step {
+        StartStep::ProtectionOff => {
+            info!("AI Assistant mode 'off': turning agentic protection off");
+            if !crate::background::background_turn_agentic_protection_off() {
+                // A lock that appeared since the start-up check refuses
+                // the same way.
+                exit_if_managed_policy_refuses(&agentic_mode);
+                warn!("Failed to turn agentic protection off");
             }
         }
-    }
+        StartStep::Capture => {
+            if whitelist_name.is_empty() {
+                info!("Packet capture enabled without whitelist enforcement.");
+            } else {
+                set_whitelist(whitelist_name.clone());
+            }
+            set_filter(if local_traffic {
+                SessionFilterAPI::All
+            } else {
+                SessionFilterAPI::GlobalOnly
+            });
+            start_capture();
+        }
+    });
     if !packet_capture {
         info!("Packet capture disabled. Skipping capture initialization.");
     }
@@ -279,13 +277,13 @@ pub fn background_process(
     let mut live_gate = LiveGateState::default();
     let mut refusal_log = RefusalLog::default();
     let mut watch = LiveGateWatch::default();
-    let checks = LiveGateChecks {
-        whitelist: fail_on_whitelist,
-        blacklist: fail_on_blacklist,
-        findings: fail_on_findings,
-        capture: packet_capture,
-        include_local_traffic: local_traffic,
-    };
+    let checks = LiveGateChecks::of_start(
+        fail_on_whitelist,
+        fail_on_blacklist,
+        fail_on_findings,
+        packet_capture,
+        local_traffic,
+    );
     loop {
         // Sleep for 5 seconds
         sleep(Duration::from_secs(5));
@@ -354,6 +352,15 @@ fn start_steps(agentic_mode: &str, packet_capture: bool) -> Vec<StartStep> {
         steps.push(StartStep::Capture);
     }
     steps
+}
+
+/// Run a daemon start's steps (`start_steps`) through `run`, in their
+/// order: the daemon's start passes the step that turns protection off and
+/// the one that starts its capture.
+fn run_start_steps(agentic_mode: &str, packet_capture: bool, mut run: impl FnMut(StartStep)) {
+    for step in start_steps(agentic_mode, packet_capture) {
+        run(step);
+    }
 }
 
 /// Exit non-zero, with the reason on stderr and in the log, when the
@@ -478,6 +485,27 @@ struct LiveGateChecks {
     include_local_traffic: bool,
 }
 
+impl LiveGateChecks {
+    /// The checks of a daemon started with these options: the capture
+    /// check only for a daemon that runs its own capture
+    /// (`--packet-capture`): without one, nothing it started can stop.
+    fn of_start(
+        fail_on_whitelist: bool,
+        fail_on_blacklist: bool,
+        fail_on_findings: bool,
+        packet_capture: bool,
+        local_traffic: bool,
+    ) -> Self {
+        LiveGateChecks {
+            whitelist: fail_on_whitelist,
+            blacklist: fail_on_blacklist,
+            findings: fail_on_findings,
+            capture: packet_capture,
+            include_local_traffic: local_traffic,
+        }
+    }
+}
+
 /// A check of the live gate, as its log names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LiveCheck {
@@ -507,33 +535,55 @@ impl LiveCheck {
 
 /// What a start (`background-start*`, `foreground-start`, the daemon
 /// process itself, the Windows service) says of the whitelist check before
-/// it starts: the line naming the list when the live gate runs the check
-/// (`--fail-on-whitelist` with `--cancel-on-violation`), nothing otherwise.
-/// No combination refuses to start (2.3.5): without `--whitelist` the check
-/// reads the whitelist the daemon has loaded, and none loaded is nothing to
-/// check. Until 2.3.4 each entry point refused `--fail-on-whitelist`
-/// without a name, so a whitelist set later (an auto-whitelist, a custom
-/// list) was never checked live.
+/// it starts, with `--fail-on-whitelist`: the line naming the whitelist the
+/// check reads, and whether the live gate runs it (`--cancel-on-violation`);
+/// nothing without `--fail-on-whitelist`. No combination refuses to start
+/// (2.3.5): without `--whitelist` the check reads the whitelist the daemon
+/// has loaded, and none loaded is nothing to check. Until 2.3.4 each entry
+/// point refused `--fail-on-whitelist` without a name, so a whitelist set
+/// later (an auto-whitelist, a custom list) was never checked live.
 pub(crate) fn whitelist_check_at_start(
     fail_on_whitelist: bool,
     cancel_on_violation: bool,
     whitelist_name: &str,
 ) -> Option<String> {
-    (fail_on_whitelist && cancel_on_violation).then(|| whitelist_check_start_line(whitelist_name))
+    fail_on_whitelist.then(|| whitelist_check_start_line(cancel_on_violation, whitelist_name))
 }
 
-/// The line `whitelist_check_at_start` writes: the live gate checks the
-/// whitelist the daemon has loaded at each cycle, the one `--whitelist`
-/// named or one set later.
-fn whitelist_check_start_line(whitelist_name: &str) -> String {
+/// The line `whitelist_check_at_start` writes: the check reads the
+/// whitelist the daemon has loaded at each check, the one `--whitelist`
+/// named or one set later; the live gate runs it only with
+/// `--cancel-on-violation`.
+fn whitelist_check_start_line(cancel_on_violation: bool, whitelist_name: &str) -> String {
+    let who = if cancel_on_violation {
+        "the live gate checks"
+    } else {
+        "without --cancel-on-violation no live gate runs; get-sessions --fail-on-whitelist checks"
+    };
     if whitelist_name.is_empty() {
-        "--fail-on-whitelist without --whitelist: the live gate checks the whitelist the daemon has loaded at each check; none is loaded yet, so there is nothing to check until one is set (set-whitelist, set-custom-whitelists)".to_string()
+        format!(
+            "--fail-on-whitelist without --whitelist: {} the whitelist the daemon has loaded at each check; none is loaded yet, so there is nothing to check until one is set (set-whitelist, set-custom-whitelists)",
+            who
+        )
     } else {
         format!(
-            "--fail-on-whitelist: the live gate checks the whitelist the daemon has loaded at each check: whitelist '{}' from the start, or the one set in its place later",
-            whitelist_name
+            "--fail-on-whitelist: {} the whitelist the daemon has loaded at each check: whitelist '{}' from the start, or the one set in its place later",
+            who, whitelist_name
         )
     }
+}
+
+/// The whitelist settings of a start command's arguments
+/// (`background-start`, `background-start-disconnected`,
+/// `foreground-start`): the `--whitelist` name (empty: none) and
+/// `--fail-on-whitelist`, which a name implies. No combination is refused:
+/// the start then writes `whitelist_check_at_start`'s line.
+pub(crate) fn start_whitelist_settings(sub_matches: &clap::ArgMatches) -> (String, bool) {
+    let whitelist_name = sub_matches
+        .get_one::<String>("whitelist")
+        .map_or_else(String::new, |v| v.to_string());
+    let fail_on_whitelist = sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+    (whitelist_name, fail_on_whitelist)
 }
 
 /// What the daemon's log says of the capture check at start
@@ -2805,27 +2855,121 @@ mod live_gate_tests {
         }
     }
 
+    /// The daemon's start runs the steps in `start_steps`' order: the
+    /// step that turns protection off before the one that starts its
+    /// capture (`run_start_steps`, the loop `background_process` runs).
+    #[test]
+    fn the_daemon_start_runs_protection_off_before_its_capture() {
+        let mut ran = Vec::new();
+        run_start_steps("off", true, |step| ran.push(step));
+        assert_eq!(ran, vec![StartStep::ProtectionOff, StartStep::Capture]);
+        for (mode, capture) in [("auto", true), ("off", false), ("disabled", false)] {
+            let mut ran = Vec::new();
+            run_start_steps(mode, capture, |step| ran.push(step));
+            assert_eq!(ran, start_steps(mode, capture), "{mode} {capture}");
+        }
+    }
+
+    /// The live gate's capture check follows `--packet-capture`: a daemon
+    /// that starts no capture has none of its own to see stopped. The other
+    /// checks follow their own option.
+    #[test]
+    fn the_live_capture_check_follows_packet_capture() {
+        for packet_capture in [false, true] {
+            let checks = LiveGateChecks::of_start(true, false, true, packet_capture, false);
+            assert_eq!(checks.capture, packet_capture);
+            assert!(checks.whitelist && !checks.blacklist && checks.findings);
+            assert!(!checks.include_local_traffic);
+        }
+        let checks = LiveGateChecks::of_start(false, true, false, false, true);
+        assert!(!checks.whitelist && checks.blacklist && !checks.findings && !checks.capture);
+        assert!(checks.include_local_traffic);
+    }
+
     /// Every start (the interactive commands, the daemon process, the
     /// service) goes through `whitelist_check_at_start`: `--fail-on-whitelist`
     /// without `--whitelist` starts and says which list the check reads; with
-    /// a name it names it; without `--cancel-on-violation` or without the
-    /// check it says nothing. Until 2.3.4 the first case refused to start.
+    /// a name it names it; without `--cancel-on-violation` it says so, and
+    /// that no live gate runs; without the check it says nothing. Until
+    /// 2.3.4 the first case refused to start.
     #[test]
     fn a_start_without_a_whitelist_name_is_not_refused() {
         let unnamed = whitelist_check_at_start(true, true, "").expect("the check is announced");
         assert!(unnamed.contains("without --whitelist"), "{unnamed}");
+        assert!(unnamed.contains("the live gate checks"), "{unnamed}");
         assert!(
             unnamed.contains("nothing to check until one is set"),
             "{unnamed}"
         );
         let named = whitelist_check_at_start(true, true, "github_ubuntu").expect("announced");
         assert!(named.contains("'github_ubuntu' from the start"), "{named}");
-        assert_eq!(whitelist_check_at_start(true, false, ""), None);
+        assert!(named.contains("the live gate checks"), "{named}");
+        // Without --cancel-on-violation: the same list named, no live gate.
+        let unnamed = whitelist_check_at_start(true, false, "").expect("announced");
+        assert!(
+            unnamed.contains("without --whitelist")
+                && unnamed.contains("no live gate runs")
+                && unnamed.contains("nothing to check until one is set"),
+            "{unnamed}"
+        );
+        let named = whitelist_check_at_start(true, false, "github_ubuntu").expect("announced");
+        assert!(
+            named.contains("'github_ubuntu' from the start") && named.contains("no live gate runs"),
+            "{named}"
+        );
         assert_eq!(whitelist_check_at_start(false, true, ""), None);
         assert_eq!(
             whitelist_check_at_start(false, false, "github_ubuntu"),
             None
         );
+    }
+
+    /// Each start command (`background-start`, `background-start-disconnected`,
+    /// `foreground-start`) reads its whitelist settings through
+    /// `start_whitelist_settings` and accepts `--fail-on-whitelist` without
+    /// `--whitelist`, with or without `--cancel-on-violation`: the setting
+    /// stays on and the start writes the line, never a refusal. A name
+    /// implies the check. The daemon process (`background_process`) and the
+    /// service (`ServiceConfig`, `whitelist_implies_fail_on_whitelist`) take
+    /// the settings as values and write the same line.
+    #[test]
+    fn every_start_command_accepts_fail_on_whitelist_without_a_name() {
+        let parse = |args: Vec<&str>| {
+            let matches = crate::cli::build_cli()
+                .try_get_matches_from(args.clone())
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let (_, sub_matches) = matches.subcommand().expect("a subcommand");
+            start_whitelist_settings(sub_matches)
+        };
+        for sub in [
+            "background-start",
+            "background-start-disconnected",
+            "foreground-start",
+        ] {
+            for cancel in [false, true] {
+                let mut args = vec!["edamame_posture", sub, "--fail-on-whitelist"];
+                if cancel {
+                    args.push("--cancel-on-violation");
+                }
+                let (name, fail_on_whitelist) = parse(args);
+                assert_eq!((name.as_str(), fail_on_whitelist), ("", true), "{sub}");
+                let line = whitelist_check_at_start(fail_on_whitelist, cancel, &name)
+                    .unwrap_or_else(|| panic!("{sub}: the start says nothing"));
+                assert!(line.contains("without --whitelist"), "{sub}: {line}");
+            }
+            let (name, fail_on_whitelist) =
+                parse(vec!["edamame_posture", sub, "--whitelist", "github_ubuntu"]);
+            assert_eq!(
+                (name.as_str(), fail_on_whitelist),
+                ("github_ubuntu", true),
+                "{sub}"
+            );
+            assert_eq!(
+                parse(vec!["edamame_posture", sub]),
+                (String::new(), false),
+                "{sub}"
+            );
+        }
     }
 
     /// The news rule: start, change, end, once each; a reason whose
