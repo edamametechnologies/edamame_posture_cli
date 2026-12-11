@@ -137,19 +137,39 @@ pub fn background_process(
         grant_consent();
     }
 
-    if packet_capture {
-        if whitelist_name.is_empty() {
-            info!("Packet capture enabled without whitelist enforcement.");
-        } else {
-            set_whitelist(whitelist_name.clone());
+    // `--agentic-mode off` turns protection off BEFORE this daemon starts its
+    // capture (`start_steps`): protection off stops the capture whoever
+    // started it (the core's switch), so after the start it stopped the
+    // daemon's own capture, and a start again would read as a capture stop
+    // to the live gate. The other modes are applied further down, after the
+    // Hub connection (see "Configure agentic AI").
+    for step in start_steps(&agentic_mode, packet_capture) {
+        match step {
+            StartStep::ProtectionOff => {
+                info!("AI Assistant mode 'off': turning agentic protection off");
+                if !crate::background::background_turn_agentic_protection_off() {
+                    // A lock that appeared since the start-up check refuses
+                    // the same way.
+                    exit_if_managed_policy_refuses(&agentic_mode);
+                    warn!("Failed to turn agentic protection off");
+                }
+            }
+            StartStep::Capture => {
+                if whitelist_name.is_empty() {
+                    info!("Packet capture enabled without whitelist enforcement.");
+                } else {
+                    set_whitelist(whitelist_name.clone());
+                }
+                set_filter(if local_traffic {
+                    SessionFilterAPI::All
+                } else {
+                    SessionFilterAPI::GlobalOnly
+                });
+                start_capture();
+            }
         }
-        set_filter(if local_traffic {
-            SessionFilterAPI::All
-        } else {
-            SessionFilterAPI::GlobalOnly
-        });
-        start_capture();
-    } else {
+    }
+    if !packet_capture {
         info!("Packet capture disabled. Skipping capture initialization.");
     }
 
@@ -212,19 +232,13 @@ pub fn background_process(
     // and only mutate agentic state when the operator explicitly opted in via
     // --agentic-mode <something other than "disabled">.
     //
-    // `--agentic-mode off` is the explicit opposite: it turns agentic
-    // protection off (the Assistant and both detection engines) through the
-    // daemon's RPC, the same switch as the app's protection button.
+    // `--agentic-mode off` is the explicit opposite: it turned agentic
+    // protection off (the Assistant and both detection engines), the same
+    // switch as the app's protection button, before the capture started
+    // (`start_steps`, above): not here, where it would stop the daemon's own
+    // capture.
     let agentic_enabled = agentic_mode != "disabled" && agentic_mode != "off";
-    if agentic_mode == "off" {
-        info!("AI Assistant mode 'off': turning agentic protection off");
-        if !crate::background::background_turn_agentic_protection_off() {
-            // A lock that appeared since the start-up check refuses the
-            // same way.
-            exit_if_managed_policy_refuses(&agentic_mode);
-            warn!("Failed to turn agentic protection off");
-        }
-    } else if agentic_enabled {
+    if agentic_enabled {
         info!(
             "AI Assistant enabled: mode={}, provider={:?}, interval={}s",
             agentic_mode, agentic_provider, agentic_interval
@@ -314,6 +328,32 @@ pub fn background_process(
             }
         }
     }
+}
+
+/// A start step whose order matters (`start_steps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartStep {
+    /// `--agentic-mode off`: turn agentic protection off.
+    ProtectionOff,
+    /// `--packet-capture`: start the capture this daemon runs.
+    Capture,
+}
+
+/// The order of a daemon start's protection switch and capture start:
+/// protection off first. The core's protection switch stops the capture
+/// whoever started it, by design; turned off after the start, it stopped
+/// this daemon's own capture, and starting it again would read as a stop to
+/// the live gate's capture check. The modes that turn protection on
+/// are not steps: they run later, and leave a capture running.
+fn start_steps(agentic_mode: &str, packet_capture: bool) -> Vec<StartStep> {
+    let mut steps = Vec::new();
+    if agentic_mode == "off" {
+        steps.push(StartStep::ProtectionOff);
+    }
+    if packet_capture {
+        steps.push(StartStep::Capture);
+    }
+    steps
 }
 
 /// Exit non-zero, with the reason on stderr and in the log, when the
@@ -2746,6 +2786,23 @@ mod live_gate_tests {
             &mut LiveGateWatch::default(),
         );
         assert!(cycle.news.is_empty());
+    }
+
+    /// `--agentic-mode off` turns protection off before the daemon starts
+    /// its capture: the core's switch stops the capture whoever started
+    /// it, so the other order left an `off` daemon without its capture.
+    /// Only `off` is a step here; a capture step comes last.
+    #[test]
+    fn protection_off_comes_before_the_capture_start() {
+        assert_eq!(
+            start_steps("off", true),
+            vec![StartStep::ProtectionOff, StartStep::Capture]
+        );
+        assert_eq!(start_steps("off", false), vec![StartStep::ProtectionOff]);
+        for mode in ["disabled", "analyze", "auto"] {
+            assert_eq!(start_steps(mode, true), vec![StartStep::Capture], "{mode}");
+            assert!(start_steps(mode, false).is_empty(), "{mode}");
+        }
     }
 
     /// Every start (the interactive commands, the daemon process, the

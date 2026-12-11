@@ -250,7 +250,7 @@ In `analyze` mode, the AI assistant will:
 | `background-start-disconnected` | Run in background without connecting to EDAMAME Hub |
 | `--network-scan` | Enable LAN device discovery (find devices on your network) |
 | `--packet-capture` | Enable network traffic capture (monitor all connections) |
-| `--agentic-mode auto/analyze/off` | Set AI behavior (see above); `off` turns agentic protection off, `disabled` (default) leaves it as last set |
+| `--agentic-mode auto/analyze/off` | Set AI behavior (see above); `off` turns agentic protection off (before the daemon starts its packet capture, which keeps running), `disabled` (default) leaves it as last set |
 | `--agentic-provider edamame` | Use EDAMAME Portal LLM for AI analysis (or `claude`, `openai`, `ollama`, `bedrock`, `mistral` to bring your own model) |
 | `--agentic-interval 300` | Check for new security todos every 5 minutes |
 | `--export-to-portal` | Export agentic action history to EDAMAME Portal |
