@@ -1545,6 +1545,7 @@ mod tests {
     use super::build_cli;
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn foreground_start_accepts_background_parameters() {
         let matches = build_cli()
             .try_get_matches_from([
@@ -1626,6 +1627,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn every_start_command_takes_bedrock_and_mistral_as_provider() {
         let hub = &[
             "--user",
@@ -1666,6 +1668,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn accept_managed_config_is_opt_in_and_bare_means_always() {
         let parse = |extra: &[&str]| {
             let mut args = vec![
@@ -1699,6 +1702,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn foreground_start_defaults_align_with_background() {
         let matches = build_cli()
             .try_get_matches_from([
@@ -1736,6 +1740,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn foreground_start_accepts_api_key() {
         let matches = build_cli()
             .try_get_matches_from([
@@ -1765,6 +1770,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn foreground_start_api_key_short_flag() {
         let matches = build_cli()
             .try_get_matches_from([
@@ -1794,6 +1800,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn foreground_start_api_key_is_optional() {
         let matches = build_cli()
             .try_get_matches_from([
@@ -1822,6 +1829,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn disconnected_start_accepts_api_key() {
         let matches = build_cli()
             .try_get_matches_from([
@@ -1845,6 +1853,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn background_start_accepts_api_key() {
         let matches = build_cli()
             .try_get_matches_from([
@@ -2030,6 +2039,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_env)]
     fn agentic_mode_off_is_accepted_everywhere() {
         for sub in [
             "foreground-start",

@@ -2994,6 +2994,7 @@ mod live_gate_tests {
     /// service (`ServiceConfig`, `whitelist_implies_fail_on_whitelist`) take
     /// the settings as values and write the same line.
     #[test]
+    #[serial_test::serial(process_env)]
     fn every_start_command_accepts_fail_on_whitelist_without_a_name() {
         let parse = |args: Vec<&str>| {
             let matches = crate::cli::build_cli()
