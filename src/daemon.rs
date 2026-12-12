@@ -317,6 +317,9 @@ pub fn background_process(
                 if violations.capture_stopped {
                     println!("\nThe capture this daemon was running stopped.");
                 }
+                if violations.capture_not_restarted {
+                    println!("\nThe capture this daemon was running could not be restarted.");
+                }
                 println!("Live violations detected by background daemon. Attempting to cancel CI pipeline...");
                 if let Err(e) = halt_ci_pipeline(halt_reason) {
                     warn!("Live gate: the pipeline could not be cancelled: {}", e);
@@ -398,15 +401,20 @@ struct PolicyViolations {
     detector_refusal: Option<String>,
     /// The capture this daemon was running stopped (`capture_check`).
     capture_stopped: bool,
-    /// Why a stop of the capture cannot be told this cycle: it does not
-    /// run but is still wanted (a failed start or restart the core
-    /// retries), or a read was not answered.
+    /// The capture this daemon was running does not run and could not be
+    /// restarted: a start or restart of it failed (`capture_check`).
+    capture_not_restarted: bool,
+    /// Why a stop of the capture, or a restart of it that failed, cannot be
+    /// told this cycle: a read was not answered.
     capture_refusal: Option<String>,
 }
 
 impl PolicyViolations {
     fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.vulnerability_findings == 0 && !self.capture_stopped
+        self.sessions.is_empty()
+            && self.vulnerability_findings == 0
+            && !self.capture_stopped
+            && !self.capture_not_restarted
     }
 
     /// The reason the loop gives the CI provider when it cancels.
@@ -415,6 +423,8 @@ impl PolicyViolations {
             "edamame_posture background daemon detected vulnerability findings"
         } else if !self.sessions.is_empty() {
             "edamame_posture background daemon detected policy violations"
+        } else if self.capture_not_restarted {
+            "edamame_posture background daemon: the capture it was running could not be restarted"
         } else {
             "edamame_posture background daemon: the capture it was running stopped"
         }
@@ -463,6 +473,12 @@ impl PolicyViolations {
         if self.capture_stopped {
             found.push(format!(
                 "the capture this daemon was running stopped ({})",
+                LiveCheck::Capture.label()
+            ));
+        }
+        if self.capture_not_restarted {
+            found.push(format!(
+                "the capture this daemon was running is not running and could not be restarted: a start or restart of it failed ({})",
                 LiveCheck::Capture.label()
             ));
         }
@@ -609,8 +625,8 @@ fn describe_whitelist(active: &str) -> String {
 /// cycle to the next.
 #[derive(Default)]
 struct LiveGateWatch {
-    /// The capture ran at an earlier cycle: from then on a stop of it
-    /// cancels (`capture_check`).
+    /// The capture ran at an earlier cycle: from then on a stop of it, or
+    /// a start or restart of it that fails, cancels (`capture_check`).
     capture_seen_running: bool,
     /// The whitelist the last check read (`None` before the first read).
     whitelist_checked: Option<String>,
@@ -640,25 +656,30 @@ enum CaptureCheck {
     Quiet,
     /// The capture the daemon was running stopped.
     Stopped,
-    /// The capture does not run, or its state was not answered, and
-    /// whether it was stopped cannot be told this cycle.
+    /// The capture the daemon was running does not run and could not be
+    /// restarted: a start or restart of it failed.
+    NotRestarted,
+    /// The capture's state was not answered, and whether it was stopped
+    /// or could not be restarted cannot be told this cycle.
     CannotTell(String),
 }
 
-/// A stop of the capture the daemon runs, read with no wait: the capture
-/// was seen running at an earlier cycle, `is_capturing` reads false now,
-/// and the capture is no longer wanted (`is_capture_wanted`). In the core
-/// only a stop clears what is wanted (the operator's `stop_capture`,
+/// A stop of the capture the daemon runs, or a start or restart of it that
+/// failed, read with no wait: the capture was seen running at an earlier
+/// cycle and `is_capturing` reads false now. In the core only a stop clears
+/// what is wanted (`is_capture_wanted`: the operator's `stop_capture`,
 /// protection turned off or releasing the capture it started, a managed
-/// policy). A restart (an interface change, a reload of the capture
-/// record), a filter, whitelist or blacklist change and a clear of the
-/// sessions never make `is_capturing` read false; a failed start or restart
-/// does, and leaves the capture wanted: the core tries it again at its next
-/// reconcile (every 5 minutes at most), and the gate reports that it cannot
-/// tell meanwhile. The daemon's own shutdown (`background-stop`, a service
-/// stop) changes neither: the gate ends with the process. A read that is
-/// not answered is no stop, and a capture never seen running (one that
-/// never started) arms nothing.
+/// policy); a start or restart that failed leaves it wanted (the core tries
+/// it again at its next reconcile). A restart under way (an interface
+/// change, the reconcile's start of a capture that died, a reload of the
+/// capture record), one that worked, a filter, whitelist or blacklist change
+/// and a clear of the sessions never make `is_capturing` read false, and
+/// cancel nothing. A capture that dies under its record reads running until
+/// the reconcile (every 300 s at most) fails to start it again. The
+/// daemon's own shutdown (`background-stop`, a service stop) changes
+/// neither: the gate ends with the process. A read that is not answered is
+/// neither, and a capture never seen running (one that never started) arms
+/// nothing.
 fn capture_check(
     reads: &impl LiveSessionReads,
     watch: &mut LiveGateWatch,
@@ -669,7 +690,7 @@ fn capture_check(
             if !watch.capture_seen_running {
                 watch.capture_seen_running = true;
                 news.push(
-                    "Live gate: the capture runs; from now on a stop of it cancels the pipeline"
+                    "Live gate: the capture runs; from now on a stop of it, or a start or restart of it that fails, cancels the pipeline"
                         .to_string(),
                 );
             }
@@ -677,16 +698,14 @@ fn capture_check(
         }
         _ if !watch.capture_seen_running => CaptureCheck::Quiet,
         Err(e) => CaptureCheck::CannotTell(format!(
-            "the capture state could not be read ({}): a stop of the capture cannot be told",
+            "the capture state could not be read ({}): a stop of the capture, or a restart of it that failed, cannot be told",
             e
         )),
         Ok(false) => match reads.capture_wanted() {
             Ok(false) => CaptureCheck::Stopped,
-            Ok(true) => CaptureCheck::CannotTell(
-                "the capture is not running but is still wanted (a start or restart that failed, which the daemon tries again within 5 minutes): no traffic is observed until it runs again".to_string(),
-            ),
+            Ok(true) => CaptureCheck::NotRestarted,
             Err(e) => CaptureCheck::CannotTell(format!(
-                "the capture is not running and whether it was stopped could not be read ({}): a stop cannot be told from a failed restart",
+                "the capture is not running and whether it was stopped or could not be restarted could not be read ({})",
                 e
             )),
         },
@@ -874,6 +893,7 @@ fn live_gate_cycle(
     match capture {
         CaptureCheck::Quiet => {}
         CaptureCheck::Stopped => violations.capture_stopped = true,
+        CaptureCheck::NotRestarted => violations.capture_not_restarted = true,
         CaptureCheck::CannotTell(reason) => violations.capture_refusal = Some(reason),
     }
     if checks.whitelist {
@@ -914,8 +934,8 @@ fn report_live_gate_cycle(
 trait LiveSessionReads {
     fn is_capturing(&self) -> Result<bool, String>;
     /// Whether the capture is still wanted (`is_capture_wanted`): with
-    /// `is_capturing` false, it tells a stop from a failed start or
-    /// restart that the core tries again.
+    /// `is_capturing` false, it tells a stop (false) from a start or
+    /// restart that failed (true), which the core tries again.
     fn capture_wanted(&self) -> Result<bool, String>;
     fn whitelist_name(&self) -> Result<String, String>;
     fn whitelist_conformance(&self) -> Result<bool, String>;
@@ -1160,6 +1180,7 @@ fn collect_policy_violations(
         blacklist_refusal: sessions.blacklist_refusal,
         detector_refusal,
         capture_stopped: false,
+        capture_not_restarted: false,
         capture_refusal: None,
     }
 }
@@ -2632,13 +2653,14 @@ mod live_gate_tests {
         assert!(running.violations.is_empty());
         assert_eq!(
             running.news,
-            vec!["Live gate: the capture runs; from now on a stop of it cancels the pipeline"]
+            vec!["Live gate: the capture runs; from now on a stop of it, or a start or restart of it that fails, cancels the pipeline"]
         );
         assert!(running.log.is_empty(), "{:?}", running.log);
         assert!(gate.cycle(&capture(Ok(true), not_read())).news.is_empty());
 
         let stopped = gate.cycle(&capture(Ok(false), Ok(false)));
         assert!(stopped.violations.capture_stopped);
+        assert!(!stopped.violations.capture_not_restarted);
         assert!(!stopped.violations.is_empty(), "a stop cancels");
         assert_eq!(stopped.violations.capture_refusal, None);
         let mut written = Vec::new();
@@ -2655,44 +2677,74 @@ mod live_gate_tests {
         );
     }
 
-    /// A restart keeps the capture running by its record (an interface
-    /// change, a whitelist, blacklist or filter change, a reload): nothing
-    /// to act on. A start or restart that failed reads not running but
-    /// still wanted: the check says once that it cannot tell, cancels
-    /// nothing, and certifies again once the capture runs.
+    /// A start or restart that failed while the gate runs cancels, with no
+    /// wait: the capture seen running, then not running and still wanted
+    /// (the core keeps the intent of a start or restart that failed, and
+    /// tries it again at its next reconcile). The cancel line says the
+    /// capture could not be restarted, not that it was stopped.
     #[test]
-    fn a_restart_or_a_failed_restart_does_not_cancel() {
+    fn a_failed_restart_while_the_gate_runs_cancels() {
         let mut gate = Gate::new();
         for _ in 0..3 {
             let cycle = gate.cycle(&capture(Ok(true), not_read()));
             assert!(cycle.violations.is_empty());
-            assert!(cycle.log.is_empty(), "{:?}", cycle.log);
         }
 
-        let failed_restart = capture(Ok(false), Ok(true));
-        let cycle = gate.cycle(&failed_restart);
-        assert!(
-            cycle.violations.is_empty(),
-            "a failed restart cancels nothing"
-        );
-        assert!(!cycle.violations.capture_stopped);
-        assert_eq!(cycle.log.len(), 1, "{:?}", cycle.log);
-        assert!(
-            cycle.log[0].contains("capture check certifies nothing")
-                && cycle.log[0].contains("still wanted"),
-            "{:?}",
-            cycle.log
-        );
-        let again = gate.cycle(&capture(Ok(false), Ok(true)));
-        assert!(again.violations.is_empty() && again.log.is_empty());
-
-        let back = gate.cycle(&capture(Ok(true), not_read()));
-        assert!(back.violations.is_empty());
+        let failed_restart = gate.cycle(&capture(Ok(false), Ok(true)));
+        assert!(failed_restart.violations.capture_not_restarted);
+        assert!(!failed_restart.violations.capture_stopped);
+        assert_eq!(failed_restart.violations.capture_refusal, None);
+        assert!(failed_restart.log.is_empty(), "{:?}", failed_restart.log);
+        let mut written = Vec::new();
+        let cancel = report_live_gate_cycle(failed_restart, |line| written.push(line.to_string()))
+            .expect("a failed restart cancels");
         assert_eq!(
-            back.log,
-            vec!["Live gate: the capture check certifies again"]
+            written,
+            vec!["Live gate: violations found, cancelling the pipeline: the capture this daemon was running is not running and could not be restarted: a start or restart of it failed (the capture check)"]
         );
-        assert!(back.news.is_empty(), "seen running once is enough");
+        assert_eq!(
+            cancel.halt_reason(),
+            "edamame_posture background daemon: the capture it was running could not be restarted"
+        );
+    }
+
+    /// A restart under way (an interface change, the reconcile's start of a
+    /// capture that died, a reload of the record) keeps the capture running
+    /// by its record (edamame_core's
+    /// `test_a_restart_under_way_and_one_that_worked_read_running`): the
+    /// gate cancels nothing, reads no intent and logs nothing, for as many
+    /// cycles as the restart lasts.
+    #[test]
+    fn a_restart_in_progress_does_not_cancel() {
+        let mut gate = Gate::new();
+        gate.cycle(&capture(Ok(true), not_read()));
+        for _ in 0..5 {
+            let restarting = capture(Ok(true), Ok(true));
+            let cycle = gate.cycle(&restarting);
+            assert!(cycle.violations.is_empty(), "a restart under way");
+            assert!(!cycle.violations.capture_not_restarted);
+            assert!(cycle.news.is_empty() && cycle.log.is_empty());
+            assert_eq!(restarting.made("capture_wanted"), 0);
+        }
+    }
+
+    /// A restart that worked reads running, as before it: nothing to act
+    /// on, before, during or after it, and no line.
+    #[test]
+    fn a_successful_restart_does_not_cancel() {
+        let mut gate = Gate::new();
+        let before = gate.cycle(&capture(Ok(true), not_read()));
+        assert!(before.violations.is_empty());
+        for reads in [
+            capture(Ok(true), Ok(true)),
+            capture(Ok(true), Ok(true)),
+            capture(Ok(true), not_read()),
+        ] {
+            let cycle = gate.cycle(&reads);
+            assert!(cycle.violations.is_empty(), "a restart that worked");
+            assert!(cycle.news.is_empty() && cycle.log.is_empty());
+            assert_eq!(reads.made("capture_wanted"), 0);
+        }
     }
 
     /// The daemon's own shutdown (`background-stop`, a service stop) does
@@ -2730,7 +2782,9 @@ mod live_gate_tests {
                 .violations
                 .capture_refusal
                 .as_deref()
-                .is_some_and(|r| r.contains("whether it was stopped could not be read")),
+                .is_some_and(|r| r.contains(
+                    "whether it was stopped or could not be restarted could not be read"
+                )),
             "{:?}",
             unknown.violations.capture_refusal
         );
