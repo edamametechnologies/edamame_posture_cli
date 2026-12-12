@@ -1706,6 +1706,16 @@ escaped: "a \"b\" c\\d"
         .unwrap();
         assert!(cfg.fail_on_whitelist);
         assert!(cfg.packet_capture);
+
+        // Without a name the check stays on: the daemon checks the
+        // whitelist it has loaded (one set later), and no longer refuses.
+        let cfg = ServiceConfig::from_conf(
+            "fail_on_whitelist: \"true\"\nstart_capture: \"true\"\n",
+            None,
+        )
+        .unwrap();
+        assert!(cfg.fail_on_whitelist);
+        assert!(cfg.whitelist.is_empty());
     }
 
     #[test]

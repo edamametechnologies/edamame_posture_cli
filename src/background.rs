@@ -24,20 +24,61 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 
 pub fn background_get_sessions(zeek_format: bool, local_traffic: bool, gates: SessionGates) -> i32 {
-    let lan = rpc_get_lan_sessions(
-        true,
-        &EDAMAME_CA_PEM,
-        &EDAMAME_CLIENT_PEM,
-        &EDAMAME_CLIENT_KEY,
-        &EDAMAME_TARGET,
-    )
-    .map_err(|e| e.to_string());
-    get_sessions_report(
-        lan,
+    get_sessions_run(
         |sessions| background_display_sessions(sessions, zeek_format, local_traffic, false),
         gates,
         &DaemonSessionReads,
+        |line| eprintln!("{}", line),
     )
+}
+
+/// How long `get-sessions` waits for the capture pass it asks for before
+/// its gates (`refresh_before_gates`). In the posture daemon a pass runs in
+/// process: the 2 s pipeline margin, the pass in progress if any, then one
+/// pass of a few seconds. 30 s holds that with room and keeps a gate step
+/// from stalling: the daemon answers by then whether or not the pass ended
+/// (the pass itself runs on, detached). The whitelist checks wait up to
+/// 180 s because they certify what they read; this refresh only makes the
+/// gates' reads fresher, and a gate that does not get it reads what the
+/// last pass left, as before 2.3.5.
+pub(crate) const GATE_REFRESH_BOUND_SECS: u64 = 30;
+
+/// `get-sessions` against the daemon (`reads`): with any `--fail-on-*` gate,
+/// one capture pass first (`refresh_before_gates`), then the session list
+/// and the gates (`get_sessions_report_noting`). The lines the refresh and
+/// the warm-up add go through `note` (stderr).
+pub(crate) fn get_sessions_run(
+    show_sessions: impl FnOnce(Vec<SessionInfoAPI>),
+    gates: SessionGates,
+    reads: &impl SessionGateReads,
+    mut note: impl FnMut(&str),
+) -> i32 {
+    if gates.any() {
+        refresh_before_gates(reads, &mut note);
+    }
+    let lan = reads.lan_sessions();
+    get_sessions_report_noting(lan, show_sessions, gates, reads, note)
+}
+
+/// Ask the daemon for a capture pass and wait for it
+/// (`refresh_capture_sessions`, `GATE_REFRESH_BOUND_SECS`), so the gates
+/// read the traffic up to now and not only what the once-a-minute pass took
+/// in: at the end of a CI job, its last minute. A daemon older than 2.3.5
+/// does not know the call; a refusal (the capture not running, demo mode,
+/// or the caller check refusing the call: the core reads it `degrading`) or
+/// a pass that did not end in time leaves the sessions as the last pass
+/// left them. Each is one line, and never an exit code: the gates decide.
+fn refresh_before_gates(reads: &impl SessionGateReads, note: &mut impl FnMut(&str)) {
+    match reads.refresh_sessions(GATE_REFRESH_BOUND_SECS) {
+        Ok(()) => {}
+        Err(e) if e.contains("Command not found") => note(
+            "get-sessions: the daemon is older than 2.3.5 and cannot run a capture pass on demand: the gates read the sessions as its last capture pass left them (at most a minute old while the capture runs)",
+        ),
+        Err(e) => note(&format!(
+            "get-sessions: the sessions were not refreshed before the gates ({}): the gates read them as the daemon's last capture pass left them",
+            e
+        )),
+    }
 }
 
 /// The `--fail-on-*` gates `get-sessions` was asked to run, and where their
@@ -54,6 +95,11 @@ pub struct SessionGates {
 }
 
 impl SessionGates {
+    /// Whether any `--fail-on-*` gate was asked for.
+    pub(crate) fn any(&self) -> bool {
+        self.whitelist || self.anomalous || self.blacklist
+    }
+
     /// The gates of a parsed `get-sessions` command: each `--fail-on-*`
     /// flag turns on its own gate, and `--since` scopes all of them. A
     /// `--since` that is not an RFC 3339 time, or is in the future, is an
@@ -102,6 +148,50 @@ pub(crate) trait SessionGateReads {
     fn anomalous_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
     fn blacklisted_status(&self) -> Result<bool, String>;
     fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
+    /// Whether the anomaly model still warms up (`get_analyzer_stats`):
+    /// until it has trained, it judges no session.
+    fn anomaly_model(&self) -> Result<AnomalyModel, String>;
+    /// A capture pass now, waited for within `bound_secs`
+    /// (`refresh_capture_sessions`).
+    fn refresh_sessions(&self, bound_secs: u64) -> Result<(), String>;
+    /// The daemon's session list (`get_lan_sessions`).
+    fn lan_sessions(&self) -> Result<LANSessionsAPI, String>;
+}
+
+/// The daemon's anomaly model, as `--fail-on-anomalous` reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AnomalyModel {
+    /// Still warming up (about 180 s and 200 samples after the capture
+    /// starts, or after a filter change resets it): no session was judged
+    /// anomalous or normal yet. How far it is, as the daemon reports it.
+    WarmingUp(String),
+    /// Trained: the sessions are judged.
+    Ready,
+}
+
+impl AnomalyModel {
+    /// The model as the daemon's analyzer reports it. An analyzer that does
+    /// not run says nothing of its model: its state is unknown.
+    pub(crate) fn from_stats(
+        is_running: bool,
+        warm_up_active: bool,
+        progress: &WarmUpProgressAPI,
+    ) -> Result<Self, String> {
+        if !is_running {
+            return Err("the daemon reports that its session analyzer is not running".to_string());
+        }
+        if !warm_up_active {
+            return Ok(AnomalyModel::Ready);
+        }
+        Ok(AnomalyModel::WarmingUp(format!(
+            "{:.0}%: {} s of {} s, {} of {} samples",
+            progress.progress_percentage,
+            progress.elapsed_seconds,
+            progress.target_duration_seconds,
+            progress.unique_samples_collected,
+            progress.min_samples_required
+        )))
+    }
 }
 
 /// The daemon's RPC server.
@@ -168,6 +258,44 @@ impl SessionGateReads for DaemonSessionReads {
         )
         .map_err(|e| e.to_string())
     }
+
+    fn anomaly_model(&self) -> Result<AnomalyModel, String> {
+        let stats = rpc_get_analyzer_stats(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())?;
+        AnomalyModel::from_stats(
+            stats.is_running,
+            stats.warm_up_active,
+            &stats.warm_up_progress,
+        )
+    }
+
+    fn refresh_sessions(&self, bound_secs: u64) -> Result<(), String> {
+        let answer = rpc_refresh_capture_sessions(
+            bound_secs,
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())?;
+        whitelist_envelope(&answer).map(|_| ())
+    }
+
+    fn lan_sessions(&self) -> Result<LANSessionsAPI, String> {
+        rpc_get_lan_sessions(
+            true,
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// The sessions of a `get_whitelist_exceptions` answer
@@ -193,11 +321,26 @@ pub(crate) fn exceptions_from_envelope(answer: &str) -> Result<Vec<SessionInfoAP
 /// the sessions active at or after it count (`held_sessions_count`). A
 /// session list the daemon did not answer is itself a check that could not
 /// certify (exit 2 unless a gate found a violation).
+#[cfg(test)]
 pub(crate) fn get_sessions_report(
     lan: Result<LANSessionsAPI, String>,
     show_sessions: impl FnOnce(Vec<SessionInfoAPI>),
     gates: SessionGates,
     reads: &impl SessionGateReads,
+) -> i32 {
+    get_sessions_report_noting(lan, show_sessions, gates, reads, |line| {
+        eprintln!("{}", line)
+    })
+}
+
+/// `get_sessions_report`, with the anomaly model's warm-up line written
+/// through `note` (stderr in the command).
+pub(crate) fn get_sessions_report_noting(
+    lan: Result<LANSessionsAPI, String>,
+    show_sessions: impl FnOnce(Vec<SessionInfoAPI>),
+    gates: SessionGates,
+    reads: &impl SessionGateReads,
+    mut note: impl FnMut(&str),
 ) -> i32 {
     let mut outcomes = Vec::new();
     let lan_state = match lan {
@@ -241,6 +384,10 @@ pub(crate) fn get_sessions_report(
         outcomes.push(report_session_gate("--fail-on-whitelist", &violation, gate));
     }
     if gates.anomalous {
+        // The model before the status: read after it, a model that finished
+        // its warm-up in between would read as trained, and the line would
+        // be missing from a pass the warm-up answered.
+        let model = reads.anomaly_model();
         let gate = session_gate(
             "--fail-on-anomalous",
             "anomalous",
@@ -249,11 +396,17 @@ pub(crate) fn get_sessions_report(
             || reads.anomalous_status(),
             || reads.anomalous_sessions(),
         );
-        outcomes.push(report_session_gate(
+        let gate = report_session_gate(
             "--fail-on-anomalous",
             &format!("Anomalous sessions detected{}", in_scope),
             gate,
-        ));
+        );
+        if gate == SessionGate::Clean {
+            if let Some(line) = anomaly_warm_up_note(model) {
+                note(&line);
+            }
+        }
+        outcomes.push(gate);
     }
     if gates.blacklist {
         let gate = session_gate(
@@ -271,6 +424,26 @@ pub(crate) fn get_sessions_report(
         ));
     }
     gates_exit(&outcomes)
+}
+
+/// What `--fail-on-anomalous` adds to a pass: while the anomaly model warms
+/// up it judges no session, so "no anomalous session" says nothing yet; the
+/// gate still passes (exit 0) and says so. A model whose state cannot be
+/// read is said too, with the same exit. A ready model adds nothing. A held
+/// anomalous session fails the gate whatever the model, and "none" with the
+/// capture off still refuses: neither adds the line.
+fn anomaly_warm_up_note(model: Result<AnomalyModel, String>) -> Option<String> {
+    match model {
+        Ok(AnomalyModel::Ready) => None,
+        Ok(AnomalyModel::WarmingUp(progress)) => Some(format!(
+            "--fail-on-anomalous: the anomaly model was still warming up ({}): no session was judged anomalous or normal yet, so passing this gate says nothing about anomalies",
+            progress
+        )),
+        Err(e) => Some(format!(
+            "--fail-on-anomalous: the anomaly model's warm-up state is unknown ({}): sessions may not have been judged yet",
+            e
+        )),
+    }
 }
 
 /// The exit code of checks run together: a violation wins (1), then a
@@ -3457,41 +3630,27 @@ pub fn attack_pattern_gate_refusal(status: &serde_json::Value) -> Option<String>
 }
 
 /// `--agentic-mode off`: the agentic-protection switch off (the Assistant,
-/// attack pattern detection and divergence detection), sent over RPC to the
-/// daemon's own endpoint like `pin_llm_adjudication_when_auto`, so the call
-/// reaches the daemon from any process. `disabled` never calls this: it
+/// attack pattern detection and divergence detection). Only the daemon
+/// process calls it (`background_process`), before it starts its capture,
+/// so it calls its own core in process: the RPC server the core spawns at
+/// start may not listen yet at that point, and the call is the same
+/// `agentic_set_protection` either way. `disabled` never calls this: it
 /// leaves the persisted state as the operator last set it.
 pub fn background_turn_agentic_protection_off() -> bool {
-    match rpc_agentic_set_protection(
-        false,
-        &EDAMAME_CA_PEM,
-        &EDAMAME_CLIENT_PEM,
-        &EDAMAME_CLIENT_KEY,
-        &EDAMAME_TARGET,
-    ) {
-        Ok(reply) => {
-            let ok = serde_json::from_str::<serde_json::Value>(&reply)
-                .ok()
-                .and_then(|value| value.get("success").and_then(|ok| ok.as_bool()))
-                .unwrap_or(false);
-            if ok {
-                info!("AI Assistant: agentic protection off (Assistant, attack pattern detection, divergence detection)");
-            } else {
-                error!(
-                    "AI Assistant: failed to turn agentic protection off: {}",
-                    reply
-                );
-            }
-            ok
-        }
-        Err(e) => {
-            error!(
-                "AI Assistant: could not reach the daemon to turn agentic protection off: {}",
-                e
-            );
-            false
-        }
+    let reply = agentic_set_protection(false);
+    let ok = serde_json::from_str::<serde_json::Value>(&reply)
+        .ok()
+        .and_then(|value| value.get("success").and_then(|ok| ok.as_bool()))
+        .unwrap_or(false);
+    if ok {
+        info!("AI Assistant: agentic protection off (Assistant, attack pattern detection, divergence detection)");
+    } else {
+        error!(
+            "AI Assistant: failed to turn agentic protection off: {}",
+            reply
+        );
     }
+    ok
 }
 
 /// Pin both engines to `llm` when their adjudication setting is still the
@@ -5314,6 +5473,9 @@ mod whitelist_tests {
     /// What the daemon answers to each gate read. `None`: a read the gates
     /// must not make (a gate not asked for, a whitelist with nothing to
     /// check, a list of a status that needs no scoping); making it panics.
+    /// The anomaly model is the exception: `None` answers a trained model
+    /// (a daemon past its warm-up), and its reads are counted
+    /// (`model_reads`). The calls are recorded in order (`calls`).
     #[derive(Default)]
     struct FakeGateReads {
         conformance: Option<Result<bool, String>>,
@@ -5322,6 +5484,17 @@ mod whitelist_tests {
         anomalous_sessions: Option<Result<Vec<SessionInfoAPI>, String>>,
         blacklisted: Option<Result<bool, String>>,
         blacklisted_sessions: Option<Result<Vec<SessionInfoAPI>, String>>,
+        model: Option<Result<AnomalyModel, String>>,
+        refresh: Option<Result<(), String>>,
+        lan: Option<Result<LANSessionsAPI, String>>,
+        model_reads: std::cell::Cell<u32>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeGateReads {
+        fn called(&self, call: &str) {
+            self.calls.borrow_mut().push(call.to_string());
+        }
     }
 
     fn answer<T: Clone>(read: &Option<Result<T, String>>, what: &str) -> Result<T, String> {
@@ -5331,22 +5504,41 @@ mod whitelist_tests {
 
     impl SessionGateReads for FakeGateReads {
         fn whitelist_conformance(&self) -> Result<bool, String> {
+            self.called("conformance");
             answer(&self.conformance, "conformance")
         }
         fn whitelist_exceptions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            self.called("exceptions");
             answer(&self.exceptions, "exceptions")
         }
         fn anomalous_status(&self) -> Result<bool, String> {
+            self.called("anomalous status");
             answer(&self.anomalous, "anomalous status")
         }
         fn anomalous_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            self.called("anomalous sessions");
             answer(&self.anomalous_sessions, "anomalous sessions")
         }
         fn blacklisted_status(&self) -> Result<bool, String> {
+            self.called("blacklisted status");
             answer(&self.blacklisted, "blacklisted status")
         }
         fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+            self.called("blacklisted sessions");
             answer(&self.blacklisted_sessions, "blacklisted sessions")
+        }
+        fn anomaly_model(&self) -> Result<AnomalyModel, String> {
+            self.called("anomaly model");
+            self.model_reads.set(self.model_reads.get() + 1);
+            self.model.clone().unwrap_or(Ok(AnomalyModel::Ready))
+        }
+        fn refresh_sessions(&self, bound_secs: u64) -> Result<(), String> {
+            self.called(&format!("refresh {bound_secs}"));
+            answer(&self.refresh, "refresh")
+        }
+        fn lan_sessions(&self) -> Result<LANSessionsAPI, String> {
+            self.called("session list");
+            answer(&self.lan, "session list")
         }
     }
 
@@ -5412,6 +5604,278 @@ mod whitelist_tests {
 
     fn at(text: &str) -> crate::gate_scope::UtcTime {
         crate::gate_scope::UtcTime::parse_rfc3339(text).expect("a time")
+    }
+
+    fn warming_up() -> Option<Result<AnomalyModel, String>> {
+        Some(Ok(AnomalyModel::WarmingUp(
+            "40%: 72 s of 180 s, 80 of 200 samples".to_string(),
+        )))
+    }
+
+    /// `--fail-on-anomalous` with the report's lines collected: the exit
+    /// code and the lines the warm-up adds.
+    fn anomalous_report(
+        lan: Result<LANSessionsAPI, String>,
+        reads: &FakeGateReads,
+    ) -> (i32, Vec<String>) {
+        let mut notes = Vec::new();
+        let exit = get_sessions_report_noting(
+            lan,
+            |_| {},
+            ANOMALOUS,
+            reads,
+            |line| notes.push(line.to_string()),
+        );
+        (exit, notes)
+    }
+
+    /// While the anomaly model warms up it judges no session: the gate
+    /// still passes (exit 0) and says, in one line, that no session was
+    /// judged. A model whose state cannot be read is said too, with the same
+    /// exit; a trained one adds nothing. A held anomalous session is still
+    /// a violation and "none" with the capture off still a refusal, and
+    /// neither adds the line. The model is read once, before the status, so
+    /// the line cannot miss a pass the warm-up answered.
+    #[test]
+    fn anomalous_gate_passes_during_the_warm_up_and_says_so() {
+        let warming = FakeGateReads {
+            anomalous: Some(Ok(false)),
+            model: warming_up(),
+            ..Default::default()
+        };
+        let (exit, notes) = anomalous_report(lan("", true), &warming);
+        assert_eq!(
+            *warming.calls.borrow(),
+            vec!["anomaly model".to_string(), "anomalous status".to_string()],
+            "the model is read before the status"
+        );
+        assert_eq!(exit, 0, "a warm-up is not a violation");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("still warming up")
+                && notes[0].contains("40%: 72 s of 180 s, 80 of 200 samples")
+                && notes[0].contains("no session was judged"),
+            "{notes:?}"
+        );
+
+        let ready = FakeGateReads {
+            anomalous: Some(Ok(false)),
+            model: Some(Ok(AnomalyModel::Ready)),
+            ..Default::default()
+        };
+        assert_eq!(anomalous_report(lan("", true), &ready), (0, Vec::new()));
+        assert_eq!(ready.model_reads.get(), 1);
+
+        let unknown = FakeGateReads {
+            anomalous: Some(Ok(false)),
+            model: Some(Err("connection refused".to_string())),
+            ..Default::default()
+        };
+        let (exit, notes) = anomalous_report(lan("", true), &unknown);
+        assert_eq!(exit, 0, "an unknown warm-up keeps the exit code");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("warm-up state is unknown")
+                && notes[0].contains("connection refused"),
+            "{notes:?}"
+        );
+
+        // A held anomalous session: a violation, without the line.
+        let held = FakeGateReads {
+            anomalous: Some(Ok(true)),
+            model: warming_up(),
+            ..Default::default()
+        };
+        let (exit, notes) = anomalous_report(lan("", true), &held);
+        assert_eq!(exit, ERROR_CODE_MISMATCH);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(held.model_reads.get(), 1);
+
+        // None held with the capture off, or a status error: a refusal.
+        for (lan_answer, status) in [
+            (lan("", false), Some(Ok(false))),
+            (lan("", true), rpc_error()),
+        ] {
+            let refused = FakeGateReads {
+                anomalous: status,
+                model: warming_up(),
+                ..Default::default()
+            };
+            let (exit, notes) = anomalous_report(lan_answer, &refused);
+            assert_eq!(exit, ERROR_CODE_SERVER_ERROR);
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(refused.model_reads.get(), 1);
+        }
+
+        // Another gate alone never reads the model.
+        let blacklist_only = FakeGateReads {
+            blacklisted: Some(Ok(false)),
+            model: warming_up(),
+            ..Default::default()
+        };
+        let mut notes = Vec::new();
+        let exit = get_sessions_report_noting(
+            lan("", true),
+            |_| {},
+            BLACKLIST,
+            &blacklist_only,
+            |l| notes.push(l.to_string()),
+        );
+        assert_eq!((exit, notes.len()), (0, 0));
+        assert_eq!(blacklist_only.model_reads.get(), 0);
+    }
+
+    /// The model as the daemon's stats report it: warming up with its
+    /// progress, trained, or unknown when the analyzer does not run.
+    #[test]
+    fn anomaly_model_is_read_from_the_analyzer_stats() {
+        let progress = WarmUpProgressAPI {
+            elapsed_seconds: 72,
+            target_duration_seconds: 180,
+            unique_samples_collected: 80,
+            min_samples_required: 200,
+            progress_percentage: 40.0,
+            estimated_completion_seconds: Some(108),
+        };
+        let stats = |is_running: bool, warm_up_active: bool| {
+            AnomalyModel::from_stats(is_running, warm_up_active, &progress)
+        };
+        assert_eq!(
+            stats(true, true),
+            Ok(AnomalyModel::WarmingUp(
+                "40%: 72 s of 180 s, 80 of 200 samples".to_string()
+            ))
+        );
+        assert_eq!(stats(true, false), Ok(AnomalyModel::Ready));
+        for warm_up_active in [true, false] {
+            assert!(stats(false, warm_up_active).is_err_and(|e| e.contains("not running")));
+        }
+    }
+
+    /// The gates' refresh asks for a bound core accepts. Core refuses a
+    /// bound outside 1 to 180 s (`WHITELIST_CHECK_REFRESH_BOUND` in
+    /// edamame_core's `core_manager_flodbadd.rs`, private to core, hence the
+    /// literal): with any other bound every gate would skip the refresh,
+    /// with one line, and read what the last pass left.
+    #[test]
+    fn the_gate_refresh_bound_is_one_core_accepts() {
+        let bound = GATE_REFRESH_BOUND_SECS;
+        assert!((1..=180).contains(&bound), "{bound}");
+    }
+
+    /// `get-sessions` with any gate asks for one capture pass, bounded by
+    /// `GATE_REFRESH_BOUND_SECS`, before it reads the session list and the
+    /// gates; without a gate it asks for none. A daemon that does not know
+    /// the call, refuses it or does not end the pass in time adds one line,
+    /// and the gates decide the exit code as if the pass had run.
+    #[test]
+    fn get_sessions_refreshes_once_before_the_gates() {
+        let not_found = || {
+            Some(Err(
+                "Command not found: refresh_capture_sessions - 312 commands registered, run 'edamame_cli list-methods' to enumerate them"
+                    .to_string(),
+            ))
+        };
+        let refused = || {
+            Some(Err(
+                "capture is not running: there is no traffic to refresh the sessions from"
+                    .to_string(),
+            ))
+        };
+        let late = || {
+            Some(Err(
+                "no capture pass that began after the call ended within 30 s".to_string(),
+            ))
+        };
+        // The caller check's refusal (`degrading` class), as the client
+        // reports it, should refusals ever be enabled.
+        let caller_refused = || {
+            Some(Err(
+                "Error sending request to core: Status { code: PermissionDenied, message: \"refresh_capture_sessions: refused to this caller\", source: None }"
+                    .to_string(),
+            ))
+        };
+        // Clean, a violation, a refusal: the same exit whatever the refresh.
+        let cases: [(Option<Result<bool, String>>, bool, i32); 3] = [
+            (Some(Ok(false)), true, 0),
+            (Some(Ok(true)), true, ERROR_CODE_MISMATCH),
+            (Some(Ok(false)), false, ERROR_CODE_SERVER_ERROR),
+        ];
+        for (status, capturing, expected) in cases {
+            for (refresh, line) in [
+                (Some(Ok(())), None),
+                (not_found(), Some("older than 2.3.5")),
+                (refused(), Some("capture is not running")),
+                (late(), Some("within 30 s")),
+                (caller_refused(), Some("refused to this caller")),
+            ] {
+                let reads = FakeGateReads {
+                    anomalous: status.clone(),
+                    refresh: refresh.clone(),
+                    lan: Some(lan("", capturing)),
+                    ..Default::default()
+                };
+                let mut notes = Vec::new();
+                let exit =
+                    get_sessions_run(|_| {}, ANOMALOUS, &reads, |l| notes.push(l.to_string()));
+                assert_eq!(exit, expected, "{refresh:?}, {status:?}, {capturing}");
+                let calls = reads.calls.borrow().clone();
+                assert_eq!(
+                    calls[..2],
+                    [
+                        format!("refresh {}", GATE_REFRESH_BOUND_SECS),
+                        "session list".to_string()
+                    ],
+                    "one refresh, before the reads: {calls:?}"
+                );
+                assert_eq!(
+                    calls.iter().filter(|c| c.starts_with("refresh")).count(),
+                    1,
+                    "{calls:?}"
+                );
+                match line {
+                    None => assert!(notes.is_empty(), "{notes:?}"),
+                    Some(words) => {
+                        assert_eq!(notes.len(), 1, "{notes:?}");
+                        assert!(
+                            notes[0].contains(words) && notes[0].contains("get-sessions:"),
+                            "{notes:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // No gate: no refresh, the session list alone.
+        let reads = FakeGateReads {
+            lan: Some(lan("", true)),
+            ..Default::default()
+        };
+        assert_eq!(
+            get_sessions_run(|_| {}, SessionGates::default(), &reads, |_| {}),
+            0
+        );
+        assert_eq!(*reads.calls.borrow(), vec!["session list".to_string()]);
+
+        // Every gate: still one refresh.
+        let reads = FakeGateReads {
+            conformance: Some(Ok(true)),
+            anomalous: Some(Ok(false)),
+            blacklisted: Some(Ok(false)),
+            refresh: Some(Ok(())),
+            lan: Some(lan("custom_whitelist", true)),
+            ..Default::default()
+        };
+        assert_eq!(get_sessions_run(|_| {}, ALL, &reads, |_| {}), 0);
+        assert_eq!(
+            reads
+                .calls
+                .borrow()
+                .iter()
+                .filter(|c| c.starts_with("refresh"))
+                .count(),
+            1
+        );
     }
 
     /// Each `--fail-on-*` flag of `get-sessions` turns on its own gate and no

@@ -43,13 +43,6 @@ pub fn background_process(
         user, domain, lan_scanning, packet_capture, whitelist_display, fail_on_whitelist, fail_on_blacklist, fail_on_findings, local_traffic
     );
 
-    if fail_on_whitelist && whitelist_name.is_empty() {
-        error!(
-            "Whitelist fail handling requires a whitelist name. Provide --whitelist <NAME> when enabling --fail-on-whitelist."
-        );
-        crate::exit_process(ERROR_CODE_PARAM);
-    }
-
     // Before anything starts: a mode the organization's lock refuses is an
     // error, never a daemon running without the loops it was asked for.
     exit_if_managed_policy_refuses(&agentic_mode);
@@ -58,6 +51,14 @@ pub fn background_process(
         "Live violation settings -> whitelist: {}, blacklist: {}, vulnerability_findings: {}, cancel_on_violation: {}",
         fail_on_whitelist, fail_on_blacklist, fail_on_findings, cancel_on_violation
     );
+    if let Some(line) =
+        whitelist_check_at_start(fail_on_whitelist, cancel_on_violation, &whitelist_name)
+    {
+        info!("{}", line);
+    }
+    if cancel_on_violation && packet_capture {
+        info!("{}", CAPTURE_CHECK_START_LINE);
+    }
 
     // The live gate's scope: on a persistent runner this daemon and the
     // finding history outlive a job, and a finding first seen before the job
@@ -136,19 +137,37 @@ pub fn background_process(
         grant_consent();
     }
 
-    if packet_capture {
-        if whitelist_name.is_empty() {
-            info!("Packet capture enabled without whitelist enforcement.");
-        } else {
-            set_whitelist(whitelist_name.clone());
+    // `--agentic-mode off` turns protection off BEFORE this daemon starts its
+    // capture (`start_steps`): protection off stops the capture whoever
+    // started it (the core's switch), so after the start it stopped the
+    // daemon's own capture, and a start again would read as a capture stop
+    // to the live gate. The other modes are applied further down, after the
+    // Hub connection (see "Configure agentic AI").
+    run_start_steps(&agentic_mode, packet_capture, |step| match step {
+        StartStep::ProtectionOff => {
+            info!("AI Assistant mode 'off': turning agentic protection off");
+            if !crate::background::background_turn_agentic_protection_off() {
+                // A lock that appeared since the start-up check refuses
+                // the same way.
+                exit_if_managed_policy_refuses(&agentic_mode);
+                warn!("Failed to turn agentic protection off");
+            }
         }
-        set_filter(if local_traffic {
-            SessionFilterAPI::All
-        } else {
-            SessionFilterAPI::GlobalOnly
-        });
-        start_capture();
-    } else {
+        StartStep::Capture => {
+            if whitelist_name.is_empty() {
+                info!("Packet capture enabled without whitelist enforcement.");
+            } else {
+                set_whitelist(whitelist_name.clone());
+            }
+            set_filter(if local_traffic {
+                SessionFilterAPI::All
+            } else {
+                SessionFilterAPI::GlobalOnly
+            });
+            start_capture();
+        }
+    });
+    if !packet_capture {
         info!("Packet capture disabled. Skipping capture initialization.");
     }
 
@@ -211,19 +230,13 @@ pub fn background_process(
     // and only mutate agentic state when the operator explicitly opted in via
     // --agentic-mode <something other than "disabled">.
     //
-    // `--agentic-mode off` is the explicit opposite: it turns agentic
-    // protection off (the Assistant and both detection engines) through the
-    // daemon's RPC, the same switch as the app's protection button.
+    // `--agentic-mode off` is the explicit opposite: it turned agentic
+    // protection off (the Assistant and both detection engines), the same
+    // switch as the app's protection button, before the capture started
+    // (`start_steps`, above): not here, where it would stop the daemon's own
+    // capture.
     let agentic_enabled = agentic_mode != "disabled" && agentic_mode != "off";
-    if agentic_mode == "off" {
-        info!("AI Assistant mode 'off': turning agentic protection off");
-        if !crate::background::background_turn_agentic_protection_off() {
-            // A lock that appeared since the start-up check refuses the
-            // same way.
-            exit_if_managed_policy_refuses(&agentic_mode);
-            warn!("Failed to turn agentic protection off");
-        }
-    } else if agentic_enabled {
+    if agentic_enabled {
         info!(
             "AI Assistant enabled: mode={}, provider={:?}, interval={}s",
             agentic_mode, agentic_provider, agentic_interval
@@ -263,12 +276,14 @@ pub fn background_process(
     const VIOLATION_CHECK_INTERVAL: u64 = 10; // seconds (reduced from 30 for faster response)
     let mut live_gate = LiveGateState::default();
     let mut refusal_log = RefusalLog::default();
-    let checks = LiveGateChecks {
-        whitelist: fail_on_whitelist,
-        blacklist: fail_on_blacklist,
-        findings: fail_on_findings,
-        include_local_traffic: local_traffic,
-    };
+    let mut watch = LiveGateWatch::default();
+    let checks = LiveGateChecks::of_start(
+        fail_on_whitelist,
+        fail_on_blacklist,
+        fail_on_findings,
+        packet_capture,
+        local_traffic,
+    );
     loop {
         // Sleep for 5 seconds
         sleep(Duration::from_secs(5));
@@ -281,12 +296,14 @@ pub fn background_process(
                 || attack_pattern_findings_for_gate(&gate_since, &mut live_gate),
                 &checks,
                 &mut refusal_log,
+                &mut watch,
             );
             // The cycle's lines go to the daemon's log, which the action
             // collects (stdout and stderr are /dev/null in background mode):
             // a check that cannot certify, when it is news (`RefusalLog`),
             // and the reason of a cancel.
             if let Some(violations) = report_live_gate_cycle(cycle, |line| warn!("{}", line)) {
+                let halt_reason = violations.halt_reason();
                 if !violations.sessions.is_empty() {
                     println!("\n=== Violating Sessions Detected ===");
                     background_display_sessions(violations.sessions, false, local_traffic, false);
@@ -297,19 +314,55 @@ pub fn background_process(
                         violations.vulnerability_findings, violations.vulnerability_label
                     );
                 }
+                if violations.capture_stopped {
+                    println!("\nThe capture this daemon was running stopped.");
+                }
+                if violations.capture_not_restarted {
+                    println!("\nThe capture this daemon was running could not be restarted.");
+                }
                 println!("Live violations detected by background daemon. Attempting to cancel CI pipeline...");
-                let reason = if violations.vulnerability_findings > 0 {
-                    "edamame_posture background daemon detected vulnerability findings"
-                } else {
-                    "edamame_posture background daemon detected policy violations"
-                };
-                if let Err(e) = halt_ci_pipeline(reason) {
+                if let Err(e) = halt_ci_pipeline(halt_reason) {
                     warn!("Live gate: the pipeline could not be cancelled: {}", e);
                     eprintln!("Failed to cancel pipeline: {}", e);
                 }
                 crate::exit_process(ERROR_CODE_MISMATCH);
             }
         }
+    }
+}
+
+/// A start step whose order matters (`start_steps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartStep {
+    /// `--agentic-mode off`: turn agentic protection off.
+    ProtectionOff,
+    /// `--packet-capture`: start the capture this daemon runs.
+    Capture,
+}
+
+/// The order of a daemon start's protection switch and capture start:
+/// protection off first. The core's protection switch stops the capture
+/// whoever started it, by design; turned off after the start, it stopped
+/// this daemon's own capture, and starting it again would read as a stop to
+/// the live gate's capture check. The modes that turn protection on
+/// are not steps: they run later, and leave a capture running.
+fn start_steps(agentic_mode: &str, packet_capture: bool) -> Vec<StartStep> {
+    let mut steps = Vec::new();
+    if agentic_mode == "off" {
+        steps.push(StartStep::ProtectionOff);
+    }
+    if packet_capture {
+        steps.push(StartStep::Capture);
+    }
+    steps
+}
+
+/// Run a daemon start's steps (`start_steps`) through `run`, in their
+/// order: the daemon's start passes the step that turns protection off and
+/// the one that starts its capture.
+fn run_start_steps(agentic_mode: &str, packet_capture: bool, mut run: impl FnMut(StartStep)) {
+    for step in start_steps(agentic_mode, packet_capture) {
+        run(step);
     }
 }
 
@@ -346,11 +399,35 @@ struct PolicyViolations {
     /// Why the attack pattern detector's count certifies nothing this cycle
     /// (off, stalled, withheld past its budget, unreadable).
     detector_refusal: Option<String>,
+    /// The capture this daemon was running stopped (`capture_check`).
+    capture_stopped: bool,
+    /// The capture this daemon was running does not run and could not be
+    /// restarted: a start or restart of it failed (`capture_check`).
+    capture_not_restarted: bool,
+    /// Why a stop of the capture, or a restart of it that failed, cannot be
+    /// told this cycle: a read was not answered.
+    capture_refusal: Option<String>,
 }
 
 impl PolicyViolations {
     fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.vulnerability_findings == 0
+        self.sessions.is_empty()
+            && self.vulnerability_findings == 0
+            && !self.capture_stopped
+            && !self.capture_not_restarted
+    }
+
+    /// The reason the loop gives the CI provider when it cancels.
+    fn halt_reason(&self) -> &'static str {
+        if self.vulnerability_findings > 0 {
+            "edamame_posture background daemon detected vulnerability findings"
+        } else if !self.sessions.is_empty() {
+            "edamame_posture background daemon detected policy violations"
+        } else if self.capture_not_restarted {
+            "edamame_posture background daemon: the capture it was running could not be restarted"
+        } else {
+            "edamame_posture background daemon: the capture it was running stopped"
+        }
     }
 
     /// Every check that certifies nothing this cycle, with its reason. A
@@ -361,6 +438,7 @@ impl PolicyViolations {
             (LiveCheck::Whitelist, &self.whitelist_refusal),
             (LiveCheck::Blacklist, &self.blacklist_refusal),
             (LiveCheck::AttackPatterns, &self.detector_refusal),
+            (LiveCheck::Capture, &self.capture_refusal),
         ]
         .into_iter()
         .filter_map(|(check, refusal)| refusal.clone().map(|reason| (check, reason)))
@@ -392,6 +470,18 @@ impl PolicyViolations {
                 LiveCheck::AttackPatterns.label()
             ));
         }
+        if self.capture_stopped {
+            found.push(format!(
+                "the capture this daemon was running stopped ({})",
+                LiveCheck::Capture.label()
+            ));
+        }
+        if self.capture_not_restarted {
+            found.push(format!(
+                "the capture this daemon was running is not running and could not be restarted: a start or restart of it failed ({})",
+                LiveCheck::Capture.label()
+            ));
+        }
         format!(
             "Live gate: violations found, cancelling the pipeline: {}",
             found.join("; ")
@@ -405,7 +495,31 @@ struct LiveGateChecks {
     whitelist: bool,
     blacklist: bool,
     findings: bool,
+    /// The daemon runs its own capture (`--packet-capture`): a stop of it
+    /// cancels (`capture_check`).
+    capture: bool,
     include_local_traffic: bool,
+}
+
+impl LiveGateChecks {
+    /// The checks of a daemon started with these options: the capture
+    /// check only for a daemon that runs its own capture
+    /// (`--packet-capture`): without one, nothing it started can stop.
+    fn of_start(
+        fail_on_whitelist: bool,
+        fail_on_blacklist: bool,
+        fail_on_findings: bool,
+        packet_capture: bool,
+        local_traffic: bool,
+    ) -> Self {
+        LiveGateChecks {
+            whitelist: fail_on_whitelist,
+            blacklist: fail_on_blacklist,
+            findings: fail_on_findings,
+            capture: packet_capture,
+            include_local_traffic: local_traffic,
+        }
+    }
 }
 
 /// A check of the live gate, as its log names it.
@@ -414,13 +528,15 @@ enum LiveCheck {
     Whitelist,
     Blacklist,
     AttackPatterns,
+    Capture,
 }
 
 impl LiveCheck {
-    const ALL: [LiveCheck; 3] = [
+    const ALL: [LiveCheck; 4] = [
         LiveCheck::Whitelist,
         LiveCheck::Blacklist,
         LiveCheck::AttackPatterns,
+        LiveCheck::Capture,
     ];
 
     fn label(self) -> &'static str {
@@ -428,7 +544,223 @@ impl LiveCheck {
             LiveCheck::Whitelist => "the whitelist check",
             LiveCheck::Blacklist => "the blacklist check",
             LiveCheck::AttackPatterns => "the attack pattern check",
+            LiveCheck::Capture => "the capture check",
         }
+    }
+}
+
+/// What a start (`background-start*`, `foreground-start`, the daemon
+/// process itself, the Windows service) says of the whitelist check before
+/// it starts, with `--fail-on-whitelist`: the line naming the whitelist the
+/// check reads, and whether the live gate runs it (`--cancel-on-violation`);
+/// nothing without `--fail-on-whitelist`. No combination refuses to start
+/// (2.3.5): without `--whitelist` the check reads the whitelist the daemon
+/// has loaded, and none loaded is nothing to check. Until 2.3.4 each entry
+/// point refused `--fail-on-whitelist` without a name, so a whitelist set
+/// later (an auto-whitelist, a custom list) was never checked live.
+pub(crate) fn whitelist_check_at_start(
+    fail_on_whitelist: bool,
+    cancel_on_violation: bool,
+    whitelist_name: &str,
+) -> Option<String> {
+    fail_on_whitelist.then(|| whitelist_check_start_line(cancel_on_violation, whitelist_name))
+}
+
+/// The line `whitelist_check_at_start` writes: the check reads the
+/// whitelist the daemon has loaded at each check, the one `--whitelist`
+/// named or one set later; the live gate runs it only with
+/// `--cancel-on-violation`.
+fn whitelist_check_start_line(cancel_on_violation: bool, whitelist_name: &str) -> String {
+    let who = if cancel_on_violation {
+        "the live gate checks"
+    } else {
+        "without --cancel-on-violation no live gate runs; get-sessions --fail-on-whitelist checks"
+    };
+    if whitelist_name.is_empty() {
+        format!(
+            "--fail-on-whitelist without --whitelist: {} the whitelist the daemon has loaded at each check; none is loaded yet, so there is nothing to check until one is set (set-whitelist, set-custom-whitelists)",
+            who
+        )
+    } else {
+        format!(
+            "--fail-on-whitelist: {} the whitelist the daemon has loaded at each check: whitelist '{}' from the start, or the one set in its place later",
+            who, whitelist_name
+        )
+    }
+}
+
+/// The whitelist settings of a start command's arguments
+/// (`background-start`, `background-start-disconnected`,
+/// `foreground-start`): the `--whitelist` name (empty: none) and
+/// `--fail-on-whitelist`, which a name implies. No combination is refused:
+/// the start then writes `whitelist_check_at_start`'s line.
+pub(crate) fn start_whitelist_settings(sub_matches: &clap::ArgMatches) -> (String, bool) {
+    let whitelist_name = sub_matches
+        .get_one::<String>("whitelist")
+        .map_or_else(String::new, |v| v.to_string());
+    let fail_on_whitelist = sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+    (whitelist_name, fail_on_whitelist)
+}
+
+/// What the daemon's log says of the capture check at start
+/// (`capture_check`).
+const CAPTURE_CHECK_START_LINE: &str = "Live gate: once the capture this daemon runs is seen running, a stop of it, or a start or restart of it that fails, cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not";
+
+/// The daemon's whitelist as the live gate names it.
+fn describe_whitelist(active: &str) -> String {
+    if active.is_empty() {
+        "no whitelist: none is loaded in the daemon, so there is nothing to check until one is set"
+            .to_string()
+    } else if active == flodbadd::whitelists::CUSTOM_WHITELIST_NAME {
+        format!(
+            "the custom whitelist ('{}', set with set-custom-whitelists)",
+            active
+        )
+    } else {
+        format!("whitelist '{}' (a named list)", active)
+    }
+}
+
+/// What the live gate keeps of the capture and the whitelist from one
+/// cycle to the next.
+#[derive(Default)]
+struct LiveGateWatch {
+    /// The capture ran at an earlier cycle: from then on a stop of it, or
+    /// a start or restart of it that fails, cancels (`capture_check`).
+    capture_seen_running: bool,
+    /// The whitelist the last check read (`None` before the first read).
+    whitelist_checked: Option<String>,
+}
+
+impl LiveGateWatch {
+    /// The line that says which whitelist the check reads, when it is
+    /// news: at the first read and whenever the daemon's list changes.
+    fn whitelist_news(&mut self, active: &str) -> Option<String> {
+        if self.whitelist_checked.as_deref() == Some(active) {
+            return None;
+        }
+        let first = self.whitelist_checked.is_none();
+        self.whitelist_checked = Some(active.to_string());
+        Some(format!(
+            "Live gate: the whitelist check {}reads {}",
+            if first { "" } else { "now " },
+            describe_whitelist(active)
+        ))
+    }
+}
+
+/// The capture check of one cycle (`LiveGateChecks::capture`).
+#[derive(Debug, PartialEq)]
+enum CaptureCheck {
+    /// Nothing to act on: the capture runs, or it was never seen running.
+    Quiet,
+    /// The capture the daemon was running stopped.
+    Stopped,
+    /// The capture the daemon was running does not run and could not be
+    /// restarted: a start or restart of it failed.
+    NotRestarted,
+    /// The capture's state was not answered, and whether it was stopped
+    /// or could not be restarted cannot be told this cycle.
+    CannotTell(String),
+}
+
+/// A stop of the capture the daemon runs, or a start or restart of it that
+/// failed, read with no wait: the capture was seen running at an earlier
+/// cycle and `is_capturing` reads false now. In the core only a stop clears
+/// what is wanted (`is_capture_wanted`: the operator's `stop_capture`,
+/// protection turned off or releasing the capture it started, a managed
+/// policy); a start or restart that failed leaves it wanted (the core tries
+/// it again at its next reconcile). A restart under way (an interface
+/// change, the reconcile's start of a capture that died, a reload of the
+/// capture record), one that worked, a filter, whitelist or blacklist change
+/// and a clear of the sessions never make `is_capturing` read false, and
+/// cancel nothing. A capture that dies under its record reads running until
+/// the reconcile (every 300 s at most) fails to start it again. The
+/// daemon's own shutdown (`background-stop`, a service stop) changes
+/// neither: the gate ends with the process. A read that is not answered is
+/// neither, and a capture never seen running (one that never started) arms
+/// nothing.
+fn capture_check(
+    reads: &impl LiveSessionReads,
+    watch: &mut LiveGateWatch,
+    news: &mut Vec<String>,
+) -> CaptureCheck {
+    match reads.is_capturing() {
+        Ok(true) => {
+            if !watch.capture_seen_running {
+                watch.capture_seen_running = true;
+                news.push(
+                    "Live gate: the capture runs; from now on a stop of it, or a start or restart of it that fails, cancels the pipeline"
+                        .to_string(),
+                );
+            }
+            CaptureCheck::Quiet
+        }
+        _ if !watch.capture_seen_running => CaptureCheck::Quiet,
+        Err(e) => CaptureCheck::CannotTell(format!(
+            "the capture state could not be read ({}): a stop of the capture, or a restart of it that failed, cannot be told",
+            e
+        )),
+        Ok(false) => match reads.capture_wanted() {
+            Ok(false) => CaptureCheck::Stopped,
+            Ok(true) => CaptureCheck::NotRestarted,
+            Err(e) => CaptureCheck::CannotTell(format!(
+                "the capture is not running and whether it was stopped or could not be restarted could not be read ({})",
+                e
+            )),
+        },
+    }
+}
+
+/// One cycle's reads of the daemon: the capture state and the whitelist
+/// name are read once and shared by the checks that need them, so they
+/// judge one state and the whitelist the log names is the one checked.
+struct CycleReads<'a, R: LiveSessionReads> {
+    reads: &'a R,
+    capturing: std::cell::OnceCell<Result<bool, String>>,
+    whitelist_name: std::cell::OnceCell<Result<String, String>>,
+}
+
+impl<'a, R: LiveSessionReads> CycleReads<'a, R> {
+    fn new(reads: &'a R) -> Self {
+        Self {
+            reads,
+            capturing: std::cell::OnceCell::new(),
+            whitelist_name: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The whitelist name, if a check of this cycle read it.
+    fn whitelist_name_read(&self) -> Option<&str> {
+        self.whitelist_name
+            .get()
+            .and_then(|name| name.as_ref().ok())
+            .map(String::as_str)
+    }
+}
+
+impl<R: LiveSessionReads> LiveSessionReads for CycleReads<'_, R> {
+    fn is_capturing(&self) -> Result<bool, String> {
+        self.capturing
+            .get_or_init(|| self.reads.is_capturing())
+            .clone()
+    }
+    fn capture_wanted(&self) -> Result<bool, String> {
+        self.reads.capture_wanted()
+    }
+    fn whitelist_name(&self) -> Result<String, String> {
+        self.whitelist_name
+            .get_or_init(|| self.reads.whitelist_name())
+            .clone()
+    }
+    fn whitelist_conformance(&self) -> Result<bool, String> {
+        self.reads.whitelist_conformance()
+    }
+    fn lan_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+        self.reads.lan_sessions()
+    }
+    fn blacklisted_sessions(&self) -> Result<Vec<SessionInfoAPI>, String> {
+        self.reads.blacklisted_sessions()
     }
 }
 
@@ -534,10 +866,12 @@ fn reason_shape(reason: &str) -> String {
     shape
 }
 
-/// One live-gate check: the violations to act on and the lines to log
-/// (`RefusalLog`).
+/// One live-gate check: the violations to act on, what the gate now
+/// watches (`news`: the capture seen running, the whitelist it reads) and
+/// the refusals to log (`RefusalLog`).
 struct LiveGateCycle {
     violations: PolicyViolations,
+    news: Vec<String>,
     log: Vec<String>,
 }
 
@@ -546,10 +880,36 @@ fn live_gate_cycle(
     findings: impl FnOnce() -> Result<(u64, String), String>,
     checks: &LiveGateChecks,
     refusal_log: &mut RefusalLog,
+    watch: &mut LiveGateWatch,
 ) -> LiveGateCycle {
-    let violations = collect_policy_violations(reads, findings, checks);
+    let reads = CycleReads::new(reads);
+    let mut news = Vec::new();
+    let capture = if checks.capture {
+        capture_check(&reads, watch, &mut news)
+    } else {
+        CaptureCheck::Quiet
+    };
+    let mut violations = collect_policy_violations(&reads, findings, checks);
+    match capture {
+        CaptureCheck::Quiet => {}
+        CaptureCheck::Stopped => violations.capture_stopped = true,
+        CaptureCheck::NotRestarted => violations.capture_not_restarted = true,
+        CaptureCheck::CannotTell(reason) => violations.capture_refusal = Some(reason),
+    }
+    if checks.whitelist {
+        if let Some(line) = reads
+            .whitelist_name_read()
+            .and_then(|active| watch.whitelist_news(active))
+        {
+            news.push(line);
+        }
+    }
     let log = refusal_log.note(&violations.refusals());
-    LiveGateCycle { violations, log }
+    LiveGateCycle {
+        violations,
+        news,
+        log,
+    }
 }
 
 /// Writes a cycle's lines through `log` (the daemon's `warn!`), and returns
@@ -559,7 +919,7 @@ fn report_live_gate_cycle(
     cycle: LiveGateCycle,
     mut log: impl FnMut(&str),
 ) -> Option<PolicyViolations> {
-    for line in &cycle.log {
+    for line in cycle.news.iter().chain(&cycle.log) {
         log(line);
     }
     if cycle.violations.is_empty() {
@@ -573,6 +933,10 @@ fn report_live_gate_cycle(
 /// server in the daemon, a fake in the tests.
 trait LiveSessionReads {
     fn is_capturing(&self) -> Result<bool, String>;
+    /// Whether the capture is still wanted (`is_capture_wanted`): with
+    /// `is_capturing` false, it tells a stop (false) from a start or
+    /// restart that failed (true), which the core tries again.
+    fn capture_wanted(&self) -> Result<bool, String>;
     fn whitelist_name(&self) -> Result<String, String>;
     fn whitelist_conformance(&self) -> Result<bool, String>;
     fn lan_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
@@ -585,6 +949,16 @@ struct DaemonRpc;
 impl LiveSessionReads for DaemonRpc {
     fn is_capturing(&self) -> Result<bool, String> {
         rpc_is_capturing(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn capture_wanted(&self) -> Result<bool, String> {
+        rpc_is_capture_wanted(
             &EDAMAME_CA_PEM,
             &EDAMAME_CLIENT_PEM,
             &EDAMAME_CLIENT_KEY,
@@ -805,6 +1179,9 @@ fn collect_policy_violations(
         whitelist_refusal: sessions.whitelist_refusal,
         blacklist_refusal: sessions.blacklist_refusal,
         detector_refusal,
+        capture_stopped: false,
+        capture_not_restarted: false,
+        capture_refusal: None,
     }
 }
 
@@ -1151,11 +1528,10 @@ pub fn background_start(
     agentic_provider: Option<String>,
     agentic_interval: u64,
 ) {
-    if fail_on_whitelist && whitelist_name.is_empty() {
-        eprintln!(
-            "Whitelist checks require a whitelist name. Provide --whitelist <NAME> when enabling --check-whitelist."
-        );
-        std::process::exit(ERROR_CODE_PARAM);
+    if let Some(line) =
+        whitelist_check_at_start(fail_on_whitelist, cancel_on_violation, &whitelist_name)
+    {
+        eprintln!("{}", line);
     }
 
     // The daemon would refuse the mode and exit once detached, where nobody
@@ -1639,17 +2015,35 @@ mod live_gate_tests {
     /// answers an error, so making it shows as a refusal or a failed test.
     struct FakeReads {
         capturing: Result<bool, String>,
+        wanted: Result<bool, String>,
         whitelist: Result<String, String>,
         conformance: Result<bool, String>,
         lan: Result<Vec<SessionInfoAPI>, String>,
         blacklisted: Result<Vec<SessionInfoAPI>, String>,
+        /// How many times each read was made.
+        reads: std::cell::RefCell<std::collections::BTreeMap<&'static str, u32>>,
+    }
+
+    impl FakeReads {
+        fn count(&self, read: &'static str) {
+            *self.reads.borrow_mut().entry(read).or_default() += 1;
+        }
+        fn made(&self, read: &'static str) -> u32 {
+            self.reads.borrow().get(read).copied().unwrap_or(0)
+        }
     }
 
     impl LiveSessionReads for FakeReads {
         fn is_capturing(&self) -> Result<bool, String> {
+            self.count("is_capturing");
             self.capturing.clone()
         }
+        fn capture_wanted(&self) -> Result<bool, String> {
+            self.count("capture_wanted");
+            self.wanted.clone()
+        }
         fn whitelist_name(&self) -> Result<String, String> {
+            self.count("whitelist_name");
             self.whitelist.clone()
         }
         fn whitelist_conformance(&self) -> Result<bool, String> {
@@ -1692,20 +2086,24 @@ mod live_gate_tests {
     fn capture_off() -> FakeReads {
         FakeReads {
             capturing: Ok(false),
+            wanted: not_read(),
             whitelist: Ok("custom_whitelist".to_string()),
             conformance: not_read(),
             lan: not_read(),
             blacklisted: Ok(Vec::new()),
+            reads: Default::default(),
         }
     }
 
     fn capturing_clean() -> FakeReads {
         FakeReads {
             capturing: Ok(true),
+            wanted: not_read(),
             whitelist: Ok("custom_whitelist".to_string()),
             conformance: Ok(true),
             lan: not_read(),
             blacklisted: Ok(Vec::new()),
+            reads: Default::default(),
         }
     }
 
@@ -1883,20 +2281,24 @@ mod live_gate_tests {
     fn live_session_checks_read_nothing_unasked() {
         let unread = FakeReads {
             capturing: not_read(),
+            wanted: not_read(),
             whitelist: not_read(),
             conformance: not_read(),
             lan: not_read(),
             blacklisted: not_read(),
+            reads: Default::default(),
         };
         let checks = collect_session_violations(&unread, false, false, true);
         assert!(checks.sessions.is_empty());
         assert!(checks.whitelist_refusal.is_none() && checks.blacklist_refusal.is_none());
     }
 
+    /// Every check but the capture check, which has its own tests.
     const EVERY_CHECK: LiveGateChecks = LiveGateChecks {
         whitelist: true,
         blacklist: true,
         findings: true,
+        capture: false,
         include_local_traffic: true,
     };
 
@@ -1923,6 +2325,7 @@ mod live_gate_tests {
             two_findings,
             &EVERY_CHECK,
             &mut RefusalLog::default(),
+            &mut LiveGateWatch::default(),
         );
         let violations = &cycle.violations;
         assert!(!violations.is_empty(), "the cycle cancels");
@@ -1935,16 +2338,19 @@ mod live_gate_tests {
         // Every session read unanswered: the findings still run and cancel.
         let down = FakeReads {
             capturing: failed(),
+            wanted: failed(),
             whitelist: failed(),
             conformance: failed(),
             lan: failed(),
             blacklisted: failed(),
+            reads: Default::default(),
         };
         let cycle = live_gate_cycle(
             &down,
             two_findings,
             &EVERY_CHECK,
             &mut RefusalLog::default(),
+            &mut LiveGateWatch::default(),
         );
         assert_eq!(cycle.violations.vulnerability_findings, 2);
         assert!(!cycle.violations.is_empty(), "the findings cancel");
@@ -1962,6 +2368,7 @@ mod live_gate_tests {
             || Ok((0, "HIGH/CRITICAL severity".to_string())),
             &EVERY_CHECK,
             &mut RefusalLog::default(),
+            &mut LiveGateWatch::default(),
         );
         assert_eq!(cycle.violations.non_conforming, 1);
         assert!(cycle.violations.blacklist_refusal.is_some());
@@ -1976,6 +2383,7 @@ mod live_gate_tests {
             detector_off,
             &EVERY_CHECK,
             &mut RefusalLog::default(),
+            &mut LiveGateWatch::default(),
         );
         assert_eq!(cycle.violations.blacklisted, 1);
         assert!(cycle.violations.whitelist_refusal.is_some());
@@ -1989,9 +2397,16 @@ mod live_gate_tests {
     #[test]
     fn live_gate_cycles_log_refusals_as_news_and_cancel_on_held_sessions() {
         let mut log = RefusalLog::default();
+        let mut watch = LiveGateWatch::default();
 
         // Capture off, nothing held, detector off: three refusals, no cancel.
-        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(
+            &capture_off(),
+            detector_off,
+            &EVERY_CHECK,
+            &mut log,
+            &mut watch,
+        );
         assert!(cycle.violations.is_empty(), "a refusal cancels nothing");
         assert_eq!(cycle.log.len(), 3, "{:?}", cycle.log);
         assert!(
@@ -2011,14 +2426,20 @@ mod live_gate_tests {
         );
 
         // The same state again: nothing is news.
-        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(
+            &capture_off(),
+            detector_off,
+            &EVERY_CHECK,
+            &mut log,
+            &mut watch,
+        );
         assert!(cycle.log.is_empty(), "{:?}", cycle.log);
 
         // The capture state unanswered: both session checks still refuse,
         // for another reason; the detector's refusal is unchanged.
         let mut no_state = capture_off();
         no_state.capturing = failed();
-        let cycle = live_gate_cycle(&no_state, detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&no_state, detector_off, &EVERY_CHECK, &mut log, &mut watch);
         assert!(cycle.violations.is_empty());
         assert_eq!(cycle.log.len(), 2, "{:?}", cycle.log);
         assert!(cycle
@@ -2034,7 +2455,7 @@ mod live_gate_tests {
         // cancels; the blacklist check certifies again.
         let mut held = capture_off();
         held.blacklisted = Ok(vec![session("held", WhitelistState::Unknown)]);
-        let cycle = live_gate_cycle(&held, detector_off, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&held, detector_off, &EVERY_CHECK, &mut log, &mut watch);
         assert!(
             !cycle.violations.is_empty(),
             "a held blacklisted session cancels"
@@ -2056,6 +2477,7 @@ mod live_gate_tests {
             || Ok((0, "HIGH/CRITICAL severity".to_string())),
             &EVERY_CHECK,
             &mut log,
+            &mut watch,
         );
         assert!(cycle.violations.is_empty());
         assert_eq!(cycle.log.len(), 2, "{:?}", cycle.log);
@@ -2073,6 +2495,7 @@ mod live_gate_tests {
             whitelist: false,
             blacklist: true,
             findings: false,
+            capture: false,
             include_local_traffic: true,
         };
         let cycle = live_gate_cycle(
@@ -2080,6 +2503,7 @@ mod live_gate_tests {
             || -> Result<(u64, String), String> { panic!("findings not asked for") },
             &only_blacklist,
             &mut RefusalLog::default(),
+            &mut LiveGateWatch::default(),
         );
         assert!(cycle.violations.is_empty() && cycle.log.is_empty());
     }
@@ -2091,9 +2515,23 @@ mod live_gate_tests {
     fn a_cycle_reaches_the_log_with_the_reason_of_its_cancel() {
         let mut written = Vec::new();
         let mut log = RefusalLog::default();
-        let cycle = live_gate_cycle(&capture_off(), detector_off, &EVERY_CHECK, &mut log);
-        let expected = cycle.log.clone();
-        assert_eq!(expected.len(), 3);
+        let mut watch = LiveGateWatch::default();
+        let cycle = live_gate_cycle(
+            &capture_off(),
+            detector_off,
+            &EVERY_CHECK,
+            &mut log,
+            &mut watch,
+        );
+        assert_eq!(cycle.log.len(), 3);
+        assert_eq!(
+            cycle.news,
+            vec![
+                "Live gate: the whitelist check reads the custom whitelist ('custom_whitelist', set with set-custom-whitelists)"
+                    .to_string()
+            ]
+        );
+        let expected: Vec<String> = cycle.news.iter().chain(&cycle.log).cloned().collect();
         let cancel = report_live_gate_cycle(cycle, |line| written.push(line.to_string()));
         assert!(cancel.is_none(), "refusals cancel nothing");
         assert_eq!(written, expected, "every line of the cycle is logged");
@@ -2106,7 +2544,7 @@ mod live_gate_tests {
         ]);
         held.blacklisted = Ok(vec![session("held-secret-argv", WhitelistState::Unknown)]);
         let mut written = Vec::new();
-        let cycle = live_gate_cycle(&held, two_findings, &EVERY_CHECK, &mut log);
+        let cycle = live_gate_cycle(&held, two_findings, &EVERY_CHECK, &mut log, &mut watch);
         let lines = cycle.log.clone();
         let cancel = report_live_gate_cycle(cycle, |line| written.push(line.to_string()))
             .expect("violations cancel");
@@ -2134,12 +2572,14 @@ mod live_gate_tests {
             "{reason}"
         );
 
-        // Findings alone: the reason names only the attack pattern check.
+        // Findings alone: the reason names only the attack pattern check
+        // (the whitelist read is the same: no news).
         let cycle = live_gate_cycle(
             &capturing_clean(),
             two_findings,
             &EVERY_CHECK,
             &mut RefusalLog::default(),
+            &mut watch,
         );
         let mut written = Vec::new();
         assert!(report_live_gate_cycle(cycle, |line| written.push(line.to_string())).is_some());
@@ -2148,6 +2588,450 @@ mod live_gate_tests {
             !written[0].contains("whitelist") && !written[0].contains("blacklist"),
             "{written:?}"
         );
+    }
+
+    /// The capture check alone, as a daemon started with `--packet-capture`
+    /// and `--cancel-on-violation` runs it.
+    const CAPTURE_ONLY: LiveGateChecks = LiveGateChecks {
+        whitelist: false,
+        blacklist: false,
+        findings: false,
+        capture: true,
+        include_local_traffic: true,
+    };
+
+    /// The daemon's capture state: running, or not, wanted or not.
+    fn capture(capturing: Result<bool, String>, wanted: Result<bool, String>) -> FakeReads {
+        FakeReads {
+            capturing,
+            wanted,
+            whitelist: not_read(),
+            conformance: not_read(),
+            lan: not_read(),
+            blacklisted: not_read(),
+            reads: Default::default(),
+        }
+    }
+
+    fn no_findings() -> Result<(u64, String), String> {
+        panic!("findings not asked for")
+    }
+
+    /// The cycles of one daemon's gate, from its first.
+    struct Gate {
+        log: RefusalLog,
+        watch: LiveGateWatch,
+    }
+
+    impl Gate {
+        fn new() -> Self {
+            Gate {
+                log: RefusalLog::default(),
+                watch: LiveGateWatch::default(),
+            }
+        }
+        fn cycle(&mut self, reads: &FakeReads) -> LiveGateCycle {
+            live_gate_cycle(
+                reads,
+                no_findings,
+                &CAPTURE_ONLY,
+                &mut self.log,
+                &mut self.watch,
+            )
+        }
+    }
+
+    /// A stop of the capture the daemon was running cancels, with the same
+    /// lines as every live cancel: the capture seen running, then not
+    /// running and no longer wanted (an operator's `stop_capture`,
+    /// protection turned off, a managed policy). No wait: the first cycle
+    /// that reads the stop cancels.
+    #[test]
+    fn a_stop_of_the_running_capture_cancels() {
+        let mut gate = Gate::new();
+        let running = gate.cycle(&capture(Ok(true), not_read()));
+        assert!(running.violations.is_empty());
+        assert_eq!(
+            running.news,
+            vec!["Live gate: the capture runs; from now on a stop of it, or a start or restart of it that fails, cancels the pipeline"]
+        );
+        assert!(running.log.is_empty(), "{:?}", running.log);
+        assert!(gate.cycle(&capture(Ok(true), not_read())).news.is_empty());
+
+        let stopped = gate.cycle(&capture(Ok(false), Ok(false)));
+        assert!(stopped.violations.capture_stopped);
+        assert!(!stopped.violations.capture_not_restarted);
+        assert!(!stopped.violations.is_empty(), "a stop cancels");
+        assert_eq!(stopped.violations.capture_refusal, None);
+        let mut written = Vec::new();
+        let cancel = report_live_gate_cycle(stopped, |line| written.push(line.to_string()))
+            .expect("a stop cancels");
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(
+            written[0],
+            "Live gate: violations found, cancelling the pipeline: the capture this daemon was running stopped (the capture check)"
+        );
+        assert_eq!(
+            cancel.halt_reason(),
+            "edamame_posture background daemon: the capture it was running stopped"
+        );
+    }
+
+    /// A start or restart that failed while the gate runs cancels, with no
+    /// wait: the capture seen running, then not running and still wanted
+    /// (the core keeps the intent of a start or restart that failed, and
+    /// tries it again at its next reconcile). The cancel line says the
+    /// capture could not be restarted, not that it was stopped.
+    #[test]
+    fn a_failed_restart_while_the_gate_runs_cancels() {
+        let mut gate = Gate::new();
+        for _ in 0..3 {
+            let cycle = gate.cycle(&capture(Ok(true), not_read()));
+            assert!(cycle.violations.is_empty());
+        }
+
+        let failed_restart = gate.cycle(&capture(Ok(false), Ok(true)));
+        assert!(failed_restart.violations.capture_not_restarted);
+        assert!(!failed_restart.violations.capture_stopped);
+        assert_eq!(failed_restart.violations.capture_refusal, None);
+        assert!(failed_restart.log.is_empty(), "{:?}", failed_restart.log);
+        let mut written = Vec::new();
+        let cancel = report_live_gate_cycle(failed_restart, |line| written.push(line.to_string()))
+            .expect("a failed restart cancels");
+        assert_eq!(
+            written,
+            vec!["Live gate: violations found, cancelling the pipeline: the capture this daemon was running is not running and could not be restarted: a start or restart of it failed (the capture check)"]
+        );
+        assert_eq!(
+            cancel.halt_reason(),
+            "edamame_posture background daemon: the capture it was running could not be restarted"
+        );
+    }
+
+    /// A restart under way (an interface change, the reconcile's start of a
+    /// capture that died, a reload of the record) keeps the capture running
+    /// by its record (edamame_core's
+    /// `test_a_restart_under_way_and_one_that_worked_read_running`): the
+    /// gate cancels nothing, reads no intent and logs nothing, for as many
+    /// cycles as the restart lasts.
+    #[test]
+    fn a_restart_in_progress_does_not_cancel() {
+        let mut gate = Gate::new();
+        gate.cycle(&capture(Ok(true), not_read()));
+        for _ in 0..5 {
+            let restarting = capture(Ok(true), Ok(true));
+            let cycle = gate.cycle(&restarting);
+            assert!(cycle.violations.is_empty(), "a restart under way");
+            assert!(!cycle.violations.capture_not_restarted);
+            assert!(cycle.news.is_empty() && cycle.log.is_empty());
+            assert_eq!(restarting.made("capture_wanted"), 0);
+        }
+    }
+
+    /// A restart that worked reads running, as before it: nothing to act
+    /// on, before, during or after it, and no line.
+    #[test]
+    fn a_successful_restart_does_not_cancel() {
+        let mut gate = Gate::new();
+        let before = gate.cycle(&capture(Ok(true), not_read()));
+        assert!(before.violations.is_empty());
+        for reads in [
+            capture(Ok(true), Ok(true)),
+            capture(Ok(true), Ok(true)),
+            capture(Ok(true), not_read()),
+        ] {
+            let cycle = gate.cycle(&reads);
+            assert!(cycle.violations.is_empty(), "a restart that worked");
+            assert!(cycle.news.is_empty() && cycle.log.is_empty());
+            assert_eq!(reads.made("capture_wanted"), 0);
+        }
+    }
+
+    /// The daemon's own shutdown (`background-stop`, a service stop) does
+    /// not touch the capture: its record still reads running until the
+    /// process ends, and a read the stopping daemon no longer answers is no
+    /// stop. A read that fails is a refusal, never a cancel, whichever read
+    /// it is.
+    #[test]
+    fn shutdown_and_read_errors_do_not_cancel() {
+        let mut gate = Gate::new();
+        gate.cycle(&capture(Ok(true), not_read()));
+
+        // Terminating: the record unchanged.
+        assert!(gate
+            .cycle(&capture(Ok(true), not_read()))
+            .violations
+            .is_empty());
+        // The RPC server gone: the capture state not answered.
+        let gone = gate.cycle(&capture(failed(), not_read()));
+        assert!(gone.violations.is_empty());
+        assert!(!gone.violations.capture_stopped);
+        assert!(
+            gone.violations.capture_refusal.as_deref().is_some_and(|r| r
+                .contains("could not be read")
+                && r.contains("connection refused")),
+            "{:?}",
+            gone.violations.capture_refusal
+        );
+        // Not running, and the intent not answered.
+        let unknown = gate.cycle(&capture(Ok(false), failed()));
+        assert!(unknown.violations.is_empty());
+        assert!(!unknown.violations.capture_stopped);
+        assert!(
+            unknown
+                .violations
+                .capture_refusal
+                .as_deref()
+                .is_some_and(|r| r.contains(
+                    "whether it was stopped or could not be restarted could not be read"
+                )),
+            "{:?}",
+            unknown.violations.capture_refusal
+        );
+    }
+
+    /// A capture never seen running arms nothing: one that never started,
+    /// or one the daemon stopped before the first cycle, cancels nothing and
+    /// reads no intent. A daemon without its own capture
+    /// (`--packet-capture` off) runs no capture check.
+    #[test]
+    fn a_capture_never_seen_running_does_not_cancel() {
+        let mut gate = Gate::new();
+        for reads in [
+            capture(Ok(false), not_read()),
+            capture(failed(), not_read()),
+            capture(Ok(false), not_read()),
+        ] {
+            let cycle = gate.cycle(&reads);
+            assert!(cycle.violations.is_empty());
+            assert!(cycle.news.is_empty() && cycle.log.is_empty());
+            assert_eq!(reads.made("capture_wanted"), 0);
+        }
+
+        let no_capture = LiveGateChecks {
+            capture: false,
+            ..CAPTURE_ONLY
+        };
+        let mut watch = LiveGateWatch::default();
+        let mut log = RefusalLog::default();
+        for capturing in [Ok(true), Ok(false)] {
+            let reads = capture(capturing, Ok(false));
+            let cycle = live_gate_cycle(&reads, no_findings, &no_capture, &mut log, &mut watch);
+            assert!(cycle.violations.is_empty());
+            assert_eq!(reads.made("is_capturing"), 0);
+            assert_eq!(reads.made("capture_wanted"), 0);
+        }
+    }
+
+    /// The capture state and the whitelist name are read once per cycle,
+    /// shared by the capture check and the session checks.
+    #[test]
+    fn a_cycle_reads_the_capture_state_once() {
+        let checks = LiveGateChecks {
+            capture: true,
+            ..EVERY_CHECK
+        };
+        let reads = capturing_clean();
+        live_gate_cycle(
+            &reads,
+            || Ok((0, "HIGH/CRITICAL severity".to_string())),
+            &checks,
+            &mut RefusalLog::default(),
+            &mut LiveGateWatch::default(),
+        );
+        assert_eq!(reads.made("is_capturing"), 1);
+        assert_eq!(reads.made("whitelist_name"), 1);
+    }
+
+    /// The whitelist check names the list it reads in the daemon's log: at
+    /// its first read and at each change (a named list, the custom list set
+    /// later, none), never at a cycle that reads the same list.
+    #[test]
+    fn the_whitelist_check_names_the_list_it_reads() {
+        let mut watch = LiveGateWatch::default();
+        let mut log = RefusalLog::default();
+        let only_whitelist = LiveGateChecks {
+            whitelist: true,
+            blacklist: false,
+            findings: false,
+            capture: false,
+            include_local_traffic: true,
+        };
+        let mut cycle_with = |name: &str| {
+            let mut reads = capturing_clean();
+            reads.whitelist = Ok(name.to_string());
+            live_gate_cycle(&reads, no_findings, &only_whitelist, &mut log, &mut watch).news
+        };
+        assert_eq!(
+            cycle_with(""),
+            vec!["Live gate: the whitelist check reads no whitelist: none is loaded in the daemon, so there is nothing to check until one is set"]
+        );
+        assert!(cycle_with("").is_empty());
+        assert_eq!(
+            cycle_with("custom_whitelist"),
+            vec!["Live gate: the whitelist check now reads the custom whitelist ('custom_whitelist', set with set-custom-whitelists)"]
+        );
+        assert!(cycle_with("custom_whitelist").is_empty());
+        assert_eq!(
+            cycle_with("github_ubuntu"),
+            vec![
+                "Live gate: the whitelist check now reads whitelist 'github_ubuntu' (a named list)"
+            ]
+        );
+
+        // A name not answered names nothing.
+        let mut unanswered = capturing_clean();
+        unanswered.whitelist = failed();
+        let cycle = live_gate_cycle(
+            &unanswered,
+            no_findings,
+            &only_whitelist,
+            &mut RefusalLog::default(),
+            &mut LiveGateWatch::default(),
+        );
+        assert!(cycle.news.is_empty());
+    }
+
+    /// `--agentic-mode off` turns protection off before the daemon starts
+    /// its capture: the core's switch stops the capture whoever started
+    /// it, so the other order left an `off` daemon without its capture.
+    /// Only `off` is a step here; a capture step comes last.
+    #[test]
+    fn protection_off_comes_before_the_capture_start() {
+        assert_eq!(
+            start_steps("off", true),
+            vec![StartStep::ProtectionOff, StartStep::Capture]
+        );
+        assert_eq!(start_steps("off", false), vec![StartStep::ProtectionOff]);
+        for mode in ["disabled", "analyze", "auto"] {
+            assert_eq!(start_steps(mode, true), vec![StartStep::Capture], "{mode}");
+            assert!(start_steps(mode, false).is_empty(), "{mode}");
+        }
+    }
+
+    /// The daemon's start runs the steps in `start_steps`' order: the
+    /// step that turns protection off before the one that starts its
+    /// capture (`run_start_steps`, the loop `background_process` runs).
+    #[test]
+    fn the_daemon_start_runs_protection_off_before_its_capture() {
+        let mut ran = Vec::new();
+        run_start_steps("off", true, |step| ran.push(step));
+        assert_eq!(ran, vec![StartStep::ProtectionOff, StartStep::Capture]);
+        for (mode, capture) in [("auto", true), ("off", false), ("disabled", false)] {
+            let mut ran = Vec::new();
+            run_start_steps(mode, capture, |step| ran.push(step));
+            assert_eq!(ran, start_steps(mode, capture), "{mode} {capture}");
+        }
+    }
+
+    /// The live gate's capture check follows `--packet-capture`: a daemon
+    /// that starts no capture has none of its own to see stopped. The other
+    /// checks follow their own option.
+    #[test]
+    fn the_live_capture_check_follows_packet_capture() {
+        for packet_capture in [false, true] {
+            let checks = LiveGateChecks::of_start(true, false, true, packet_capture, false);
+            assert_eq!(checks.capture, packet_capture);
+            assert!(checks.whitelist && !checks.blacklist && checks.findings);
+            assert!(!checks.include_local_traffic);
+        }
+        let checks = LiveGateChecks::of_start(false, true, false, false, true);
+        assert!(!checks.whitelist && checks.blacklist && !checks.findings && !checks.capture);
+        assert!(checks.include_local_traffic);
+        // The line the daemon logs at start says what the capture check
+        // does: a start or restart that fails cancels
+        // (`CaptureCheck::NotRestarted`).
+        assert_eq!(
+            CAPTURE_CHECK_START_LINE,
+            "Live gate: once the capture this daemon runs is seen running, a stop of it, or a start or restart of it that fails, cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not"
+        );
+    }
+
+    /// Every start (the interactive commands, the daemon process, the
+    /// service) goes through `whitelist_check_at_start`: `--fail-on-whitelist`
+    /// without `--whitelist` starts and says which list the check reads; with
+    /// a name it names it; without `--cancel-on-violation` it says so, and
+    /// that no live gate runs; without the check it says nothing. Until
+    /// 2.3.4 the first case refused to start.
+    #[test]
+    fn a_start_without_a_whitelist_name_is_not_refused() {
+        let unnamed = whitelist_check_at_start(true, true, "").expect("the check is announced");
+        assert!(unnamed.contains("without --whitelist"), "{unnamed}");
+        assert!(unnamed.contains("the live gate checks"), "{unnamed}");
+        assert!(
+            unnamed.contains("nothing to check until one is set"),
+            "{unnamed}"
+        );
+        let named = whitelist_check_at_start(true, true, "github_ubuntu").expect("announced");
+        assert!(named.contains("'github_ubuntu' from the start"), "{named}");
+        assert!(named.contains("the live gate checks"), "{named}");
+        // Without --cancel-on-violation: the same list named, no live gate.
+        let unnamed = whitelist_check_at_start(true, false, "").expect("announced");
+        assert!(
+            unnamed.contains("without --whitelist")
+                && unnamed.contains("no live gate runs")
+                && unnamed.contains("nothing to check until one is set"),
+            "{unnamed}"
+        );
+        let named = whitelist_check_at_start(true, false, "github_ubuntu").expect("announced");
+        assert!(
+            named.contains("'github_ubuntu' from the start") && named.contains("no live gate runs"),
+            "{named}"
+        );
+        assert_eq!(whitelist_check_at_start(false, true, ""), None);
+        assert_eq!(
+            whitelist_check_at_start(false, false, "github_ubuntu"),
+            None
+        );
+    }
+
+    /// Each start command (`background-start`, `background-start-disconnected`,
+    /// `foreground-start`) reads its whitelist settings through
+    /// `start_whitelist_settings` and accepts `--fail-on-whitelist` without
+    /// `--whitelist`, with or without `--cancel-on-violation`: the setting
+    /// stays on and the start writes the line, never a refusal. A name
+    /// implies the check. The daemon process (`background_process`) and the
+    /// service (`ServiceConfig`, `whitelist_implies_fail_on_whitelist`) take
+    /// the settings as values and write the same line.
+    #[test]
+    #[serial_test::serial(process_env)]
+    fn every_start_command_accepts_fail_on_whitelist_without_a_name() {
+        let parse = |args: Vec<&str>| {
+            let matches = crate::cli::build_cli()
+                .try_get_matches_from(args.clone())
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let (_, sub_matches) = matches.subcommand().expect("a subcommand");
+            start_whitelist_settings(sub_matches)
+        };
+        for sub in [
+            "background-start",
+            "background-start-disconnected",
+            "foreground-start",
+        ] {
+            for cancel in [false, true] {
+                let mut args = vec!["edamame_posture", sub, "--fail-on-whitelist"];
+                if cancel {
+                    args.push("--cancel-on-violation");
+                }
+                let (name, fail_on_whitelist) = parse(args);
+                assert_eq!((name.as_str(), fail_on_whitelist), ("", true), "{sub}");
+                let line = whitelist_check_at_start(fail_on_whitelist, cancel, &name)
+                    .unwrap_or_else(|| panic!("{sub}: the start says nothing"));
+                assert!(line.contains("without --whitelist"), "{sub}: {line}");
+            }
+            let (name, fail_on_whitelist) =
+                parse(vec!["edamame_posture", sub, "--whitelist", "github_ubuntu"]);
+            assert_eq!(
+                (name.as_str(), fail_on_whitelist),
+                ("github_ubuntu", true),
+                "{sub}"
+            );
+            assert_eq!(
+                parse(vec!["edamame_posture", sub]),
+                (String::new(), false),
+                "{sub}"
+            );
+        }
     }
 
     /// The news rule: start, change, end, once each; a reason whose

@@ -294,13 +294,6 @@ pub fn run_background(
     agentic_interval: u64,
     llm_api_key: Option<String>,
 ) {
-    if fail_on_whitelist && whitelist_name.is_empty() {
-        eprintln!(
-            "Whitelist fail handling requires a whitelist name. Provide --whitelist <NAME> along with --fail-on-whitelist."
-        );
-        std::process::exit(ERROR_CODE_PARAM);
-    }
-
     // Initialize the core with all options enabled
     // Verbose is set by the caller
     initialize_core(device_id, true, true, true, true, packet_capture, verbose);
@@ -876,11 +869,7 @@ fn run_base() {
                 .unwrap_or_default();
             let network_scan = sub_matches.get_flag("network_scan");
             let packet_capture = sub_matches.get_flag("packet_capture");
-            let whitelist_name = sub_matches
-                .get_one::<String>("whitelist")
-                .map_or_else(|| "".to_string(), |v| v.to_string());
-            let fail_on_whitelist =
-                sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+            let (whitelist_name, fail_on_whitelist) = daemon::start_whitelist_settings(sub_matches);
             let fail_on_blacklist = sub_matches.get_flag("fail_on_blacklist");
             let fail_on_findings = sub_matches.get_flag("fail_on_findings");
             let cancel_on_violation = sub_matches.get_flag("cancel_on_violation");
@@ -939,11 +928,7 @@ fn run_base() {
         Some(("background-start-disconnected", sub_matches)) => {
             let network_scan = sub_matches.get_flag("network_scan");
             let packet_capture = sub_matches.get_flag("packet_capture");
-            let whitelist_name = sub_matches
-                .get_one::<String>("whitelist")
-                .map_or_else(|| "".to_string(), |v| v.to_string());
-            let fail_on_whitelist =
-                sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+            let (whitelist_name, fail_on_whitelist) = daemon::start_whitelist_settings(sub_matches);
             let fail_on_blacklist = sub_matches.get_flag("fail_on_blacklist");
             let fail_on_findings = sub_matches.get_flag("fail_on_findings");
             let cancel_on_violation = sub_matches.get_flag("cancel_on_violation");
@@ -1029,11 +1014,7 @@ fn run_base() {
                 .unwrap_or_default();
             let network_scan = sub_matches.get_flag("network_scan");
             let packet_capture = sub_matches.get_flag("packet_capture");
-            let whitelist_name = sub_matches
-                .get_one::<String>("whitelist")
-                .map_or_else(|| "".to_string(), |v| v.to_string());
-            let fail_on_whitelist =
-                sub_matches.get_flag("fail_on_whitelist") || !whitelist_name.is_empty();
+            let (whitelist_name, fail_on_whitelist) = daemon::start_whitelist_settings(sub_matches);
             let fail_on_blacklist = sub_matches.get_flag("fail_on_blacklist");
             let fail_on_findings = sub_matches.get_flag("fail_on_findings");
             let cancel_on_violation = sub_matches.get_flag("cancel_on_violation");
@@ -1057,6 +1038,14 @@ fn run_base() {
             match sub_matches.get_one::<String>("accept_managed_config") {
                 Some(value) => std::env::set_var(crate::cli::ACCEPT_MANAGED_CONFIG_ENV, value),
                 None => std::env::remove_var(crate::cli::ACCEPT_MANAGED_CONFIG_ENV),
+            }
+
+            if let Some(line) = daemon::whitelist_check_at_start(
+                fail_on_whitelist,
+                cancel_on_violation,
+                &whitelist_name,
+            ) {
+                eprintln!("{}", line);
             }
 
             // Directly call the background process
