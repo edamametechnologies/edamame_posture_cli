@@ -1381,6 +1381,23 @@ pub fn background_evaluate_custom_whitelists(
         evaluated,
         non_conforming.len()
     );
+    // How the destination names of the sessions matched by name were
+    // measured (daemons that report it); it does not change the exit code.
+    if let Some(name_matches) = result.get("name_matches").filter(|v| v.is_object()) {
+        let count = |key: &str| name_matches.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        eprintln!(
+            "{} matched by destination name: {} with an observed DNS answer for their address by their first packet; {} whose name is their address's reverse name with a forward lookup returning the address, {} with one finding no such name, {} with one finding no address of that family, {} with one returning other addresses only; {} with observed answers for other addresses only, {} with no observed answer, {} not measured",
+            count("matched"),
+            count("answered"),
+            count("reverse_confirmed"),
+            count("refuted_no_such_name"),
+            count("refuted_no_records"),
+            count("refuted_other_addresses"),
+            count("not_this_name"),
+            count("unobserved"),
+            count("unmeasured")
+        );
+    }
     if non_conforming.is_empty() {
         0
     } else {
