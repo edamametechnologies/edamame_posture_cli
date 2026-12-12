@@ -604,7 +604,7 @@ pub(crate) fn start_whitelist_settings(sub_matches: &clap::ArgMatches) -> (Strin
 
 /// What the daemon's log says of the capture check at start
 /// (`capture_check`).
-const CAPTURE_CHECK_START_LINE: &str = "Live gate: once the capture this daemon runs is seen running, a stop of it cancels the pipeline; a restart, a failed start the daemon tries again and the daemon's own shutdown do not";
+const CAPTURE_CHECK_START_LINE: &str = "Live gate: once the capture this daemon runs is seen running, a stop of it, or a start or restart of it that fails, cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not";
 
 /// The daemon's whitelist as the live gate names it.
 fn describe_whitelist(active: &str) -> String {
@@ -2938,6 +2938,13 @@ mod live_gate_tests {
         let checks = LiveGateChecks::of_start(false, true, false, false, true);
         assert!(!checks.whitelist && checks.blacklist && !checks.findings && !checks.capture);
         assert!(checks.include_local_traffic);
+        // The line the daemon logs at start says what the capture check
+        // does: a start or restart that fails cancels
+        // (`CaptureCheck::NotRestarted`).
+        assert_eq!(
+            CAPTURE_CHECK_START_LINE,
+            "Live gate: once the capture this daemon runs is seen running, a stop of it, or a start or restart of it that fails, cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not"
+        );
     }
 
     /// Every start (the interactive commands, the daemon process, the
