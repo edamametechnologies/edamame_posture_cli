@@ -589,8 +589,9 @@ jobs:
               ANTHROPIC_DEFAULT_HAIKU_MODEL=eu.anthropic.claude-haiku-5-5
             export HERMES_PROVIDER="${HERMES_PROVIDER:-openai-api}" OPENCLAW_PROVIDER="${OPENCLAW_PROVIDER:-openai}"
             # Hermes keeps its default model (an Anthropic one) on any
-            # provider: name an OpenAI model.
-            export HERMES_MODEL="${HERMES_MODEL:-gpt-5-mini}"
+            # provider: name an OpenAI model. gpt-5-mini was shut down on
+            # 2026-12-11 (HTTP 404); gpt-6.1-terra is its listed replacement.
+            export HERMES_MODEL="${HERMES_MODEL:-gpt-6.1-terra}"
           else
             unset AWS_BEARER_TOKEN_BEDROCK
           fi
