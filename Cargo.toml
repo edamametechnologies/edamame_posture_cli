@@ -138,3 +138,7 @@ flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "
 
 [dev-dependencies]
 serial_test = "3.2.0"
+
+# Validation build only (never merged): flodbadd from its work branch.
+[patch."https://github.com/edamametechnologies/flodbadd"]
+flodbadd = { git = "https://git@github.com/edamametechnologies/flodbadd", branch = "wip234/W39" }
