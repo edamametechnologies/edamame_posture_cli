@@ -1339,7 +1339,13 @@ jobs:
           name: posture-binary-${{ matrix.label }}
           path: posture-artifact
           run-id: ${{ needs.setup.outputs.reuse_build_run_id != '' && needs.setup.outputs.reuse_build_run_id || github.run_id }}
-          github-token: ${{ github.token }}
+          # The token only for another run's build: without one the action
+          # reads this run's artifact through the Actions runtime service,
+          # which the org IP allow list does not cover. With one it takes the
+          # REST API, which the allow list does, and the Hub allow-list gap
+          # (see allow_list_retry) refused the Windows downloads three times
+          # out of three (run 49547118065, 2026-12-15).
+          github-token: ${{ needs.setup.outputs.reuse_build_run_id != '' && github.token || '' }}
 
       - name: Install pre-built binary (Linux)
         if: env.BUILD_FROM_SOURCE == 'true' && matrix.os == 'ubuntu'
@@ -1616,7 +1622,13 @@ jobs:
           name: posture-binary-${{ matrix.label }}
           path: posture-artifact
           run-id: ${{ needs.setup.outputs.reuse_build_run_id != '' && needs.setup.outputs.reuse_build_run_id || github.run_id }}
-          github-token: ${{ github.token }}
+          # The token only for another run's build: without one the action
+          # reads this run's artifact through the Actions runtime service,
+          # which the org IP allow list does not cover. With one it takes the
+          # REST API, which the allow list does, and the Hub allow-list gap
+          # (see allow_list_retry) refused the Windows downloads three times
+          # out of three (run 49547118065, 2026-12-15).
+          github-token: ${{ needs.setup.outputs.reuse_build_run_id != '' && github.token || '' }}
 
       - name: Install pre-built binary (Linux)
         if: env.BUILD_FROM_SOURCE == 'true' && matrix.os == 'ubuntu'
@@ -2441,7 +2453,13 @@ jobs:
           name: posture-binary-${{ matrix.binary_label }}
           path: posture-artifact
           run-id: ${{ needs.setup.outputs.reuse_build_run_id != '' && needs.setup.outputs.reuse_build_run_id || github.run_id }}
-          github-token: ${{ github.token }}
+          # The token only for another run's build: without one the action
+          # reads this run's artifact through the Actions runtime service,
+          # which the org IP allow list does not cover. With one it takes the
+          # REST API, which the allow list does, and the Hub allow-list gap
+          # (see allow_list_retry) refused the Windows downloads three times
+          # out of three (run 49547118065, 2026-12-15).
+          github-token: ${{ needs.setup.outputs.reuse_build_run_id != '' && github.token || '' }}
 
       - name: Install pre-built binary (Linux)
         if: matrix.os == 'ubuntu'
