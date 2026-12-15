@@ -1599,7 +1599,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1858,7 +1858,7 @@ dependencies = [
 [[package]]
 name = "edamame_core"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#1efcad76e3cf7b37c3d62c268e764729d2650bb8"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#2422d0d63d122690b8d019446b70c5964102d871"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1945,7 +1945,7 @@ dependencies = [
 [[package]]
 name = "edamame_foundation"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#9bc2eb57a353585261c2bdeb5f13fdcd0007b309"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#90f11a753f455f200e79b739208f2620617bf834"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2378,7 +2378,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#d25bb6100d82ca22ae54e85fa1b1403aa600a3e8"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#98e05ad8d21c179a66f64af53fc44c688b704c6b"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3444,7 +3444,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.58.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -3969,7 +3969,7 @@ dependencies = [
 [[package]]
 name = "l7_ebpf_program"
 version = "0.1.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#d25bb6100d82ca22ae54e85fa1b1403aa600a3e8"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#98e05ad8d21c179a66f64af53fc44c688b704c6b"
 
 [[package]]
 name = "lazy_static"
@@ -7383,7 +7383,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -7450,7 +7450,7 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#7595fedc8991651788c902fc3ee775680c96b616"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#5440ceaade246c0eac193e22d618b81ca80626e2"
 dependencies = [
  "anyhow",
  "chrono",
