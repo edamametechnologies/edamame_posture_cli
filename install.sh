@@ -1889,11 +1889,15 @@ write_state_file() {
     if { [ -z "$BINARY_PATH" ] || [ ! -e "$BINARY_PATH" ]; } && command -v edamame_posture >/dev/null 2>&1; then
         BINARY_PATH=$(command -v edamame_posture 2>/dev/null || true)
     fi
-    local state_dir
+    local state_dir state_binary_path
     state_dir=$(dirname "$STATE_FILE")
     mkdir -p "$state_dir" 2>/dev/null || true
+    # The action sources this file, where an unquoted backslash is dropped:
+    # Chocolatey's C:\ProgramData\chocolatey\bin path was read as
+    # C:ProgramDatachocolatey/bin. Windows and Git Bash take forward slashes.
+    state_binary_path=$(printf '%s' "$BINARY_PATH" | tr '\\' '/')
     cat > "$STATE_FILE" <<EOF
-binary_path=${BINARY_PATH}
+binary_path=${state_binary_path}
 install_method=${INSTALL_METHOD:-unknown}
 installed_via_package_manager=${INSTALLED_VIA_PACKAGE_MANAGER:-false}
 binary_already_present=${BINARY_ALREADY_PRESENT}
