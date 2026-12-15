@@ -423,12 +423,30 @@ jobs:
       # Agent CLIs, keys, edamame_cli and the registry are the steps above.
       - name: "FP lab: download the posture build"
         if: inputs.mode == 'fp_lab'
-        uses: actions/download-artifact@v4
-        with:
-          name: posture-binary-${{ matrix.posture_label }}
-          path: posture-artifact
-          run-id: ${{ inputs.posture_build_run_id }}
-          github-token: ${{ github.token }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.posture_build_run_id }}
+          ARTIFACT: posture-binary-${{ matrix.posture_label }}
+        run: |
+          # Another run's artifact comes through the REST API, which the org IP
+          # allow list covers; the Hub allow-list gap (tests.yml,
+          # allow_list_retry) refused the macOS leg three times out of three on
+          # 2026-12-15, after the API check had passed. Retry only on that
+          # refusal, for two minutes at most.
+          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            rm -rf posture-artifact
+            if out=$(gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n "$ARTIFACT" -D posture-artifact 2>&1); then
+              printf '%s\n' "$out"
+              ls -la posture-artifact
+              exit 0
+            fi
+            printf '%s\n' "$out"
+            printf '%s' "$out" | grep -q -E "IP allow list|HTTP 403" || exit 1
+            echo "::warning::GitHub IP allow list refused this runner (attempt $attempt/12), retrying in 10 s"
+            sleep 10
+          done
+          exit 1
 
       - name: "FP lab: restart the daemon on the posture build"
         if: inputs.mode == 'fp_lab'

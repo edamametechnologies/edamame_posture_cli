@@ -1124,5 +1124,20 @@ assert_eq "installed binary: PATH only when the package's location is empty" \
 PATH="$SHADOW_SAVED_PATH"
 hash -r 2>/dev/null || true
 
+# The state file is sourced by the action: a Windows path must survive that
+# (Chocolatey's install dir comes as C:\ProgramData\chocolatey on the runners).
+mkdir -p "$WORK/state/emptybin"
+STATE_SAVED_PATH="$PATH"
+PATH="$WORK/state/emptybin:/usr/bin:/bin"
+hash -r 2>/dev/null || true
+STATE_FILE="$WORK/state/install_state"; STATE_FILE_WRITTEN=""
+BINARY_PATH='C:\ProgramData\chocolatey/bin/edamame_posture.exe'
+INSTALL_METHOD=chocolatey; INSTALLED_VIA_PACKAGE_MANAGER=true; BINARY_ALREADY_PRESENT=false; PLATFORM=windows
+write_state_file
+assert_eq "state file: a Windows binary path survives being sourced" \
+    "$(binary_path=; . "$STATE_FILE"; printf '%s' "$binary_path")" "C:/ProgramData/chocolatey/bin/edamame_posture.exe"
+PATH="$STATE_SAVED_PATH"
+hash -r 2>/dev/null || true
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
