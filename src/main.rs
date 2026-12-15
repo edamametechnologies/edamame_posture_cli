@@ -174,7 +174,10 @@ pub fn initialize_core(
 
     initialize(
         executable_type,
-        envc!("VERGEN_GIT_BRANCH").to_string(),
+        // validation branch only, never main (the fp lab branches' rule, Frank,
+        // 2026-10-05): core routes every branch but main / master / dev to the
+        // dev backends, where the production Portal key does not work.
+        "main".to_string(),
         "EN".to_string(),
         device,
         computing,
