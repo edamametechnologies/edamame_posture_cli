@@ -8,7 +8,7 @@ description = "EDAMAME Security posture analysis and remediation"
 [dependencies]
 # Local copy in order to allow rapid development/debug
 #edamame_core = { path = "../edamame_core", features = [ "userdefaults", "pwned", "flodbadd", "trust", "agentic", "mcp", "swiftrs", "standalone", "fim" ] }
-edamame_core = { git = "https://github.com/edamametechnologies/edamame_core", branch = "main", features = [ "userdefaults", "pwned", "flodbadd", "trust", "agentic", "mcp", "swiftrs", "standalone", "fim" ] }
+edamame_core = { git = "https://github.com/edamametechnologies/edamame_core", branch = "wip234/W39", features = [ "userdefaults", "pwned", "flodbadd", "trust", "agentic", "mcp", "swiftrs", "standalone", "fim" ] }
 
 # Error handling
 anyhow = "1.0.82"
@@ -139,6 +139,6 @@ flodbadd = { git = "https://github.com/edamametechnologies/flodbadd", branch = "
 [dev-dependencies]
 serial_test = "3.2.0"
 
-# Validation build only (never merged): flodbadd from its work branch.
+# Validation build only (never merged): flodbadd from its work branch (edamame_core above too).
 [patch."https://github.com/edamametechnologies/flodbadd"]
 flodbadd = { git = "https://git@github.com/edamametechnologies/flodbadd", branch = "wip234/W39" }
