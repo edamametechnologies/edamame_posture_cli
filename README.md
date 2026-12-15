@@ -2032,8 +2032,7 @@ export EDAMAME_LLM_API_KEY=sk-ant-...
 #### OpenAI
 ```bash
 export EDAMAME_LLM_API_KEY=sk-proj-...
-# Default model for background: gpt-5-mini
-# Cost: ~$0.008 per run = ~$1.85/day with 5min interval
+# Default model for background: gpt-6.1-terra
 ```
 
 #### Amazon Bedrock
@@ -2092,7 +2091,7 @@ The AI Assistant configuration is passed to the background daemon through enviro
 - `EDAMAME_LLM_API_KEY` - Your LLM API key (required for Claude/OpenAI/Bedrock/Mistral, not needed for Ollama)
 - `EDAMAME_LLM_MODEL` - Override default model (optional; required for Bedrock)
   - Default for Claude: `claude-4-5-haiku`
-  - Default for OpenAI: `gpt-5-mini-2025-08-07`
+  - Default for OpenAI: `gpt-6.1-terra`
   - Default for Ollama: `llama4`
   - Bedrock: no default, the models depend on your account and region
   - Default for Mistral: `mistral-medium-latest` (when your key's model list has it)

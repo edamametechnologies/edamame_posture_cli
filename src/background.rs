@@ -1914,7 +1914,9 @@ pub fn background_configure_agentic(provider: String) {
         None => (
             std::env::var("EDAMAME_LLM_MODEL").unwrap_or_else(|_| match provider.as_str() {
                 "claude" => "claude-haiku-4-5-20251001".to_string(),
-                "openai" => "gpt-5-mini-2025-08-07".to_string(),
+                // gpt-5-mini was shut down on 2026-12-11; OpenAI names
+                // gpt-6.1-terra as its replacement.
+                "openai" => "gpt-6.1-terra".to_string(),
                 "ollama" => "llama4".to_string(),
                 _ => String::new(),
             }),
