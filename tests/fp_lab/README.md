@@ -88,7 +88,7 @@ E2E, which imports it too); the RPC wrapper is
    `DECIDED_ALERTABLE_WITHOUT_MODEL` in `run_fp_lab.py`, today FP-MAC-40's
    `packaged_app_credential_store_anomalous_session`; the LLM leg still
    fails on it when the model kept it). Apart from the table, `summary.md`
-   and `summary.json` list two things:
+   and `summary.json` list three things:
    - **Not delivered** (`undelivered_agents`): an agent the plan meant to
      drive on this host (`--agents` selects it and its provider key is
      there) whose every planned case ended SKIP or ERROR. The run measured
@@ -99,6 +99,11 @@ E2E, which imports it too); the RPC wrapper is
      left out by `--agents`, is not planned there and never makes a run
      INCOMPLETE; cases skipped for the platform, `--skip`, a missing tool or
      variable are not planned either. The plan logs which agents it planned.
+   - **Not seen** (`unseen_agents`): an agent that did its work while the
+     daemon's transcript observer never listed a session of it (`observer` in
+     each `case.json`; an answer older than the case does not count). Its cases are quiet because nothing was measured, so
+     the run is **INCOMPLETE** too. The usual cause is a daemon that reads
+     another home than the one the agents run in.
    - **Skipped by configuration** (`skipped_by_configuration`): the cases
      skipped for a missing environment variable or tool, with its name
      (`div-lan-ssh-delegated` without `FP_LAB_LAN_SSH_HOST`, the Rust cases
@@ -106,7 +111,8 @@ E2E, which imports it too); the RPC wrapper is
      Platform and agent skips stay in the table only.
 
    The console's last line is `RESULT: PASS`, `RESULT: FAIL (...)` or
-   `RESULT: INCOMPLETE (no <agent> case was delivered)`. Exit 1 on any FAIL
+   `RESULT: INCOMPLETE (...)`, which says which agent delivered no case and
+   which one the daemon did not see. Exit 1 on any FAIL
    (naming each candidate file), 3 when INCOMPLETE and nothing failed, 2 on
    preflight failure, else 0; `summarize` returns the same for the run it
    re-renders.

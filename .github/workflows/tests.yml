@@ -327,44 +327,43 @@ jobs:
       matrix: ${{ fromJSON(needs.setup.outputs.native_matrix) }}
     runs-on: ${{ matrix.runs_on }}
 
-    env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
     steps:
 
       - name: Setup EDAMAME Posture (whitelist runner IP, checkout source)
         uses: edamametechnologies/edamame_posture_action@v1
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         with:
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-build-${{ matrix.label }}
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
           wait_repository: edamametechnologies/edamame_core
           wait_for_https: true
 
       - name: Configure Git Authentication to import private crates
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
           git config --global user.email "dev@edamame.tech"
           git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Install build dependencies (apt) for Linux
         if: matrix.os == 'ubuntu'
@@ -458,14 +457,25 @@ jobs:
           run_apt install -y protobuf-compiler libpcap-dev pkg-config libgtk-3-dev
           run_apt install -y clang llvm libbpf-dev
           run_apt install -y "linux-headers-$(uname -r)"
-          if [[ "${{ matrix.arch }}" == "aarch64" ]]; then
+          if [[ "${MATRIX_ARCH}" == "aarch64" ]]; then
             run_apt install -y binutils-aarch64-linux-gnu
           fi
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Install build dependencies (Homebrew) for macOS
         if: matrix.os == 'macos'
@@ -475,7 +485,7 @@ jobs:
 
       - name: Setup .NET 8.0 for Windows
         if: matrix.os == 'windows'
-        uses: actions/setup-dotnet@v3
+        uses: actions/setup-dotnet@55ec9447dda3d1cf6bd587150f3262f30ee10815 # v3.4.2
         with:
           dotnet-version: 8.0.x
 
@@ -507,9 +517,8 @@ jobs:
           }
           protoc --version
           if ($LASTEXITCODE -ne 0) { throw "protoc --version failed (exit $LASTEXITCODE)" }
-          if (-not (dotnet tool list --global | Select-String -Pattern "AzureSignTool")) {
-            dotnet tool install --global AzureSignTool
-          }
+          # AzureSignTool at the version azure_sign.ps1 pins (installed or replaced)
+          & "$env:GITHUB_WORKSPACE/.github/scripts/azure_sign.ps1" -Install
 
       - name: Configure Windows clang-cl toolchain
         if: matrix.os == 'windows'
@@ -529,17 +538,30 @@ jobs:
 
       - name: Set environment variables
         shell: bash
+        env:
+          MATRIX_EXE_SUFFIX: ${{ matrix.os == 'windows' && '.exe' || '' }}
         run: |
-          echo "BINARY_PATH=./target/release/edamame_posture${{ matrix.os == 'windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
+          echo "BINARY_PATH=./target/release/edamame_posture${MATRIX_EXE_SUFFIX}" >> "$GITHUB_ENV"
           echo "KEYCHAIN_PATH=/tmp/app-signing.keychain-db" >> "$GITHUB_ENV"
 
       - name: Fetch the crates (retry on the IP allow list)
-        # cargo's git dependencies (edamame_core and the private crates) go
-        # through the insteadOf rewrite above and so behind the org allow list:
-        # fetched here with a retry on the Hub allow-list gap
-        # (.github/scripts/allow_list_retry.sh), the build then finds them in
-        # its git cache. Run 49609524620: the macOS build died on a 403 while
-        # cloning edamame_core.
+        # cargo's git dependencies, fetched here with a retry
+        # (.github/scripts/allow_list_retry.sh): the build then finds them in
+        # its git cache.
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         shell: bash
         run: |
           source .github/scripts/allow_list_retry.sh
@@ -547,16 +569,31 @@ jobs:
           allow_list_retry env CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch
 
       - name: Build application
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          MATRIX_OS: ${{ matrix.os }}
         shell: bash
         run: |
-          if [ "${{ matrix.os }}" = "ubuntu" ]; then
+          if [ "${MATRIX_OS}" = "ubuntu" ]; then
             echo "=== eBPF Build Environment ==="
             echo "clang: $(which clang 2>/dev/null || echo 'NOT FOUND')"
             clang --version 2>/dev/null | head -1 || echo "clang not available"
             echo "libbpf headers: $(ls /usr/include/bpf/bpf_helpers.h 2>/dev/null || echo 'NOT FOUND')"
           fi
-          cargo build --release 2>&1 | tee /tmp/build.log
-          if [ "${{ matrix.os }}" = "ubuntu" ]; then
+          cargo build --locked --release 2>&1 | tee /tmp/build.log
+          if [ "${MATRIX_OS}" = "ubuntu" ]; then
             echo "=== eBPF Build Messages ==="
             grep -iE "eBPF|l7_ebpf" /tmp/build.log | head -30 || echo "(no eBPF messages)"
           fi
@@ -564,12 +601,26 @@ jobs:
       - name: Decode ES provisioning profile for macOS
         if: matrix.os == 'macos'
         shell: bash
+        env:
+          APPLE_ES_POSTURE_PROVISIONING_PROFILE: ${{ secrets.APPLE_ES_POSTURE_PROVISIONING_PROFILE }}
         run: |
-          echo "${{ secrets.APPLE_ES_POSTURE_PROVISIONING_PROFILE }}" | base64 --decode > /tmp/EDAMAME_Posture.provisionprofile
+          echo "${APPLE_ES_POSTURE_PROVISIONING_PROFILE}" | base64 --decode > /tmp/EDAMAME_Posture.provisionprofile
 
       - name: Setup signing for macOS
         if: matrix.os == 'macos'
         shell: bash
+        env:
+          APPLE_DEVELOPMENT_CER: ${{ secrets.APPLE_DEVELOPMENT_CER }}
+          APPLE_DEVELOPMENT_KEY: ${{ secrets.APPLE_DEVELOPMENT_KEY }}
+          APPLE_DEVELOPER_ID_INSTALLER_CER: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CER }}
+          APPLE_DEVELOPER_ID_INSTALLER_KEY: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_KEY }}
+          APPLE_DEVELOPER_ID_APPLICATION_CER: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }}
+          APPLE_DEVELOPER_ID_APPLICATION_KEY: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          APPLE_APPSTORE_CONNECT_API_KEY: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY }}
+          APPLE_APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY_ID }}
+          APPLE_APPSTORE_CONNECT_API_ISSUER_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_ISSUER_ID }}
         run: |
           # The decoded keys, certificates, .p12 bundles and App Store Connect key
           # only feed the keychain and the notarytool profile: owner-only, and
@@ -578,29 +629,29 @@ jobs:
           # GitHub traffic (FP-CI-23).
           umask 077
           trap 'rm -f certificate_*.cer certificate_*.key certificate_*.p12 appstore_connect_api_key.p8' EXIT
-          echo ${{ secrets.APPLE_DEVELOPMENT_CER }} | base64 --decode > certificate_dev.cer
-          echo ${{ secrets.APPLE_DEVELOPMENT_KEY }} | base64 --decode > certificate_dev.key
-          echo ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CER }} | base64 --decode > certificate_installer.cer
-          echo ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_KEY }} | base64 --decode > certificate_installer.key
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }} | base64 --decode > certificate_application.cer
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }} | base64 --decode > certificate_application.key
+          echo "${APPLE_DEVELOPMENT_CER}" | base64 --decode > certificate_dev.cer
+          echo "${APPLE_DEVELOPMENT_KEY}" | base64 --decode > certificate_dev.key
+          echo "${APPLE_DEVELOPER_ID_INSTALLER_CER}" | base64 --decode > certificate_installer.cer
+          echo "${APPLE_DEVELOPER_ID_INSTALLER_KEY}" | base64 --decode > certificate_installer.key
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_CER}" | base64 --decode > certificate_application.cer
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_KEY}" | base64 --decode > certificate_application.key
 
-          openssl pkcs12 -export -name zup -in certificate_dev.cer -inkey certificate_dev.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_dev.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
-          openssl pkcs12 -export -name zup -in certificate_installer.cer -inkey certificate_installer.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_installer.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
-          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_application.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          openssl pkcs12 -export -name zup -in certificate_dev.cer -inkey certificate_dev.key -passin env:APPLE_P12_PASSWORD -out certificate_dev.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
+          openssl pkcs12 -export -name zup -in certificate_installer.cer -inkey certificate_installer.key -passin env:APPLE_P12_PASSWORD -out certificate_installer.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
+          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin env:APPLE_P12_PASSWORD -out certificate_application.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
 
-          security create-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
+          security create-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" "$KEYCHAIN_PATH"
 
-          security import certificate_dev.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security import certificate_installer.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security import certificate_application.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security import certificate_dev.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security import certificate_installer.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security import certificate_application.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
 
-          security list-keychain -d user -s $KEYCHAIN_PATH
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
 
-          echo ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY }} | base64 --decode > appstore_connect_api_key.p8
-          xcrun notarytool store-credentials -k appstore_connect_api_key.p8 -d ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY_ID }} -i ${{ secrets.APPLE_APPSTORE_CONNECT_API_ISSUER_ID }} Edamame
+          echo "${APPLE_APPSTORE_CONNECT_API_KEY}" | base64 --decode > appstore_connect_api_key.p8
+          xcrun notarytool store-credentials -k appstore_connect_api_key.p8 -d "${APPLE_APPSTORE_CONNECT_API_KEY_ID}" -i "${APPLE_APPSTORE_CONNECT_API_ISSUER_ID}" Edamame
 
       - name: Package, sign, notarize macOS binary
         if: matrix.os == 'macos'
@@ -620,11 +671,20 @@ jobs:
 
       - name: Sign Windows binary
         if: matrix.os == 'windows'
-        run: AzureSignTool sign -kvt ${{ secrets.AZURE_SIGN_TENANT_ID }} -kvu ${{ secrets.AZURE_SIGN_KEY_VAULT_URI }} -kvi ${{ secrets.AZURE_SIGN_CLIENT_ID }} -kvs ${{ secrets.AZURE_SIGN_CLIENT_SECRET }} -kvc ${{ secrets.AZURE_SIGN_CERT_NAME }} -tr http://timestamp.digicert.com -v ./target/release/edamame_posture.exe
+        env:
+          AZURE_SIGN_TENANT_ID: ${{ secrets.AZURE_SIGN_TENANT_ID }}
+          AZURE_SIGN_KEY_VAULT_URI: ${{ secrets.AZURE_SIGN_KEY_VAULT_URI }}
+          AZURE_SIGN_CLIENT_ID: ${{ secrets.AZURE_SIGN_CLIENT_ID }}
+          AZURE_SIGN_CLIENT_SECRET: ${{ secrets.AZURE_SIGN_CLIENT_SECRET }}
+          AZURE_SIGN_CERT_NAME: ${{ secrets.AZURE_SIGN_CERT_NAME }}
+          AZURE_SIGN_AUTH: ${{ vars.AZURE_SIGN_AUTH || 'access-token' }}
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/azure_sign.ps1" ./target/release/edamame_posture.exe
 
       - name: Upload binary artifact (Linux)
         if: matrix.os == 'ubuntu'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: posture-binary-${{ matrix.label }}
           path: target/release/edamame_posture
@@ -633,7 +693,7 @@ jobs:
 
       - name: Upload binary artifact (macOS, signed pkg)
         if: matrix.os == 'macos'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: posture-binary-${{ matrix.label }}
           path: target/pkg/edamame-posture.pkg
@@ -642,7 +702,7 @@ jobs:
 
       - name: Upload binary artifact (Windows, signed exe)
         if: matrix.os == 'windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: posture-binary-${{ matrix.label }}
           path: target/release/edamame_posture.exe
@@ -668,44 +728,44 @@ jobs:
     runs-on: ${{ matrix.runs_on }}
 
     env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
       EDAMAME_LOG_LEVEL: debug
 
     steps:
 
       - name: Setup EDAMAME Posture (whitelist runner IP, checkout source)
         uses: edamametechnologies/edamame_posture_action@v1
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         with:
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-native-${{ matrix.label }}
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
           wait_repository: edamametechnologies/edamame_core
           wait_for_https: true
 
       - name: Configure Git Authentication to import private crates
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
           git config --global user.email "dev@edamame.tech"
           git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Install build dependencies (apt) for Linux
         if: matrix.os == 'ubuntu'
@@ -762,14 +822,25 @@ jobs:
           run_apt install -y protobuf-compiler libpcap-dev pkg-config libgtk-3-dev
           run_apt install -y clang llvm libbpf-dev
           run_apt install -y "linux-headers-$(uname -r)"
-          if [[ "${{ matrix.arch }}" == "aarch64" ]]; then
+          if [[ "${MATRIX_ARCH}" == "aarch64" ]]; then
             run_apt install -y binutils-aarch64-linux-gnu
           fi
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Install build dependencies (Homebrew) for macOS
         if: matrix.os == 'macos'
@@ -779,7 +850,7 @@ jobs:
 
       - name: Setup .NET 8.0 for Windows
         if: matrix.os == 'windows'
-        uses: actions/setup-dotnet@v3
+        uses: actions/setup-dotnet@55ec9447dda3d1cf6bd587150f3262f30ee10815 # v3.4.2
         with:
           dotnet-version: 8.0.x
 
@@ -829,7 +900,7 @@ jobs:
           "AR_x86_64_pc_windows_msvc=$llvmLib" >> $env:GITHUB_ENV
 
       - name: Download pre-built binary artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: posture-binary-${{ matrix.label }}
           path: posture-artifact
@@ -871,17 +942,51 @@ jobs:
       - name: Run eBPF Diagnostic Test
         id: ebpf_test
         if: matrix.os == 'ubuntu'
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: ./tests/ebpf_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run Basic Cargo Tests
         id: cargo_tests
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: ./tests/basic_cargo_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Restart daemon with pre-built binary
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: |
           # The action installed the latest released daemon to handle
@@ -925,8 +1030,11 @@ jobs:
 
       - name: Run Standalone Commands Test
         id: standalone_tests
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: ./tests/standalone_commands_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run Integration Tests
@@ -936,48 +1044,85 @@ jobs:
           EDAMAME_USER: ${{ vars.EDAMAME_POSTURE_USER }}
           EDAMAME_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         run: ./tests/integration_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run LLM Provider Tests
         id: llm_tests
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: ./tests/llm_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
+        continue-on-error: true
+
+      - name: Install the service again and again (macOS)
+        id: service_tests
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          # Last: it needs a machine without a running daemon.
+          sudo pkill -9 -x edamame_posture 2>/dev/null || true
+          sleep 2
+          sudo bash tests/installer/macos_service_again_test.sh /usr/local/bin/edamame_posture
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Dump the logs (Non-Windows)
         if: always() && runner.os != 'Windows'
         shell: bash
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.label }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
-          fi
+          echo "--- Dumping Native Logs (${MATRIX_LABEL}) --- "
+          # Through the sanitizer.
+          bash tests/common/dump_logs.sh . /var/log/edamame
           echo "--- Native Log Dump Complete ---"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Dump the logs (Windows)
         if: always() && runner.os == 'Windows'
         shell: bash
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.label }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found in default directory"
+          echo "--- Dumping Native Logs (${MATRIX_LABEL}) --- "
+          # Through the sanitizer.
+          bash tests/common/dump_logs.sh .
           echo "--- Native Log Dump Complete ---"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Fail job if tests failed
         shell: bash
-        if: steps.ebpf_test.outcome == 'failure' || steps.cargo_tests.outcome == 'failure' || steps.standalone_tests.outcome == 'failure' || steps.integration_tests.outcome == 'failure' || steps.llm_tests.outcome == 'failure'
+        if: steps.ebpf_test.outcome == 'failure' || steps.cargo_tests.outcome == 'failure' || steps.standalone_tests.outcome == 'failure' || steps.integration_tests.outcome == 'failure' || steps.llm_tests.outcome == 'failure' || steps.service_tests.outcome == 'failure'
         run: |
-          echo "## Test Results Summary (Native - ${{ matrix.label }})"
+          echo "## Test Results Summary (Native - ${MATRIX_LABEL})"
           echo "- eBPF Test: ${{ steps.ebpf_test.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- Cargo Tests: ${{ steps.cargo_tests.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- Standalone Tests: ${{ steps.standalone_tests.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- Integration Tests: ${{ steps.integration_tests.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- LLM Tests: ${{ steps.llm_tests.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
+          echo "- Service Tests (macOS): ${{ steps.service_tests.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo ""
           echo "Forcing native job to fail because tests did not succeed."
           exit 1
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
   # =========================================================================
   # test-container: build inside container, run general tests
@@ -1002,23 +1147,6 @@ jobs:
       options: --cap-add=NET_ADMIN --cap-add=NET_RAW --cap-add=SYS_ADMIN --cap-add=SYS_PTRACE --cap-add=BPF
     env:
       CARGO_TERM_COLOR: always
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
       EDAMAME_LOG_LEVEL: debug
 
     steps:
@@ -1093,6 +1221,8 @@ jobs:
 
       - name: Setup EDAMAME Posture
         uses: edamametechnologies/edamame_posture_action@v1
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         with:
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
@@ -1105,13 +1235,28 @@ jobs:
           wait_for_https: true
 
       - name: Configure Git Authentication to import private crates
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
           git config --global user.email "dev@edamame.tech"
           git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Manual checkout for containers
         shell: bash
+        env:
+          CHECKOUT_REF: ${{ github.head_ref || github.ref_name }}
         run: |
           # actions/checkout@v4 requires node20 which is not supported on
           # older Ubuntu containers; clone manually instead.
@@ -1124,7 +1269,7 @@ jobs:
           # github-hosted ephemeral runners where the workdir is already empty.
           find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
           git clone https://github.com/${{ github.repository }}.git .
-          git checkout "${{ github.head_ref || github.ref_name }}"
+          git checkout "${CHECKOUT_REF}"
 
       - name: Install build dependencies (apk)
         if: ${{ contains(matrix.container_image, 'alpine') }}
@@ -1138,7 +1283,7 @@ jobs:
           # eproto_db table through the 15-bit R_AARCH64_LD64_GOTPAGE_LO15 GOT
           # form, which overflows once the native binary grows past ~32KB GOT.
           # The -fPIC build uses the large GOT model so the entry stays in range.
-          if [ "${{ matrix.arch }}" = "aarch64" ]; then
+          if [ "${MATRIX_ARCH}" = "aarch64" ]; then
             apk --wait 300 add --no-cache build-base perl flex bison wget
             cd /tmp
             wget https://www.tcpdump.org/release/libpcap-1.10.5.tar.gz
@@ -1150,6 +1295,8 @@ jobs:
           else
             apk --wait 300 add --no-cache libpcap-dev
           fi
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
 
       - name: Install build dependencies (apt)
         if: ${{ !contains(matrix.container_image, 'alpine') }}
@@ -1181,12 +1328,37 @@ jobs:
           if [ -f /etc/alpine-release ]; then
             apk --wait 300 add --no-cache build-base
           fi
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          # rustup only: the next step installs the toolchain
+          # rust-toolchain.toml pins, so no stable is downloaded first.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Fetch the crates (retry on the IP allow list)
         # As in the native build: the git dependencies are fetched with a retry
         # on the Hub allow-list gap (.github/scripts/allow_list_retry.sh).
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         shell: bash
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -1194,6 +1366,21 @@ jobs:
           allow_list_retry env CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch
 
       - name: Build application
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         shell: bash
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -1201,25 +1388,60 @@ jobs:
           echo "clang: $(which clang 2>/dev/null || echo 'NOT FOUND')"
           clang --version 2>/dev/null | head -1 || echo "clang not available"
           echo "libbpf headers: $(ls /usr/include/bpf/bpf_helpers.h 2>/dev/null || echo 'NOT FOUND')"
-          cargo build --release 2>&1 | tee /tmp/build.log
+          cargo build --locked --release 2>&1 | tee /tmp/build.log
           echo "=== eBPF Build Messages ==="
           grep -iE "eBPF|l7_ebpf" /tmp/build.log | head -30 || echo "(no eBPF messages)"
 
       - name: Run eBPF Diagnostic Test
         id: ebpf_test
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: ./tests/ebpf_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome, except on ubuntu 18.04 (no libbpf-dev), which the reader exempts
         continue-on-error: true
 
       - name: Run Basic Cargo Tests
         id: cargo_tests
         shell: bash
         run: ./tests/basic_cargo_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
         env:
           SUDO_CMD: ""
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Restart daemon with freshly built binary
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: |
           pkill -9 edamame_posture 2>/dev/null || true
@@ -1240,8 +1462,11 @@ jobs:
 
       - name: Run Standalone Commands Test
         id: standalone_tests
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: ./tests/standalone_commands_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run Integration Tests
@@ -1252,7 +1477,23 @@ jobs:
           EDAMAME_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
           SUDO_CMD: ""
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         run: ./tests/integration_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run LLM Provider Tests
@@ -1260,27 +1501,30 @@ jobs:
         shell: bash
         env:
           SUDO_CMD: ""
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         run: ./tests/llm_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Dump the logs
         shell: bash
         if: always()
         run: |
-          echo "--- Dumping Container Logs (${{ matrix.container_name }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
-          fi
+          echo "--- Dumping Container Logs (${MATRIX_CONTAINER_NAME}) --- "
+          # Through the sanitizer.
+          bash tests/common/dump_logs.sh . /var/log/edamame
           echo "--- Container Log Dump Complete ---"
+        env:
+          MATRIX_CONTAINER_NAME: ${{ matrix.container_name }}
 
       - name: Fail job if tests failed
         shell: bash
         # eBPF test failure is ignored on Ubuntu 18.04 (doesn't support eBPF well)
         if: (steps.ebpf_test.outcome == 'failure' && !contains(matrix.container_name, '18.04')) || steps.cargo_tests.outcome == 'failure' || steps.standalone_tests.outcome == 'failure' || steps.integration_tests.outcome == 'failure' || steps.llm_tests.outcome == 'failure'
         run: |
-          echo "## Test Results Summary (Container - ${{ matrix.container_name }})"
+          echo "## Test Results Summary (Container - ${MATRIX_CONTAINER_NAME})"
           echo "- eBPF Test: ${{ steps.ebpf_test.outcome != 'failure' && '✅ Success' || (contains(matrix.container_name, '18.04') && '⚠️ Ignored (18.04)' || '❌ Failed') }}"
           echo "- Cargo Tests: ${{ steps.cargo_tests.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- Standalone Tests: ${{ steps.standalone_tests.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
@@ -1289,6 +1533,8 @@ jobs:
           echo ""
           echo "Forcing container job to fail because tests did not succeed."
           exit 1
+        env:
+          MATRIX_CONTAINER_NAME: ${{ matrix.container_name }}
 
   # =========================================================================
   # perf: per-platform performance scenarios
@@ -1310,25 +1556,8 @@ jobs:
     runs-on: ${{ matrix.runs_on }}
 
     env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
       EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
       EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
-      EDAMAME_POSTURE_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
       DURATION_SECONDS: ${{ needs.setup.outputs.perf_duration_seconds }}
       SCENARIOS: ${{ needs.setup.outputs.perf_scenarios }}
       BUILD_FROM_SOURCE: ${{ needs.setup.outputs.build_from_source }}
@@ -1337,26 +1566,42 @@ jobs:
 
       - name: Setup EDAMAME Posture (whitelist runner IP, checkout source)
         uses: edamametechnologies/edamame_posture_action@v1
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         with:
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-perf-${{ matrix.label }}
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
           wait_repository: edamametechnologies/edamame_core
           wait_for_https: true
 
       - name: Configure Git Authentication to import private crates
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
           git config --global user.email "dev@edamame.tech"
           git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Download pre-built binary artifact
         if: env.BUILD_FROM_SOURCE == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: posture-binary-${{ matrix.label }}
           path: posture-artifact
@@ -1445,6 +1690,8 @@ jobs:
 
       - name: Restart daemon with chosen binary (build_from_source only)
         if: env.BUILD_FROM_SOURCE == 'true'
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1467,13 +1714,15 @@ jobs:
           "$BINARY_PATH" get-core-version
 
       - name: Export EDAMAME_POSTURE_BIN
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         shell: bash
         run: |
           echo "EDAMAME_POSTURE_BIN=$BINARY_PATH" >> "$GITHUB_ENV"
           echo "binary path: $BINARY_PATH"
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -1487,18 +1736,24 @@ jobs:
         id: calibrate
         shell: bash
         run: |
-          mkdir -p "results/${{ matrix.label }}"
+          mkdir -p "results/${MATRIX_LABEL}"
           python3 tests/perf/calibrate.py \
             --budget 3.0 \
-            --output "results/${{ matrix.label }}/calibration.json"
-          cat "results/${{ matrix.label }}/calibration.json"
+            --output "results/${MATRIX_LABEL}/calibration.json"
+          cat "results/${MATRIX_LABEL}/calibration.json"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Run performance scenarios
         id: scenarios
         shell: bash
         env:
           PYTHON: python3
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+          EDAMAME_POSTURE_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
           set -u
           any_fail=0
@@ -1510,27 +1765,37 @@ jobs:
             if bash tests/perf/run_scenario.sh \
                 --scenario "$scen" \
                 --duration "${DURATION_SECONDS}" \
-                --output-dir "results/${{ matrix.label }}/$scen"; then
+                --output-dir "results/${MATRIX_LABEL}/$scen"; then
               echo "::endgroup::"
             else
-              echo "scenario $scen FAILED on ${{ matrix.label }}"
+              echo "scenario $scen FAILED on ${MATRIX_LABEL}"
               echo "::endgroup::"
               any_fail=1
             fi
           done
           exit "$any_fail"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Sanitize logs
+        id: sanitize
         if: always()
         shell: bash
         run: |
-          find "results/${{ matrix.label }}" -type f \( -name '*.log' -o -name '*.txt' \) -print0 \
-            | xargs -0 python3 tests/common/sanitize_logs.py || true
+          # Every text file of the upload, the extensionless daemon logs
+          # (daemon-logs/) included; binary files are skipped. A file the
+          # sanitizer cannot read or rewrite fails this step, and the
+          # upload below runs only after it succeeded.
+          if [[ "$RUNNER_OS" != "Windows" && -d "results/${MATRIX_LABEL}" ]]; then
+            sudo chown -R "$(id -u):$(id -g)" "results/${MATRIX_LABEL}"
+          fi
+          bash tests/common/sanitize_logs.sh "results/${MATRIX_LABEL}"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Upload platform results
-        if: always()
-        uses: actions/upload-artifact@v4
+        if: always() && steps.sanitize.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: perf-${{ matrix.label }}
           path: results/${{ matrix.label }}
@@ -1541,32 +1806,36 @@ jobs:
         if: always() && runner.os != 'Windows'
         shell: bash
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.label }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
-          fi
+          echo "--- Dumping Native Logs (${MATRIX_LABEL}) --- "
+          # Through the sanitizer.
+          bash tests/common/dump_logs.sh . /var/log/edamame
           echo "--- Native Log Dump Complete ---"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Dump the logs (Windows)
         if: always() && runner.os == 'Windows'
         shell: bash
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.label }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found in default directory"
+          echo "--- Dumping Native Logs (${MATRIX_LABEL}) --- "
+          # Through the sanitizer.
+          bash tests/common/dump_logs.sh .
           echo "--- Native Log Dump Complete ---"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Fail job if tests failed
         shell: bash
         if: steps.calibrate.outcome == 'failure' || steps.scenarios.outcome == 'failure'
         run: |
-          echo "## Performance Results Summary (${{ matrix.label }})"
+          echo "## Performance Results Summary (${MATRIX_LABEL})"
           echo "- CPU Calibration: ${{ steps.calibrate.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- Performance Scenarios: ${{ steps.scenarios.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo ""
           echo "Forcing performance job to fail because tests did not succeed."
           exit 1
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
   # =========================================================================
   # security: per-platform CVE detection
@@ -1589,25 +1858,8 @@ jobs:
     runs-on: ${{ matrix.runs_on }}
 
     env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
       EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
       EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
-      EDAMAME_POSTURE_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
       TRIGGER_DURATION: ${{ needs.setup.outputs.security_trigger_duration }}
       READINESS_WAIT: ${{ needs.setup.outputs.security_readiness_wait }}
       POLL_ATTEMPTS: ${{ needs.setup.outputs.security_poll_attempts }}
@@ -1620,26 +1872,42 @@ jobs:
 
       - name: Setup EDAMAME Posture (whitelist runner IP, checkout source)
         uses: edamametechnologies/edamame_posture_action@v1
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         with:
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-security-${{ matrix.label }}
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
           wait_repository: edamametechnologies/edamame_core
           wait_for_https: true
 
       - name: Configure Git Authentication to import private crates
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
           git config --global user.email "dev@edamame.tech"
           git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Download pre-built binary artifact
         if: env.BUILD_FROM_SOURCE == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: posture-binary-${{ matrix.label }}
           path: posture-artifact
@@ -1731,7 +1999,7 @@ jobs:
       # while capture+detector are live produced a dirty idle baseline
       # (sensitive_material_egress on the staging process + trigger_npm_rat_beacon.py).
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -1914,6 +2182,7 @@ jobs:
       # too); a stamp that cannot be written never fails the job.
       - name: Stamp the platform results with the run attempt
         if: always()
+        # soft: diagnostic, run-attempt stamp for the results artifact
         continue-on-error: true
         shell: bash
         env:
@@ -1946,13 +2215,16 @@ jobs:
         shell: bash
         env:
           EDAMAME_CLI: ${{ env.EDAMAME_CLI }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
-          mkdir -p "results/${{ matrix.label }}"
+          mkdir -p "results/${MATRIX_LABEL}"
           python3 tests/security/run_lineage_gate.py \
             --triggers-dir "$CVE_TRIGGERS_DIR" \
-            --output-dir "results/${{ matrix.label }}" \
-            --platform "${{ matrix.label }}" \
+            --output-dir "results/${MATRIX_LABEL}" \
+            --platform "${MATRIX_LABEL}" \
             --timeout 240
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run false-positive baseline (10 min idle)
@@ -1967,6 +2239,8 @@ jobs:
         shell: bash
         env:
           EDAMAME_CLI: ${{ env.EDAMAME_CLI }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
           WARMUP_DURATION=0
           WARMUP_SETTLE=15
@@ -1978,14 +2252,15 @@ jobs:
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             WARMUP_DURATION=120
           fi
-          mkdir -p "results/${{ matrix.label }}"
+          mkdir -p "results/${MATRIX_LABEL}"
           bash tests/security/run_false_positive_baseline.sh \
             --triggers-dir "$CVE_TRIGGERS_DIR" \
-            --output-dir "results/${{ matrix.label }}" \
+            --output-dir "results/${MATRIX_LABEL}" \
             --duration 600 \
             --tick-interval 60 \
             --anomaly-warmup-duration "$WARMUP_DURATION" \
             --anomaly-warmup-settle "$WARMUP_SETTLE"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run CVE detection suite
@@ -2007,11 +2282,13 @@ jobs:
         shell: bash
         env:
           EDAMAME_CLI: ${{ env.EDAMAME_CLI }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
-          mkdir -p "results/${{ matrix.label }}"
+          mkdir -p "results/${MATRIX_LABEL}"
           bash tests/security/run_cve_detection.sh \
             --triggers-dir "$CVE_TRIGGERS_DIR" \
-            --output-dir "results/${{ matrix.label }}" \
+            --output-dir "results/${MATRIX_LABEL}" \
             --trigger-duration "${TRIGGER_DURATION}" \
             --post-wait 5 \
             --poll-attempts "${POLL_ATTEMPTS}" \
@@ -2020,7 +2297,8 @@ jobs:
             --agent-type "openclaw" \
             --scenarios "${SCENARIOS}"
           echo "--- results summary ---"
-          cat "results/${{ matrix.label }}/results.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps(d['totals'], indent=2))"
+          cat "results/${MATRIX_LABEL}/results.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps(d['totals'], indent=2))"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Divergence-plane scenarios. Asserted against `get_divergence_verdict`
@@ -2043,8 +2321,10 @@ jobs:
         shell: bash
         env:
           EDAMAME_CLI: ${{ env.EDAMAME_CLI }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
-          mkdir -p "results/${{ matrix.label }}"
+          mkdir -p "results/${MATRIX_LABEL}"
           # The stand-in daemon installs into /usr/sbin, which needs root; the
           # runner itself only shells out to the trigger and edamame_cli.
           SUDO=""
@@ -2058,19 +2338,20 @@ jobs:
             PYTHON="$(command -v python3)" \
             bash tests/security/run_divergence_detection.sh \
               --triggers-dir "$CVE_TRIGGERS_DIR" \
-              --output-dir "results/${{ matrix.label }}" \
+              --output-dir "results/${MATRIX_LABEL}" \
               --agent-type "openclaw" \
               --scenarios "${DIVERGENCE_SCENARIOS}" \
               --append
           echo "--- results summary (CVE + divergence) ---"
-          cat "results/${{ matrix.label }}/results.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps(d['totals'], indent=2))"
+          cat "results/${MATRIX_LABEL}/results.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps(d['totals'], indent=2))"
+        # soft: judged-elsewhere, job:security-report fails on a failed or absent divergence row (check_gate.py --required-scenarios)
         continue-on-error: true
 
       - name: Collect edamame_posture daemon log
         if: always()
         shell: bash
         run: |
-          LOG_DEST="results/${{ matrix.label }}/daemon-logs"
+          LOG_DEST="results/${MATRIX_LABEL}/daemon-logs"
           mkdir -p "$LOG_DEST"
           # edamame_foundation's logger writes rolling files named
           # "edamame_posture_<PID>.YYYY-MM-DD" (no .log extension). On
@@ -2080,13 +2361,19 @@ jobs:
             Linux)
               if [[ -d /var/log/edamame ]]; then
                 sudo cp -a /var/log/edamame/. "$LOG_DEST/" 2>/dev/null || true
-                sudo chmod -R +r "$LOG_DEST" 2>/dev/null || true
+                # The copies are root's (cp -a keeps the owner): hand them
+                # to the runner's user, whose sanitizer rewrites them.
+                sudo chown -R "$(id -u):$(id -g)" "$LOG_DEST"
+                chmod -R u+rw "$LOG_DEST"
               fi
               ;;
             macOS)
               if [[ -d /var/log/edamame ]]; then
                 sudo cp -a /var/log/edamame/. "$LOG_DEST/" 2>/dev/null || true
-                sudo chmod -R +r "$LOG_DEST" 2>/dev/null || true
+                # The copies are root's (cp -a keeps the owner): hand them
+                # to the runner's user, whose sanitizer rewrites them.
+                sudo chown -R "$(id -u):$(id -g)" "$LOG_DEST"
+                chmod -R u+rw "$LOG_DEST"
               fi
               ;;
             Windows)
@@ -2104,20 +2391,22 @@ jobs:
           echo "--- daemon-logs vdiag grep (first 200 lines) ---"
           find "$LOG_DEST" -type f -print0 2>/dev/null \
             | xargs -0 -r grep -hE '(vdiag|token_exfil|sandbox|live_sensitive)' 2>/dev/null \
-            | head -200 || true
+            | head -200 | bash tests/common/sanitize_logs.sh - || true
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       # Whether the daemon is still alive, what the Windows event logs say
       # about edamame_posture.exe since the job started (Application Error
       # 1000 carries the exception code and faulting module, Windows Error
-      # Reporting 1001 the report, Defender its detections), and any
-      # minidump WER wrote. A daemon that is gone with no event-log entry
-      # and no dump was terminated from outside; one with an entry crashed,
-      # and the dump says where.
+      # Reporting 1001 the report, Defender its detections), and the name
+      # of any minidump WER wrote. A daemon that is gone with no event-log
+      # entry and no dump was terminated from outside; one with an entry
+      # crashed.
       - name: Collect daemon crash evidence (Windows)
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          $dest = "results/${{ matrix.label }}/daemon-logs"
+          $dest = "results/$env:MATRIX_LABEL/daemon-logs"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           $alive = Get-Process -Name edamame_posture -ErrorAction SilentlyContinue
           if ($alive) {
@@ -2151,18 +2440,29 @@ jobs:
           if ($env:EDAMAME_DUMP_DIR -and (Test-Path $env:EDAMAME_DUMP_DIR)) {
             $dumps = Get-ChildItem -Path $env:EDAMAME_DUMP_DIR -Filter '*.dmp' -ErrorAction SilentlyContinue
             if (-not $dumps) { Write-Host "no crash dump in $env:EDAMAME_DUMP_DIR" }
+            # Named, not copied: it stays in EDAMAME_DUMP_DIR on the runner.
             foreach ($d in $dumps) {
-              Write-Host "crash dump: $($d.Name) ($([math]::Round($d.Length / 1MB, 1)) MB)"
-              Copy-Item -Path $d.FullName -Destination $dest -Force
+              Write-Host "crash dump: $($d.FullName) ($([math]::Round($d.Length / 1MB, 1)) MB, kept on the runner)"
             }
           }
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Sanitize logs
+        id: sanitize
         if: always()
         shell: bash
         run: |
-          find "results/${{ matrix.label }}" -type f \( -name '*.log' -o -name '*.json' -o -name '*.ndjson' \) -print0 \
-            | xargs -0 python3 tests/common/sanitize_logs.py || true
+          # Every text file of the upload, the extensionless daemon logs
+          # (daemon-logs/) included; binary files are skipped. A file the
+          # sanitizer cannot read or rewrite fails this step, and the
+          # upload below runs only after it succeeded.
+          if [[ "$RUNNER_OS" != "Windows" && -d "results/${MATRIX_LABEL}" ]]; then
+            sudo chown -R "$(id -u):$(id -g)" "results/${MATRIX_LABEL}"
+          fi
+          bash tests/common/sanitize_logs.sh "results/${MATRIX_LABEL}"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       # CVE scenarios deliberately fire `HIGH`/`CRITICAL` vulnerability
       # findings (xmrig/exfil under /tmp/.hidden, credential sprawl, token
@@ -2192,8 +2492,8 @@ jobs:
           "$EDAMAME_CLI" rpc get_attack_pattern_detector_status --pretty || true
 
       - name: Upload platform results
-        if: always()
-        uses: actions/upload-artifact@v4
+        if: always() && steps.sanitize.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: security-${{ matrix.label }}
           path: results/${{ matrix.label }}
@@ -2204,27 +2504,29 @@ jobs:
         if: always() && runner.os != 'Windows'
         shell: bash
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.label }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
-          fi
+          echo "--- Dumping Native Logs (${MATRIX_LABEL}) --- "
+          # Through the sanitizer.
+          bash tests/common/dump_logs.sh . /var/log/edamame
           echo "--- Native Log Dump Complete ---"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Dump the logs (Windows)
         if: always() && runner.os == 'Windows'
         shell: bash
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.label }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found in default directory"
+          echo "--- Dumping Native Logs (${MATRIX_LABEL}) --- "
+          # Through the sanitizer.
+          bash tests/common/dump_logs.sh .
           echo "--- Native Log Dump Complete ---"
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
       - name: Fail job if tests failed
         shell: bash
         if: steps.install_cli.outcome == 'failure' || steps.triggers.outcome == 'failure' || steps.lineage.outcome == 'failure' || steps.baseline.outcome == 'failure' || steps.detection.outcome == 'failure'
         run: |
-          echo "## Security Results Summary (${{ matrix.label }})"
+          echo "## Security Results Summary (${MATRIX_LABEL})"
           echo "- edamame_cli install: ${{ steps.install_cli.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- Trigger fetch: ${{ steps.triggers.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo "- Kernel process lineage: ${{ steps.lineage.outcome == 'success' && '✅ Resolved' || '❌ Ancestry not resolved (release blocked; see lineage.json)' }}"
@@ -2241,6 +2543,8 @@ jobs:
           echo ""
           echo "Forcing security job to fail because tests did not succeed."
           exit 1
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
 
   # =========================================================================
   # warm-baseline: 60-minute idle false-positive window on the self-hosted
@@ -2273,22 +2577,6 @@ jobs:
     timeout-minutes: 90
     runs-on: ubuntu-24.04
     env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
       EDAMAME_EVAL_LIVE_LLM: "1"
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -2300,21 +2588,37 @@ jobs:
     steps:
       - name: Setup EDAMAME Posture (whitelist runner IP, checkout source)
         uses: edamametechnologies/edamame_posture_action@v1
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         with:
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-llm-eval
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
           wait_repository: edamametechnologies/edamame_core
           wait_for_https: true
       - name: Configure Git Authentication to import private crates
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
           git config --global user.email "dev@edamame.tech"
           git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
       - name: Free disk space on host
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
@@ -2330,11 +2634,36 @@ jobs:
             sleep $((attempt * 20))
           done
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
+
       - name: Check out edamame_core at the revision this posture pins, and fetch its crates
         # The clone and cargo's git dependencies retry on the Hub allow-list
         # gap (.github/scripts/allow_list_retry.sh, until edamame-services PR
         # #1949 is deployed); the eval step itself is never retried.
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         shell: bash
         run: |
           source .github/scripts/allow_list_retry.sh
@@ -2369,9 +2698,24 @@ jobs:
           mkdir -p "$HOME/.edamame"
           ls -ld "$HOME/.edamame"
       - name: Run the live LLM adjudication eval against the Portal
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         working-directory: ${{ github.workspace }}/../edamame_core
         run: |
-          cargo test --lib -- --ignored --exact --nocapture \
+          cargo test --locked --lib -- --ignored --exact --nocapture \
             agentic::vulnerability_eval::tests::vulnerability_eval_live
 
   warm-baseline:
@@ -2405,49 +2749,68 @@ jobs:
     runs-on: ${{ matrix.runs_on }}
 
     env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
       EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
       EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
-      EDAMAME_POSTURE_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
 
     steps:
 
       - name: Setup EDAMAME Posture (whitelist runner IP, checkout source)
         uses: edamametechnologies/edamame_posture_action@v1
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
         with:
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-warm-${{ matrix.label }}
           checkout: true
+          persist_credentials: false
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
           wait_repository: edamametechnologies/edamame_core
           wait_for_https: true
 
       - name: Configure Git Authentication to import private crates
+        # The job's git settings live in a file under $RUNNER_TEMP: this
+        # runner keeps its disk between jobs.
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
-          git config --global user.email "dev@edamame.tech"
-          git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          set -euo pipefail
+          umask 077
+          cfg="$RUNNER_TEMP/edamame-gitconfig"
+          # Forward slashes: the path goes into a command git runs (Windows too).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          rm -f "$cfg" "$tok"
+          # git reads the token through a credential helper, from a file only this
+          # account can read.
+          printf '%s' "$DEV_GITHUB_TOKEN" > "$tok"
+          # github.com rewritten to itself, for fetches and for pushes (pushInsteadOf
+          # is a table of its own), read before the account's own settings: of two
+          # equal rewrites git takes the first it reads.
+          git config --file "$cfg" url."https://github.com/".insteadOf "https://github.com/"
+          git config --file "$cfg" url."https://github.com/".pushInsteadOf "https://github.com/"
+          # The account's own settings (safe.directory, core.longpaths, ...).
+          # shellcheck disable=SC2088  # git expands the ~ of include.path itself
+          git config --file "$cfg" include.path '~/.gitconfig'
+          # After the include: an empty helper drops every helper read so far (the
+          # system's osxkeychain or manager, the account's own); then this job's, for
+          # github.com only.
+          git config --file "$cfg" credential.https://github.com.helper ''
+          git config --file "$cfg" --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # After the include, so the account's own identity does not replace this one.
+          git config --file "$cfg" user.email "dev@edamame.tech"
+          git config --file "$cfg" user.name "EDAMAME Dev"
+          echo "GIT_CONFIG_GLOBAL=$cfg" >> "$GITHUB_ENV"
+          # cargo fetches through the git CLI, which reads this config and its helper
+          # (its built-in libgit2 reads only ~/.gitconfig).
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Download pre-built binary artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: posture-binary-${{ matrix.binary_label }}
           path: posture-artifact
@@ -2478,7 +2841,7 @@ jobs:
           echo "BINARY_PATH=$(pwd)/target/release/edamame_posture.exe" >> "$GITHUB_ENV"
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -2577,25 +2940,37 @@ jobs:
         id: baseline
         # NON-BLOCKING: a dirty warm baseline is advisory for the first release.
         timeout-minutes: 75
+        # soft: diagnostic, advisory by decision (D-4): warm-host FP window shown by check_gate.py as an advisory row until it is promoted to gating
         continue-on-error: true
         shell: bash
         env:
           EDAMAME_CLI: ${{ env.EDAMAME_CLI }}
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
-          mkdir -p "results/${{ matrix.label }}"
+          mkdir -p "results/${MATRIX_LABEL}"
           bash tests/security/run_false_positive_baseline.sh \
             --triggers-dir "$CVE_TRIGGERS_DIR" \
-            --output-dir "results/${{ matrix.label }}" \
+            --output-dir "results/${MATRIX_LABEL}" \
             --duration 3600 \
             --tick-interval 60 \
             --abort-on-first-finding 0
 
       - name: Sanitize logs
+        id: sanitize
         if: always()
         shell: bash
+        env:
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
-          find "results/${{ matrix.label }}" -type f \( -name '*.log' -o -name '*.json' -o -name '*.ndjson' \) -print0 \
-            | xargs -0 python3 tests/common/sanitize_logs.py || true
+          # Every text file of the upload, the extensionless daemon logs
+          # (daemon-logs/) included; binary files are skipped. A file the
+          # sanitizer cannot read or rewrite fails this step, and the
+          # upload below runs only after it succeeded.
+          if [[ "$RUNNER_OS" != "Windows" && -d "results/${MATRIX_LABEL}" ]]; then
+            sudo chown -R "$(id -u):$(id -g)" "results/${MATRIX_LABEL}"
+          fi
+          bash tests/common/sanitize_logs.sh "results/${MATRIX_LABEL}"
 
       - name: Clear runtime vulnerability state (self-hosted hygiene)
         if: always()
@@ -2611,13 +2986,60 @@ jobs:
           "$EDAMAME_CLI" rpc reset_attack_pattern_suppressions || true
 
       - name: Upload warm-baseline results
-        if: always()
-        uses: actions/upload-artifact@v4
+        if: always() && steps.sanitize.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: warm-baseline-${{ matrix.label }}
           path: results/${{ matrix.label }}
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Remove the git credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/edamame-gitconfig" "$RUNNER_TEMP/edamame-git-token"
+          # Remove the github.com rewrites with a user part from the account's
+          # global config. Read and written with shell builtins.
+          g="$HOME/.gitconfig"
+          # A link (a dotfiles checkout) is followed to the file it names: the
+          # rename below replaces that file, and the link stays.
+          n=0
+          while [ -L "$g" ] && [ "$n" -lt 20 ]; do
+            l=$(readlink "$g")
+            case $l in /*) g=$l ;; *) g=$(dirname "$g")/$l ;; esac
+            n=$((n + 1))
+          done
+          if [ -f "$g" ] && grep -q '^\[url "https://[^@/"]*@github\.com/"\]' "$g"; then
+            # The new content goes to a file of this run's own, renamed over
+            # ~/.gitconfig in one step: a cleanup running at the same time (another
+            # runner of this account) never reads or leaves a half-written file.
+            t=$(mktemp "$g.XXXXXX")
+            # A write that fails never reaches the rename (bash 3.2 goes on after a
+            # failed redirection): the file stays as it was, and the step fails. The
+            # loop runs in a subshell: what bash 3.2 still holds of a line it could not
+            # write ends with it, and never reaches the job's log.
+            if ! (
+              skip=0
+              while IFS= read -r line || [ -n "$line" ]; do
+                case ${line%$'\r'} in
+                  '[url "https://'*'@github.com/"]') skip=1; continue ;;
+                  '['*) skip=0 ;;
+                esac
+                [ "$skip" = 1 ] || printf '%s\n' "$line" || exit 1
+              done
+            ) < "$g" > "$t"; then
+              rm -f "$t"
+              echo "::error::could not write the new copy of ~/.gitconfig"
+              exit 1
+            fi
+            # mktemp made the file 0600: once written, it takes the mode of the file
+            # it replaces, a read-only one included (GNU stat, git-bash's included,
+            # else BSD stat).
+            m=$(stat -L -c %a "$g" 2>/dev/null || stat -L -f %Lp "$g" 2>/dev/null) || m=
+            case $m in [0-7][0-7][0-7] | [0-7][0-7][0-7][0-7]) chmod "$m" "$t" ;; esac
+            mv -f "$t" "$g"
+          fi
 
   # =========================================================================
   # perf-report: consolidate per-platform perf results, enforce regression gate
@@ -2636,11 +3058,12 @@ jobs:
     env:
       EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
       EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
-      EDAMAME_POSTURE_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # The org-level IP allow list blocks gh api / gh run download from
       # stock GitHub-hosted runners. Starting EDAMAME Posture in connected
@@ -2661,12 +3084,12 @@ jobs:
           wait_for_https: true
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
       - name: Download all perf platform results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: perf-*
           path: perf_artifacts
@@ -2685,6 +3108,7 @@ jobs:
       - name: Download baseline from last successful tests.yml run
         id: baseline
         shell: bash
+        # soft: diagnostic, advisory: best-effort fetch of the performance baselines; without one check_regression.py compares nothing and passes (the first-run rule), which 'Inspect baseline' flags with a warning
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
@@ -2747,11 +3171,13 @@ jobs:
         shell: bash
         run: |
           if ls -d baseline/*/results >/dev/null 2>&1; then
-            echo "Baselines present (from runs ${{ steps.baseline.outputs.baseline_runs }}):"
+            echo "Baselines present (from runs ${STEPS_BASELINE_OUTPUTS_BASELINE_RUNS}):"
             ls -la baseline/*/results
           else
-            echo "No baseline available - gate will run in soft no-op mode."
+            echo "::warning::No performance baseline (none found, or the fetch failed): the regression gate compared nothing on this run."
           fi
+        env:
+          STEPS_BASELINE_OUTPUTS_BASELINE_RUNS: ${{ steps.baseline.outputs.baseline_runs }}
 
       - name: Generate PERFORMANCE.md
         id: report
@@ -2761,12 +3187,14 @@ jobs:
             --results-dir results \
             --output PERFORMANCE.md
           head -80 PERFORMANCE.md
+        # soft: judged-elsewhere, 'Fail job if report or gate failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Enforce performance release gate
         id: gate
         if: always()
         shell: bash
+        # soft: judged-elsewhere, 'Fail job if report or gate failed' fails the job on its outcome
         continue-on-error: true
         env:
           # 100% absolute regression headroom is required because the perf
@@ -2824,7 +3252,7 @@ jobs:
 
       - name: Upload consolidated artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: performance-report
           path: |
@@ -2840,9 +3268,12 @@ jobs:
         # - This was a full default run from source (perf_full_default
         #   covers full default platform set + scenarios + duration)
         # - Partial / smoke-test runs MUST NOT overwrite a real baseline
+        # - Every perf leg succeeded: a leg whose sanitize step failed
+        #   uploads no artifact, and the baseline would lack its platform
         id: promote
         if: |
           steps.report.outcome == 'success' && steps.gate.outcome == 'success' &&
+          needs.perf.result == 'success' &&
           needs.setup.outputs.perf_full_default == 'true'
         shell: bash
         run: |
@@ -2855,7 +3286,7 @@ jobs:
 
       - name: Upload performance-baseline artifact
         if: steps.promote.outputs.promoted == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: performance-baseline
           path: baseline_next/
@@ -2893,21 +3324,24 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
       - name: Download all security platform results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: security-*
           path: security_artifacts
 
       - name: Download warm-host baseline results (advisory)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        # soft: diagnostic, the advisory warm-host rows; absent when warm-baseline did not run
         continue-on-error: true
         with:
           pattern: warm-baseline-*
@@ -2950,12 +3384,14 @@ jobs:
             --results-dir results \
             --output VULNDETECTION.md
           head -80 VULNDETECTION.md
+        # soft: judged-elsewhere, 'Fail job if report or gate failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Enforce security release gate
         id: gate
         if: always()
         shell: bash
+        # soft: judged-elsewhere, 'Fail job if report or gate failed' fails the job on its outcome
         continue-on-error: true
         env:
           # Divergence scenarios are required like the CVE ones: an absent row
@@ -3017,7 +3453,7 @@ jobs:
 
       - name: Upload consolidated artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: security-report
           path: |
@@ -3035,11 +3471,19 @@ jobs:
         run: |
           echo "## Security Gate Summary"
           echo "- Report Generation: ${{ steps.report.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
-          echo "- Release Gate (strict): ${{ steps.gate.outcome != 'failure' && '✅ Pass' || '❌ Regression (any CVE scenario failed on any platform)' }}"
+          echo "- Release Gate (strict): ${{ steps.gate.outcome != 'failure' && '✅ Pass' || '❌ Failed' }}"
           echo ""
-          echo "Forcing security job to fail: at least one CVE detection"
-          echo "scenario reported status=fail on at least one platform."
-          echo "The gate is strict (100% success required). Probabilistic"
+          # What failed, from the gate's own summary: a missing platform is
+          # a leg that reported nothing (cancelled, timed out, its sanitize
+          # step failed or its upload was lost), not a failed scenario.
+          if [[ -f gate-summary.json ]]; then
+            python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); m = s.get("missing_platforms") or []; f = s.get("failures") or {}; print("- Missing platforms (no results): " + (", ".join(m) or "none")); print("- Failures: " + (", ".join(k + "=" + str(v) for k, v in sorted(f.items()) if v) or "none"))' gate-summary.json || true
+          else
+            echo "- gate-summary.json was not written: see the gate step's log."
+          fi
+          echo ""
+          echo "The gate is strict: every expected platform reports, and every"
+          echo "required CVE scenario passes on each. Probabilistic"
           echo "iForest-dependent evasion scenarios are tracked under"
           echo "edamame_core/tests/evasion/ and do not gate releases here."
           echo "Block or roll back the release."
@@ -3051,7 +3495,7 @@ jobs:
     name: Slack alert
     needs: [setup, build, test-native, test-container, perf, security, llm-eval, warm-baseline, perf-report, security-report]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

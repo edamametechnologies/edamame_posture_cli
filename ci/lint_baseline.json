@@ -1,0 +1,69 @@
+{
+  "format": 1,
+  "note": "Findings per file and code (ci/lint_ratchet.py). Lower them with: python3 ci/lint_ratchet.py update",
+  "severity": "warning",
+  "shellcheck_version": "0.11.0",
+  "actionlint_version": "1.7.12",
+  "shellcheck_total": 395,
+  "shellcheck": {
+    ".github/scripts/allow_list_retry.sh": {
+      "SC2148": 1
+    },
+    "completions/edamame_posture.bash": {
+      "SC2207": 275
+    },
+    "docker/run_agentic_test.sh": {
+      "SC2163": 2
+    },
+    "docker/run_local_tests.sh": {
+      "SC2163": 2
+    },
+    "install.sh": {
+      "SC2034": 1,
+      "SC3043": 104
+    },
+    "macos/sign.sh": {
+      "SC2034": 1
+    },
+    "tests/ebpf_test.sh": {
+      "SC2034": 2
+    },
+    "tests/fp_lab/agent_cli_lib.sh": {
+      "SC2148": 1
+    },
+    "tests/fp_lab/deploy_owned_posture.sh": {
+      "SC2088": 1
+    },
+    "tests/installer/install_conf_test.sh": {
+      "SC1090": 1
+    },
+    "tests/integration_test.sh": {
+      "SC2034": 1,
+      "SC2155": 1
+    },
+    "tests/llm_test.sh": {
+      "SC2034": 1
+    },
+    "tests/security/run_divergence_detection.sh": {
+      "SC2046": 1
+    }
+  },
+  "actionlint_total": 13,
+  "actionlint": {
+    ".github/workflows/release_debs.yml": {
+      "shellcheck:SC2046": 1
+    },
+    ".github/workflows/release_others.yml": {
+      "shellcheck:SC1064": 1,
+      "shellcheck:SC1065": 1,
+      "shellcheck:SC1072": 1,
+      "shellcheck:SC1073": 1
+    },
+    ".github/workflows/tests.yml": {
+      "shellcheck:SC1064": 2,
+      "shellcheck:SC1065": 2,
+      "shellcheck:SC1072": 2,
+      "shellcheck:SC1073": 2
+    }
+  }
+}

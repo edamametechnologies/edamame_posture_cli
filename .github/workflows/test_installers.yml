@@ -1,5 +1,10 @@
 name: Test Posture Installers
 
+# release_context and the version under test in the run's title, in this
+# order: release_all.sh finds the run it dispatched by them (a run dispatched
+# by someone else meanwhile has another).
+run-name: ${{ github.workflow }}${{ github.event_name == 'workflow_dispatch' && format(' [release_context={0} version={1}]', inputs.release_context, inputs.version) || '' }}
+
 on:
   schedule:
     # Run every 6 hours
@@ -17,19 +22,38 @@ on:
           6-hourly schedule, which is where the real user install path belongs.
         type: boolean
         default: false
+      version:
+        description: >-
+          The release to test (X.Y.Z), or latest. release_all.sh Phase 2
+          passes the version it built, still a prerelease, which
+          releases/latest does not answer (it answers the previous release
+          until the release is published): the APT and APK jobs install that
+          version's package, the binary, PKG and release-asset jobs that
+          release's assets, and each checks the installed version. The APT
+          and APK repositories receive a version only once it is published
+          (publish_channels.yml, release_all.sh Phase 3a): until then those
+          jobs install the release's own .deb / .apk, checked against its
+          SHA256SUMS, over the configured repository.
+        type: string
+        default: latest
 
 # No job writes with the workflow's token: the jobs check out the repository
 # and download what is public.
 permissions:
   contents: read
 
-# Auto cancel previous runs if they were not completed.
+# Auto cancel previous runs if they were not completed, within one trigger
+# and one version: the 6-hourly schedule never cancels a dispatch
+# (release_all.sh Phase 2), a dispatch never cancels the schedule, and a
+# dispatch of another version never cancels this one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.version) || '' }}
   cancel-in-progress: true
 
 env:
   REPO_BASE: "https://github.com/edamametechnologies/edamame_posture_cli"
+  # The version input, latest on the schedule.
+  REQUESTED_VERSION: ${{ inputs.version || 'latest' }}
 
 jobs:
   # install.sh's service-conf merge and the daemon wrapper's conf parser,
@@ -45,7 +69,9 @@ jobs:
       matrix:
         runner: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Syntax
         shell: bash
         run: |
@@ -91,7 +117,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # The block between the two marker lines of install.sh is the same text
       # in the edamame_cli installer. A difference fails this job on the
       # schedule, which is how it is reported; in a release run
@@ -173,11 +201,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Determine latest version
+      - name: Determine the version
         id: version
         shell: bash
         run: |
           set -euo pipefail
+          # A requested version (release_all.sh Phase 2: the release it built,
+          # a prerelease that releases/latest does not answer) is taken as
+          # it is; otherwise the latest published release.
+          if [[ "$REQUESTED_VERSION" != latest ]]; then
+            VERSION="${REQUESTED_VERSION#v}"
+            if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::The version input must be X.Y.Z or latest, not '${REQUESTED_VERSION}'"
+              exit 1
+            fi
+            echo "Testing the requested version: ${VERSION}"
+            echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           # The public releases/latest redirect needs no token, so the org IP
           # allow list does not apply on this hosted runner (the repo is
           # public) and there is no API rate limit. Only a redirect to a tag
@@ -340,7 +381,36 @@ jobs:
             sudo tee /etc/apt/sources.list.d/edamame.list >/dev/null
           wait_for_apt_locks
           run_apt update -qq
-          run_apt install -y edamame-posture
+          if [[ "$REQUESTED_VERSION" != latest ]]; then
+            VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
+            if apt-cache show "edamame-posture=${VERSION}-1" >/dev/null 2>&1; then
+              # That version's package (revision 1, as release_debs.yml builds it).
+              run_apt install -y --allow-downgrades "edamame-posture=${VERSION}-1"
+            else
+              # Not in the repository yet (a release Phase 2 tests before
+              # its publication): the release's own .deb, checked against
+              # the release's SHA256SUMS, installed over the repository
+              # (its dependencies come from there and from Ubuntu).
+              DEB="edamame-posture_${VERSION}-1_$(dpkg --print-architecture).deb"
+              DIR="$(mktemp -d)"
+              chmod 755 "$DIR"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$DIR/$DEB" "${REPO_BASE}/releases/download/v${VERSION}/${DEB}"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$DIR/SHA256SUMS" "${REPO_BASE}/releases/download/v${VERSION}/SHA256SUMS"
+              WANT=$(awk -v n="$DEB" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1 }' "$DIR/SHA256SUMS")
+              GOT=$(sha256sum "$DIR/$DEB" | awk '{print $1}')
+              if [[ -z "$WANT" || "$GOT" != "$WANT" ]]; then
+                echo "::error::${DEB} is ${GOT}, the SHA256SUMS of v${VERSION} lists '${WANT}'"
+                exit 1
+              fi
+              chmod 644 "$DIR/$DEB"
+              echo "Installing ${DEB} of release v${VERSION} (sha256 ${GOT}): apt stable gets it at the publication"
+              run_apt install -y --allow-downgrades "$DIR/$DEB"
+            fi
+          else
+            run_apt install -y edamame-posture
+          fi
+        env:
+          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
 
       - name: Verify binary is available
         id: verify
@@ -349,6 +419,17 @@ jobs:
           command -v edamame_posture
           edamame_posture get-core-version
           edamame_posture --help | head -n 20
+          if [[ "$REQUESTED_VERSION" != latest ]]; then
+            WANT="${STEPS_VERSION_OUTPUTS_VERSION}-1"
+            GOT="$(dpkg-query -W -f='${Version}' edamame-posture)"
+            echo "Installed package: edamame-posture ${GOT}"
+            if [[ "$GOT" != "$WANT" ]]; then
+              echo "::error::edamame-posture ${GOT} is installed, not the requested ${WANT}"
+              exit 1
+            fi
+          fi
+        env:
+          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
 
       - name: Ensure service is running
         id: run
@@ -395,7 +476,40 @@ jobs:
           cp /tmp/edamame.rsa.pub /etc/apk/keys/edamame.rsa.pub
           echo "${REPO_URL}" >> /etc/apk/repositories
           apk --wait 300 update
-          apk --wait 300 add --no-cache edamame-posture || { echo "apk install failed"; exit 1; }
+          if [ "$REQUESTED_VERSION" != latest ]; then
+            # That version's package (pkgrel 1, as release_apks.yml builds it).
+            # The whole value is X.Y.Z: grep would test each line of it.
+            VERSION="${REQUESTED_VERSION#v}"
+            case "$VERSION" in
+              ''|*[!0-9.]*|.*|*.|*..*|*.*.*.*) VERSION_OK=false ;;
+              *.*.*) VERSION_OK=true ;;
+              *) VERSION_OK=false ;;
+            esac
+            if [ "$VERSION_OK" != true ]; then
+              echo "::error::The version input must be X.Y.Z or latest, not '${REQUESTED_VERSION}'"
+              exit 1
+            fi
+            if ! apk --wait 300 add --no-cache "edamame-posture=${VERSION}-r1"; then
+              # Not in the repository yet (a release Phase 2 tests before
+              # its publication): the release's own .apk, checked against the
+              # release's SHA256SUMS; apk checks its signature against the
+              # repository key installed above.
+              APK="edamame-posture-${VERSION}-r1-$(apk --print-arch).apk"
+              DIR="$(mktemp -d)"
+              wget -q -O "$DIR/$APK" "${REPO_BASE}/releases/download/v${VERSION}/${APK}"
+              wget -q -O "$DIR/SHA256SUMS" "${REPO_BASE}/releases/download/v${VERSION}/SHA256SUMS"
+              WANT=$(awk -v n="$APK" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1 }' "$DIR/SHA256SUMS")
+              GOT=$(sha256sum "$DIR/$APK" | awk '{print $1}')
+              if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then
+                echo "::error::${APK} is ${GOT}, the SHA256SUMS of v${VERSION} lists '${WANT}'"
+                exit 1
+              fi
+              echo "Installing ${APK} of release v${VERSION} (sha256 ${GOT}): the repository gets it at the publication"
+              apk --wait 300 add --no-cache "$DIR/$APK" || { echo "apk install of ${VERSION} failed"; exit 1; }
+            fi
+          else
+            apk --wait 300 add --no-cache edamame-posture || { echo "apk install failed"; exit 1; }
+          fi
 
       - name: Verify binary is available
         id: verify
@@ -404,6 +518,15 @@ jobs:
           command -v edamame_posture
           edamame_posture get-core-version
           edamame_posture --help | head -n 20
+          if [ "$REQUESTED_VERSION" != latest ]; then
+            WANT="edamame-posture-${REQUESTED_VERSION#v}-r1"
+            GOT="$(apk info -e -v edamame-posture)"
+            echo "Installed package: ${GOT}"
+            if [ "$GOT" != "$WANT" ]; then
+              echo "::error::${GOT} is installed, not the requested ${WANT}"
+              exit 1
+            fi
+          fi
 
       - name: Ensure service is running if rc-service is available (Alpine)
         id: run
@@ -434,11 +557,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Determine latest version
+      - name: Determine the version
         id: version
         shell: bash
         run: |
           set -euo pipefail
+          # A requested version (release_all.sh Phase 2: the release it built,
+          # a prerelease that releases/latest does not answer) is taken as
+          # it is; otherwise the latest published release.
+          if [[ "$REQUESTED_VERSION" != latest ]]; then
+            VERSION="${REQUESTED_VERSION#v}"
+            if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::The version input must be X.Y.Z or latest, not '${REQUESTED_VERSION}'"
+              exit 1
+            fi
+            echo "Testing the requested version: ${VERSION}"
+            echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           # The public releases/latest redirect needs no token, so the org IP
           # allow list does not apply on this hosted runner (the repo is
           # public) and there is no API rate limit. Only a redirect to a tag
@@ -478,13 +614,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
           ASSET="edamame_posture-${VERSION}-x86_64-unknown-linux-gnu"
           URL="${REPO_BASE}/releases/download/v${VERSION}/${ASSET}"
           echo "Downloading ${URL}"
           curl -fsSL "${URL}" -o edamame_posture
           chmod +x edamame_posture
           ls -la edamame_posture
+        env:
+          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
 
       - name: Verify binary runs
         id: verify
@@ -598,11 +736,25 @@ jobs:
     steps:
       # Public endpoints only, as in github-release below: the org IP allow
       # list refuses authenticated API calls from hosted runners.
-      - name: Resolve latest release
+      - name: Resolve the release
         id: rel
         shell: bash
         run: |
           set -euo pipefail
+          # A requested version (release_all.sh Phase 2: the release it built,
+          # a prerelease that releases/latest does not answer) is taken as
+          # it is; otherwise the latest published release.
+          if [[ "$REQUESTED_VERSION" != latest ]]; then
+            VERSION="${REQUESTED_VERSION#v}"
+            if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::The version input must be X.Y.Z or latest, not '${REQUESTED_VERSION}'"
+              exit 1
+            fi
+            echo "Testing the requested version: ${VERSION}"
+            echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+            echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           REDIRECT="$(curl -sSI --retry 3 --retry-delay 5 "${REPO_BASE}/releases/latest" \
             | grep -i '^location:' | sed 's/location: *//i' | tr -d '\r')"
           TAG="$(printf '%s' "$REDIRECT" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
@@ -623,11 +775,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.rel.outputs.version }}"
+          VERSION="${STEPS_REL_OUTPUTS_VERSION}"
           SUFFIX=""
-          [[ "${{ matrix.variant }}" == "debug" ]] && SUFFIX="-debug"
+          [[ "${MATRIX_VARIANT}" == "debug" ]] && SUFFIX="-debug"
           PKG="edamame-posture-macos-${VERSION}${SUFFIX}.pkg"
-          BASE="${REPO_BASE}/releases/download/${{ steps.rel.outputs.tag }}"
+          BASE="${REPO_BASE}/releases/download/${STEPS_REL_OUTPUTS_TAG}"
           curl -fsSL --retry 3 --retry-delay 5 -o "$PKG" "$BASE/$PKG"
           curl -fsSL --retry 3 --retry-delay 5 -o SHA256SUMS "$BASE/SHA256SUMS"
           grep -E "  ${PKG//./\\.}\$" SHA256SUMS | shasum -a 256 -c -
@@ -672,6 +824,10 @@ jobs:
           grep -qw arm64 archs.txt
           grep -qw x86_64 archs.txt
           echo "sha=$(shasum -a 256 "$BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+        env:
+          STEPS_REL_OUTPUTS_VERSION: ${{ steps.rel.outputs.version }}
+          STEPS_REL_OUTPUTS_TAG: ${{ steps.rel.outputs.tag }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
 
       - name: Install with the release's install.sh
         id: install
@@ -679,34 +835,52 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 --retry-delay 5 -o install.sh \
-            "${REPO_BASE}/releases/download/${{ steps.rel.outputs.tag }}/install.sh"
+            "${REPO_BASE}/releases/download/${STEPS_REL_OUTPUTS_TAG}/install.sh"
           FLAG="--force-binary"
-          [[ "${{ matrix.variant }}" == "debug" ]] && FLAG="--debug-build"
+          [[ "${MATRIX_VARIANT}" == "debug" ]] && FLAG="--debug-build"
+          # A requested version is installed by it (without --version the
+          # installer takes the latest published release, the previous one
+          # while this release is a prerelease); the receipt check below
+          # catches an installer that does not know the option.
+          VERSION_ARGS=()
+          if [[ "$REQUESTED_VERSION" != latest ]]; then
+            VERSION_ARGS=(--version "${STEPS_REL_OUTPUTS_VERSION}")
+          fi
           # No credentials and no monitoring flags: install only, no daemon.
-          sh install.sh "$FLAG" --state-file "$RUNNER_TEMP/install_state"
+          sh install.sh "$FLAG" ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"} --state-file "$RUNNER_TEMP/install_state"
           cat "$RUNNER_TEMP/install_state"
           grep -qx "install_method=pkg" "$RUNNER_TEMP/install_state"
+        env:
+          STEPS_REL_OUTPUTS_TAG: ${{ steps.rel.outputs.tag }}
+          STEPS_REL_OUTPUTS_VERSION: ${{ steps.rel.outputs.version }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
 
       - name: Verify the install
         id: verify
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.rel.outputs.version }}"
+          VERSION="${STEPS_REL_OUTPUTS_VERSION}"
           BUNDLE_BIN="/Library/Application Support/EDAMAME/EDAMAME-Posture/edamame_posture.app/Contents/MacOS/edamame_posture"
           RECEIPT="$(pkgutil --pkg-info com.edamametechnologies.edamame-posture | sed -n 's/^version: //p')"
           echo "Installer receipt: $RECEIPT"
           [[ "$RECEIPT" == "$VERSION" ]]
           [[ "$(readlink /usr/local/bin/edamame_posture)" == "$BUNDLE_BIN" ]]
-          # The binary of the ${{ matrix.variant }} PKG, not the other one.
-          [[ "$(shasum -a 256 "$BUNDLE_BIN" | awk '{print $1}')" == "${{ steps.check.outputs.sha }}" ]]
+          # The binary of this leg's PKG variant, not the other one.
+          [[ "$(shasum -a 256 "$BUNDLE_BIN" | awk '{print $1}')" == "${STEPS_CHECK_OUTPUTS_SHA}" ]]
           codesign --verify --strict "/Library/Application Support/EDAMAME/EDAMAME-Posture/edamame_posture.app"
           /usr/local/bin/edamame_posture get-core-version
+        env:
+          STEPS_REL_OUTPUTS_VERSION: ${{ steps.rel.outputs.version }}
+          STEPS_CHECK_OUTPUTS_SHA: ${{ steps.check.outputs.sha }}
 
       - name: Fail job if tests failed
         if: ${{ always() && (steps.check.outcome != 'success' || steps.install.outcome != 'success' || steps.verify.outcome != 'success') }}
+        env:
+          MATRIX_RUNNER: ${{ matrix.runner }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
         run: |
-          echo "❌ Tests for the macOS PKG (${{ matrix.runner }}, ${{ matrix.variant }}) did not succeed"
+          echo "❌ Tests for the macOS PKG (${MATRIX_RUNNER}, ${MATRIX_VARIANT}) did not succeed"
           exit 1
 
   # Release-gating path: validate the assets THIS release published, straight
@@ -734,11 +908,25 @@ jobs:
       # list" -- it failed on all three platforms the first time this job ran.
       # Public release reads carry no such restriction, which is why the
       # long-standing linux-apt job resolves versions the same way.
-      - name: Resolve latest release
+      - name: Resolve the release
         id: rel
         shell: bash
         run: |
           set -euo pipefail
+          # A requested version (release_all.sh Phase 2: the release it built,
+          # a prerelease that releases/latest does not answer) is taken as
+          # it is; otherwise the latest published release.
+          if [[ "$REQUESTED_VERSION" != latest ]]; then
+            VERSION="${REQUESTED_VERSION#v}"
+            if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::The version input must be X.Y.Z or latest, not '${REQUESTED_VERSION}'"
+              exit 1
+            fi
+            echo "Testing the requested version: ${VERSION}"
+            echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+            echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           REDIRECT="$(curl -sSI "https://github.com/edamametechnologies/edamame_posture_cli/releases/latest" \
             | grep -i '^location:' | sed 's/location: *//i' | tr -d '\r')"
           TAG="$(printf '%s' "$REDIRECT" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
@@ -755,10 +943,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.rel.outputs.version }}"
-          ASSET="${{ matrix.asset }}"
+          VERSION="${STEPS_REL_OUTPUTS_VERSION}"
+          ASSET="${MATRIX_ASSET}"
           ASSET="${ASSET/VERSION/$VERSION}"
-          URL="https://github.com/edamametechnologies/edamame_posture_cli/releases/download/${{ steps.rel.outputs.tag }}/$ASSET"
+          URL="https://github.com/edamametechnologies/edamame_posture_cli/releases/download/${STEPS_REL_OUTPUTS_TAG}/$ASSET"
           echo "Downloading $URL"
           # -f so a 404 is an error rather than a saved error page.
           curl -fsSL -o "$ASSET" "$URL"
@@ -768,18 +956,25 @@ jobs:
           chmod +x "$ASSET" || true
           ./"$ASSET" --version || ./"$ASSET" --help | head -n 5
           echo "OK: $ASSET is present and executable"
+        env:
+          STEPS_REL_OUTPUTS_VERSION: ${{ steps.rel.outputs.version }}
+          STEPS_REL_OUTPUTS_TAG: ${{ steps.rel.outputs.tag }}
+          MATRIX_ASSET: ${{ matrix.asset }}
 
       - name: Fail job if tests failed
         if: ${{ always() && steps.verify.outcome != 'success' }}
+        env:
+          MATRIX_RUNNER: ${{ matrix.runner }}
+        shell: bash
         run: |
-          echo "Release asset test for ${{ matrix.runner }} did not succeed"
+          echo "Release asset test for ${MATRIX_RUNNER} did not succeed"
           exit 1
 
   notify:
     name: Slack alert
     needs: [install-sh-conf, install-sh-published, linux-apt, linux-apk, linux-binary, macos-brew, windows-choco, macos-pkg, github-release]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

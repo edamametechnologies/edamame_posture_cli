@@ -99,7 +99,11 @@ pub fn background_process(
             );
             let outcome = enroll_with_token(user.clone(), domain.clone(), enrollment_token);
             if !crate::enrollment_succeeded(&outcome) {
-                error!("Hub enrollment did not complete: {}", outcome);
+                // The Hub's refusal of a token (expired, revoked, already
+                // enrolled) is the operator's input, not a product fault:
+                // core logs it at warn!, and the outcome carries the Hub's
+                // text, so it stays out of Sentry.
+                warn!("Hub enrollment did not complete: {}", outcome);
             }
         } else {
             info!("Setting credentials for user: {}, domain: {}", user, domain);
@@ -1456,6 +1460,7 @@ fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
             .map_err(|_| "CI_PIPELINE_ID environment variable not set".to_string())?;
         let token = env::var("GITLAB_TOKEN")
             .map_err(|_| "GITLAB_TOKEN environment variable not set".to_string())?;
+        let header = gitlab_token_header(&token)?;
 
         info!(
             "Attempting to cancel GitLab pipeline {} for project {} (reason: {})",
@@ -1467,28 +1472,8 @@ fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
             project_id, pipeline_id
         );
 
-        let mut curl = std::process::Command::new("curl");
-        curl.args([
-            "-s",
-            "-X",
-            "POST",
-            "-H",
-            &format!("PRIVATE-TOKEN: {}", token),
-            &url,
-        ]);
-        with_caller_path(&mut curl);
-        let status = curl
-            .status()
-            .map_err(|e| format!("Failed to execute 'curl' command: {}", e))?;
-
-        if status.success() {
-            info!("GitLab pipeline cancelled successfully");
-        } else {
-            return Err(format!(
-                "Failed to cancel GitLab pipeline (exit code = {:?})",
-                status.code()
-            ));
-        }
+        cancel_gitlab_pipeline(std::ffi::OsStr::new("curl"), &url, &header)?;
+        info!("GitLab pipeline cancelled successfully");
     } else {
         info!(
             "Pipeline cancellation requested (reason: {}), but no supported CI environment detected.",
@@ -1497,6 +1482,116 @@ fn halt_ci_pipeline(reason: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// The `PRIVATE-TOKEN` header line for the GitLab API, which curl reads from
+/// its standard input (`-H @-`, curl 7.55 and later). A token holding a line
+/// break would add a header of its own: refused.
+fn gitlab_token_header(token: &str) -> Result<String, String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("GITLAB_TOKEN environment variable is empty".to_string());
+    }
+    if token.contains(['\r', '\n']) {
+        return Err("GITLAB_TOKEN holds a line break".to_string());
+    }
+    Ok(format!("PRIVATE-TOKEN: {token}\n"))
+}
+
+/// Cancel the GitLab pipeline at `url` with curl (`program`), the token's
+/// `header` on its standard input. A curl too old to read headers from its
+/// standard input is refused before anything is sent: it would send the
+/// request without the token. An HTTP error (a refused or unknown token, a
+/// pipeline already finished) is a failure (`--fail`, curl's exit 22), never
+/// logged as a cancellation.
+fn cancel_gitlab_pipeline(
+    program: &std::ffi::OsStr,
+    url: &str,
+    header: &str,
+) -> Result<(), String> {
+    let mut version = std::process::Command::new(program);
+    version
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .env_remove("GITLAB_TOKEN");
+    with_caller_path(&mut version);
+    let output = version
+        .output()
+        .map_err(|e| format!("Failed to execute 'curl --version': {}", e))?;
+    curl_reads_headers_from_stdin(&String::from_utf8_lossy(&output.stdout))?;
+
+    let mut curl = gitlab_cancel_curl(program, url);
+    with_caller_path(&mut curl);
+    let status = run_with_header_on_stdin(curl, header)
+        .map_err(|e| format!("Failed to execute 'curl' command: {}", e))?;
+    match status.code() {
+        _ if status.success() => Ok(()),
+        Some(22) => Err(
+            "Failed to cancel GitLab pipeline: the GitLab API answered with an HTTP error \
+             (exit code = 22)"
+                .to_string(),
+        ),
+        code => Err(format!(
+            "Failed to cancel GitLab pipeline (exit code = {:?})",
+            code
+        )),
+    }
+}
+
+/// curl reads header lines from a file, `-` for its standard input, since
+/// 7.55.0. `version_output` is what `curl --version` printed: anything
+/// else than a curl of at least that version is refused, with the reason.
+fn curl_reads_headers_from_stdin(version_output: &str) -> Result<(), String> {
+    let version = version_output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("curl "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or_else(|| {
+            "'curl --version' did not name a curl version: the GitLab cancel is not sent"
+                .to_string()
+        })?;
+    let mut parts = version.split('.').map(|part| {
+        part.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+    });
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (7, 55) => Ok(()),
+        (Some(Ok(_)), Some(Ok(_))) => Err(format!(
+            "curl {version} cannot read the GitLab token from its standard input (7.55 or later \
+             is needed): the GitLab cancel is not sent"
+        )),
+        _ => Err(format!(
+            "curl version {version:?} could not be read: the GitLab cancel is not sent"
+        )),
+    }
+}
+
+/// curl's command for the GitLab pipeline cancellation: the headers come
+/// from its standard input ([`gitlab_token_header`]), an HTTP error is a
+/// failure (`-f`), and curl does not inherit the token's variable.
+fn gitlab_cancel_curl(program: &std::ffi::OsStr, url: &str) -> std::process::Command {
+    let mut curl = std::process::Command::new(program);
+    curl.args(["-s", "-S", "-f", "-X", "POST", "-H", "@-", url])
+        .env_remove("GITLAB_TOKEN");
+    curl
+}
+
+/// Run `command` with `header` on its standard input, closed after it.
+fn run_with_header_on_stdin(
+    mut command: std::process::Command,
+    header: &str,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::io::Write;
+    command.stdin(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A program that exited before reading reports it in its status.
+        let _ = stdin.write_all(header.as_bytes());
+    }
+    child.wait()
 }
 
 pub fn is_background_process_running() -> bool {
@@ -1693,11 +1788,29 @@ pub fn background_start(
 /// clap subcommand.
 #[cfg(unix)]
 pub const DAEMON_SUPERVISOR_COMMAND: &str = "background-supervisor";
-/// Created (mode 0640 under the umask below), locked and filled with its pid
-/// by the supervisor, which holds the lock for its lifetime: a second
-/// supervisor started meanwhile fails. Nothing reads it.
+/// The supervisor's pid file: created owner-only (0600), locked and filled
+/// with its pid by the supervisor, which holds the lock for its lifetime: a
+/// second supervisor started meanwhile fails. Nothing else reads it.
+///
+/// Root keeps it in the system's root-owned run directory
+/// ([`ROOT_PID_DIRECTORY`]); any other account in its own runtime directory
+/// on Linux when it has one, else in its temporary directory, under a name
+/// that carries its uid ([`daemon_pid_file_for`]). The name differs from the
+/// OpenRC script's own `/run/edamame_posture.pid`
+/// (`alpine/edamame_posture.init`).
 #[cfg(unix)]
-const DAEMON_PID_FILE: &str = "/tmp/edamame_posture.pid";
+const DAEMON_PID_FILE_NAME: &str = "edamame_posture_supervisor";
+/// Root-owned and writable by root alone (macOS: `root:daemon`, group
+/// writable by system accounts only).
+#[cfg(all(unix, target_os = "linux"))]
+const ROOT_PID_DIRECTORY: &str = "/run";
+#[cfg(all(unix, not(target_os = "linux")))]
+const ROOT_PID_DIRECTORY: &str = "/var/run";
+/// Root's pid directory in the temporary directory where the system has no
+/// [`ROOT_PID_DIRECTORY`] (a container image without `/run`): created 0700,
+/// and used only while it is root's alone ([`ensure_private_directory`]).
+#[cfg(unix)]
+const ROOT_FALLBACK_PID_DIRECTORY: &str = "edamame_posture-root";
 #[cfg(unix)]
 const DAEMON_WORKING_DIRECTORY: &str = "/tmp";
 #[cfg(unix)]
@@ -1778,10 +1891,208 @@ pub fn run_daemon_supervisor(daemon_args: &[String]) -> ! {
     let mut daemon = std::process::Command::new(exe);
     daemon.arg("background-process").args(daemon_args);
     pass_caller_path(&mut daemon);
-    std::process::exit(supervise(
-        std::path::Path::new(DAEMON_PID_FILE),
-        &mut daemon,
-    ))
+    let pid_file = match daemon_pid_file() {
+        Ok(pid_file) => pid_file,
+        Err(e) => {
+            eprintln!("Error daemonizing: {}", e);
+            std::process::exit(1);
+        }
+    };
+    std::process::exit(supervise(&pid_file, &mut daemon))
+}
+
+/// The pid file of a supervisor of this process's effective account. For
+/// root on a system without [`ROOT_PID_DIRECTORY`], its directory in the
+/// temporary directory is made first, or refused when another account
+/// holds the name.
+#[cfg(unix)]
+fn daemon_pid_file() -> Result<std::path::PathBuf, String> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let run_directory_exists = std::path::Path::new(ROOT_PID_DIRECTORY).is_dir();
+    let pid_file = daemon_pid_file_for(
+        euid,
+        user_runtime_dir().as_deref(),
+        &std::env::temp_dir(),
+        run_directory_exists,
+    );
+    if euid == 0 && !run_directory_exists {
+        if let Some(directory) = pid_file.parent() {
+            ensure_private_directory(directory, euid)?;
+        }
+    }
+    Ok(pid_file)
+}
+
+/// The account's runtime directory as its session gives it: Linux only,
+/// where the login manager makes `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) for
+/// the account alone. macOS has none: its `$TMPDIR` is already the
+/// account's own.
+#[cfg(unix)]
+fn user_runtime_dir() -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("XDG_RUNTIME_DIR")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Root: `<ROOT_PID_DIRECTORY>/edamame_posture_supervisor.pid`, which only
+/// root can create, or, where that directory does not exist (a container),
+/// the same name in [`ROOT_FALLBACK_PID_DIRECTORY`] under `temp_dir`.
+/// Another account: `edamame_posture_supervisor-<uid>.pid`
+/// in its runtime directory when `runtime_dir` names one it alone can enter
+/// ([`is_own_private_directory`]; Linux), else in `temp_dir` (macOS: the
+/// account's own `$TMPDIR`; Linux without a runtime directory: usually
+/// `/tmp`). A file there that is not the account's own is refused, and the
+/// supervisor says so.
+///
+/// The runtime directory comes from the environment, so a start from a
+/// shell without it (cron, `su` without a login session) looks in the
+/// temporary directory and does not see a supervisor a login session
+/// started: the pid file is the second guard, after the launcher's own
+/// check that core services are not already running.
+#[cfg(unix)]
+fn daemon_pid_file_for(
+    euid: libc::uid_t,
+    runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &std::path::Path,
+    run_directory_exists: bool,
+) -> std::path::PathBuf {
+    if euid == 0 {
+        let directory = if run_directory_exists {
+            std::path::Path::new(ROOT_PID_DIRECTORY).to_path_buf()
+        } else {
+            temp_dir.join(ROOT_FALLBACK_PID_DIRECTORY)
+        };
+        return directory.join(format!("{DAEMON_PID_FILE_NAME}.pid"));
+    }
+    let directory = runtime_dir
+        .map(std::path::Path::new)
+        .filter(|dir| is_own_private_directory(dir, euid))
+        .unwrap_or(temp_dir);
+    directory.join(format!("{DAEMON_PID_FILE_NAME}-{euid}.pid"))
+}
+
+/// Make `directory` (0700) unless it exists, and accept it only when it is
+/// [`is_own_private_directory`] for `euid`: a name another account took
+/// first in a shared temporary directory is refused, never written in.
+#[cfg(unix)]
+fn ensure_private_directory(directory: &std::path::Path, euid: libc::uid_t) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "unable to create the pid directory {}: {}",
+                directory.display(),
+                e
+            ))
+        }
+    }
+    if is_own_private_directory(directory, euid) {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing the pid directory {}: not a directory of uid {} that only it can enter",
+            directory.display(),
+            euid
+        ))
+    }
+}
+
+/// An absolute path to a directory, not a link, that `euid` owns and no
+/// other account can enter (no group or other bits: the runtime directory
+/// is 0700 by its specification).
+#[cfg(unix)]
+fn is_own_private_directory(dir: &std::path::Path, euid: libc::uid_t) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    dir.is_absolute()
+        && std::fs::symlink_metadata(dir).is_ok_and(|metadata| {
+            metadata.file_type().is_dir() && metadata.uid() == euid && metadata.mode() & 0o077 == 0
+        })
+}
+
+/// Open the pid file for the supervisor, refusing anything but a regular
+/// file of this account with one name: the open does not follow a link
+/// (`O_NOFOLLOW`) or wait for a named pipe's reader (`O_NONBLOCK`), and the
+/// checks are made on the opened descriptor ([`pid_file_refusal`]). An
+/// existing file is made owner-only: read access is enough to `flock` it.
+#[cfg(unix)]
+fn open_pid_file(pid_file: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    // Close-on-exec (std's default): the daemon does not inherit the
+    // descriptor, so the lock lives exactly as long as the supervisor.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(pid_file)
+        .map_err(|e| format!("unable to open pid file {}: {}", pid_file.display(), e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("unable to read pid file {}: {}", pid_file.display(), e))?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if let Some(reason) = pid_file_refusal(
+        meta.file_type().is_file(),
+        meta.uid(),
+        euid,
+        meta.nlink(),
+        meta.mode(),
+    ) {
+        return Err(format!(
+            "refusing pid file {}: {}",
+            pid_file.display(),
+            reason
+        ));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("unable to restrict pid file {}: {}", pid_file.display(), e))?;
+    }
+    Ok(file)
+}
+
+/// Why an opened pid file is not the supervisor's to write, `None` when it
+/// is: a regular file, owned by the supervisor's effective account, with one
+/// link, and no permission beyond 0644.
+#[cfg(unix)]
+fn pid_file_refusal(
+    is_regular_file: bool,
+    owner: u32,
+    euid: u32,
+    links: u64,
+    mode: u32,
+) -> Option<String> {
+    if !is_regular_file {
+        return Some("not a regular file".to_string());
+    }
+    if owner != euid {
+        return Some(format!("owned by uid {owner}, not by uid {euid}"));
+    }
+    if links != 1 {
+        return Some(format!("{links} links to it, not one"));
+    }
+    let permissions = mode & 0o7777;
+    if permissions & !0o644 != 0 {
+        return Some(format!("mode {permissions:o} is wider than 644"));
+    }
+    None
+}
+
+/// Replace the pid file's content with this process's pid.
+#[cfg(unix)]
+fn record_pid(file: &mut std::fs::File) -> std::io::Result<()> {
+    use std::io::Write;
+    file.set_len(0)?;
+    file.write_all(format!("{}\n", std::process::id()).as_bytes())
 }
 
 /// Take `pid_file`'s lock (a supervisor already holding it fails this one),
@@ -1791,25 +2102,12 @@ pub fn run_daemon_supervisor(daemon_args: &[String]) -> ! {
 /// exited, whatever its status, 1 when it could not supervise.
 #[cfg(unix)]
 fn supervise(pid_file: &std::path::Path, daemon: &mut std::process::Command) -> i32 {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
-    // Opened close-on-exec (std's default): the daemon does not inherit the
-    // descriptor, so the lock lives exactly as long as this process.
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .mode(0o666)
-        .open(pid_file)
-    {
+    let mut file = match open_pid_file(pid_file) {
         Ok(file) => file,
         Err(e) => {
-            eprintln!(
-                "Error daemonizing: unable to open pid file {}: {}",
-                pid_file.display(),
-                e
-            );
+            eprintln!("Error daemonizing: {}", e);
             return 1;
         }
     };
@@ -1829,11 +2127,7 @@ fn supervise(pid_file: &std::path::Path, daemon: &mut std::process::Command) -> 
         );
         return 1;
     }
-    if file
-        .set_len(0)
-        .and_then(|_| file.write_all(format!("{}\n", std::process::id()).as_bytes()))
-        .is_err()
-    {
+    if record_pid(&mut file).is_err() {
         return 1;
     }
 
@@ -1991,10 +2285,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&second.stderr)
         );
-        // 0666 under the detached umask (027), as the daemonize crate made it.
+        // Owner-only: read access is enough to lock it.
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&pid_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640, "pid file mode {:o}", mode);
+        assert_eq!(mode, 0o600, "pid file mode {:o}", mode);
 
         // The supervisor exits 0 once its daemon has, releasing the lock.
         assert_eq!(first.wait().unwrap().code(), Some(0));
@@ -2003,6 +2297,426 @@ mod tests {
             0
         );
         let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// A link at the pid file's name is refused, whatever it points at, and
+    /// the file it points at is left as it was.
+    #[test]
+    fn a_planted_link_is_refused_and_its_target_left_alone() {
+        let target = scratch("link_target");
+        std::fs::write(&target, "precious\n").unwrap();
+        let pid_file = scratch("link_pid");
+        let _ = std::fs::remove_file(&pid_file);
+        std::os::unix::fs::symlink(&target, &pid_file).unwrap();
+        let error = open_pid_file(&pid_file).expect_err("a link is refused");
+        assert!(error.contains("unable to open pid file"), "{error}");
+
+        // The supervisor fails before it starts the daemon.
+        let ran = scratch("link_daemon_ran");
+        let _ = std::fs::remove_file(&ran);
+        let mut daemon = std::process::Command::new("/bin/sh");
+        daemon.arg("-c").arg(format!("touch '{}'", ran.display()));
+        assert_eq!(supervise(&pid_file, &mut daemon), 1);
+        assert!(!ran.exists(), "the daemon must not start");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious\n");
+
+        // A dangling link creates nothing where it points.
+        let missing = scratch("link_missing_target");
+        let _ = std::fs::remove_file(&missing);
+        std::fs::remove_file(&pid_file).unwrap();
+        std::os::unix::fs::symlink(&missing, &pid_file).unwrap();
+        assert!(open_pid_file(&pid_file).is_err());
+        assert!(!missing.exists());
+
+        for path in [&pid_file, &target] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// A named pipe at the name is refused at once: the open does not wait
+    /// for a reader.
+    #[test]
+    fn a_named_pipe_is_refused_without_waiting() {
+        let pid_file = scratch("fifo_pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let c_path = std::ffi::CString::new(pid_file.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: mkfifo on a NUL-terminated path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = pid_file.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_pid_file(&path).map(|_| ()));
+        });
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the open of a named pipe must not wait");
+        assert!(outcome.is_err(), "a named pipe is refused");
+
+        // Also while something holds its read end: then the open succeeds
+        // and the descriptor's type refuses it.
+        use std::os::unix::fs::OpenOptionsExt;
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pid_file)
+            .unwrap();
+        let error = open_pid_file(&pid_file).expect_err("a named pipe is refused");
+        assert!(error.contains("not a regular file"), "{error}");
+        drop(reader);
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// A second name for the file, or a file others may write, is not the
+    /// supervisor's; an existing owner-only or 0644 file of this account is
+    /// (a stale file a crashed supervisor left), and it is made owner-only.
+    #[test]
+    fn links_and_wide_modes_are_refused_and_a_stale_file_is_reused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let pid_file = scratch("stale_pid");
+        let second_name = scratch("stale_pid_second_name");
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&second_name);
+        std::fs::write(&pid_file, "4242\nleft by a supervisor that died\n").unwrap();
+        std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        std::fs::hard_link(&pid_file, &second_name).unwrap();
+        let error = open_pid_file(&pid_file).expect_err("two names");
+        assert!(error.contains("2 links"), "{error}");
+        std::fs::remove_file(&second_name).unwrap();
+
+        std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let error = open_pid_file(&pid_file).expect_err("writable by others");
+        assert!(error.contains("wider than 644"), "{error}");
+
+        // The stale file: reused, made owner-only, its content replaced.
+        std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut file = open_pid_file(&pid_file).expect("a stale file of this account");
+        assert_eq!(
+            std::fs::metadata(&pid_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        record_pid(&mut file).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&pid_file).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        drop(file);
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// A file another account owns is refused. Changing a file's owner takes
+    /// root, so the end-to-end half runs only as root (the CI's sudo legs);
+    /// the rule itself is checked for any account.
+    #[test]
+    fn a_file_of_another_account_is_refused() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let other = if euid == 0 { 1 } else { 0 };
+        assert!(pid_file_refusal(true, other, euid, 1, 0o100600)
+            .is_some_and(|reason| reason.contains("owned by uid")));
+        assert_eq!(pid_file_refusal(true, euid, euid, 1, 0o100600), None);
+        assert_eq!(pid_file_refusal(true, euid, euid, 1, 0o100644), None);
+        assert!(pid_file_refusal(true, euid, euid, 1, 0o100664).is_some());
+        assert!(
+            pid_file_refusal(true, euid, euid, 1, 0o104600).is_some(),
+            "setuid"
+        );
+        assert!(pid_file_refusal(false, euid, euid, 1, 0o010600).is_some());
+        assert!(pid_file_refusal(true, euid, euid, 2, 0o100600).is_some());
+
+        if euid == 0 {
+            // In a directory of root's alone, not in the shared temporary
+            // directory: there Linux's `fs.protected_regular` refuses root's
+            // open of another account's file (EACCES) before the descriptor
+            // check this test is about.
+            let guard = RemoveOnDrop(scratch("foreign_pid_dir"));
+            let _ = std::fs::remove_dir_all(&guard.0);
+            ensure_private_directory(&guard.0, 0).unwrap();
+            let pid_file = guard.0.join("foreign.pid");
+            std::fs::write(&pid_file, "").unwrap();
+            let c_path = std::ffi::CString::new(pid_file.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: chown on a NUL-terminated path this test owns.
+            assert_eq!(unsafe { libc::chown(c_path.as_ptr(), 65534, 65534) }, 0);
+            let error = open_pid_file(&pid_file).expect_err("another account's file");
+            assert!(error.contains("owned by uid 65534"), "{error}");
+        }
+    }
+
+    /// A directory a test made, removed with what it holds when the test
+    /// ends, failed or not.
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn root_keeps_the_pid_file_in_the_run_directory_and_others_in_their_temp() {
+        let root = daemon_pid_file_for(0, None, std::path::Path::new("/caller/tmp"), true);
+        assert_eq!(
+            root,
+            std::path::Path::new(ROOT_PID_DIRECTORY).join("edamame_posture_supervisor.pid")
+        );
+        assert!(!root.starts_with("/tmp") && !root.starts_with("/caller"));
+        // Not the OpenRC script's own pid file.
+        assert_ne!(root, std::path::Path::new("/run/edamame_posture.pid"));
+        // Without a run directory (a container): root's own directory in
+        // the temporary directory.
+        assert_eq!(
+            daemon_pid_file_for(0, None, std::path::Path::new("/caller/tmp"), false),
+            std::path::Path::new("/caller/tmp/edamame_posture-root/edamame_posture_supervisor.pid")
+        );
+        for run_directory_exists in [true, false] {
+            assert_eq!(
+                daemon_pid_file_for(
+                    501,
+                    None,
+                    std::path::Path::new("/Users/a/T"),
+                    run_directory_exists
+                ),
+                std::path::Path::new("/Users/a/T/edamame_posture_supervisor-501.pid")
+            );
+        }
+    }
+
+    /// The fallback directory is made owner-only, and a name another
+    /// account took first, a link or a directory others can enter is
+    /// refused.
+    #[test]
+    fn a_pid_directory_is_made_private_or_refused() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let base = scratch("pid_directory");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let directory = base.join("edamame_posture-root");
+        ensure_private_directory(&directory, euid).unwrap();
+        let metadata = std::fs::symlink_metadata(&directory).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!((metadata.uid(), metadata.mode() & 0o777), (euid, 0o700));
+        // Made already: taken again.
+        ensure_private_directory(&directory, euid).unwrap();
+        // Another account's: the directory is this account's, the check is
+        // for another uid.
+        assert!(ensure_private_directory(&directory, euid.wrapping_add(1)).is_err());
+        // Open to others.
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private_directory(&directory, euid).is_err());
+        // A link to a private directory, and a file.
+        let private = base.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        assert!(ensure_private_directory(&link, euid).is_err());
+        let file = base.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(ensure_private_directory(&file, euid).is_err());
+        // A parent that does not exist.
+        assert!(
+            ensure_private_directory(&base.join("missing/edamame_posture-root"), euid).is_err()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A runtime directory is taken only when this account alone can enter
+    /// it; anything else leaves the pid file in the temporary directory, and
+    /// root never leaves its run directory.
+    #[test]
+    fn a_user_keeps_the_pid_file_in_its_own_runtime_directory_only() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let temp = std::path::Path::new("/caller/tmp");
+        let base = scratch("runtime_dir");
+        let _ = std::fs::remove_dir_all(&base);
+        let runtime = base.join("run");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The account the directory belongs to: this one, or under root
+        // (which never uses a runtime directory) an unprivileged one.
+        let user = if euid == 0 {
+            let c_path = std::ffi::CString::new(runtime.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::chown(c_path.as_ptr(), 65534, 65534) }, 0);
+            65534
+        } else {
+            euid
+        };
+        let in_temp = temp.join(format!("edamame_posture_supervisor-{user}.pid"));
+        let pick = |dir: &std::path::Path, uid| {
+            daemon_pid_file_for(uid, Some(dir.as_os_str()), temp, true)
+        };
+
+        assert_eq!(
+            pick(&runtime, user),
+            runtime.join(format!("edamame_posture_supervisor-{user}.pid"))
+        );
+        assert_eq!(
+            pick(&runtime, 0),
+            std::path::Path::new(ROOT_PID_DIRECTORY).join("edamame_posture_supervisor.pid"),
+            "root keeps its run directory whatever its environment says"
+        );
+        // Another account's directory, as seen by an account it is not.
+        assert_eq!(
+            pick(&runtime, user + 1),
+            temp.join(format!("edamame_posture_supervisor-{}.pid", user + 1))
+        );
+        // Not set, relative, missing.
+        assert_eq!(daemon_pid_file_for(user, None, temp, true), in_temp);
+        assert_eq!(pick(std::path::Path::new("run/user/1000"), user), in_temp);
+        assert_eq!(pick(&base.join("missing"), user), in_temp);
+        // A link to the account's own directory.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&runtime, &link).unwrap();
+        assert_eq!(pick(&link, user), in_temp);
+        // A file, not a directory.
+        let file = base.join("file");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if euid == 0 {
+            let c_path = std::ffi::CString::new(file.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::chown(c_path.as_ptr(), 65534, 65534) }, 0);
+        }
+        assert_eq!(pick(&file, user), in_temp);
+        // Open to the group or to others.
+        for mode in [0o750, 0o705, 0o1777] {
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(pick(&runtime, user), in_temp, "mode {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The GitLab token reaches curl on its standard input. A stand-in for
+    /// curl records its arguments and its input.
+    #[test]
+    fn the_gitlab_token_goes_to_curl_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("gitlab_curl");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (args_file, stdin_file) = (dir.join("args"), dir.join("stdin"));
+        let program = dir.join("curl");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                args_file.display(),
+                stdin_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        const TOKEN: &str = "glpat-not-a-real-token";
+        let url = "https://gitlab.com/api/v4/projects/1/pipelines/2/cancel";
+        let header = gitlab_token_header(&format!("  {TOKEN}\n")).unwrap();
+        // A script just written can be busy for a moment while another
+        // test's child still holds its descriptor between fork and exec.
+        let run = |program: &std::path::Path| loop {
+            match run_with_header_on_stdin(gitlab_cancel_curl(program.as_os_str(), url), &header) {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                other => break other.unwrap(),
+            }
+        };
+        assert!(run(&program).success());
+
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(!args.contains(TOKEN), "{args}");
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["-s", "-S", "-f", "-X", "POST", "-H", "@-", url]
+        );
+        // curl does not inherit the token's variable.
+        let curl = gitlab_cancel_curl(program.as_os_str(), url);
+        assert!(curl
+            .get_envs()
+            .any(|(key, value)| key == "GITLAB_TOKEN" && value.is_none()));
+        assert_eq!(
+            std::fs::read_to_string(&stdin_file).unwrap(),
+            format!("PRIVATE-TOKEN: {TOKEN}\n")
+        );
+
+        // A program that exits without reading still reports its status.
+        let quit = dir.join("quit");
+        std::fs::write(&quit, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&quit, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(run(&quit).code(), Some(3));
+
+        // The whole cancel: curl's version first, then the request; an
+        // HTTP error (curl's exit 22 under `-f`) is a failure, and a curl
+        // too old to read the header from its standard input is refused
+        // before anything is sent.
+        let fake = |name: &str, version: &str, exit: i32| {
+            let path = dir.join(name);
+            let sent = dir.join(format!("{name}.sent"));
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n\
+                     cat > '{}'\nexit {exit}\n",
+                    sent.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (path, sent)
+        };
+        let busy = format!("os error {}", libc::ETXTBSY);
+        let cancel = |program: &std::path::Path| loop {
+            match cancel_gitlab_pipeline(program.as_os_str(), url, &header) {
+                Err(e) if e.contains(&busy) => std::thread::sleep(Duration::from_millis(20)),
+                other => break other,
+            }
+        };
+        let (accepted, accepted_sent) = fake("accepted", "curl 8.5.0 (x86_64-pc-linux-gnu)", 0);
+        assert_eq!(cancel(&accepted), Ok(()));
+        assert_eq!(
+            std::fs::read_to_string(&accepted_sent).unwrap(),
+            format!("PRIVATE-TOKEN: {TOKEN}\n")
+        );
+        let (refused, refused_sent) = fake("refused", "curl 8.5.0 (x86_64-pc-linux-gnu)", 22);
+        let error = cancel(&refused).expect_err("an HTTP error is no cancellation");
+        assert!(error.contains("HTTP error"), "{error}");
+        assert!(refused_sent.exists());
+        let (old, old_sent) = fake("old", "curl 7.54.1 (x86_64-apple-darwin17.0)", 0);
+        let error = cancel(&old).expect_err("a curl that cannot read the header");
+        assert!(error.contains("7.55"), "{error}");
+        assert!(!old_sent.exists(), "nothing is sent without the token");
+        for (output, readable) in [
+            ("curl 7.55.0 (x86_64-pc-linux-gnu) libcurl/7.55.0", true),
+            ("curl 7.88.1 (aarch64-unknown-linux-gnu)", true),
+            ("curl 8.7.1 (x86_64-apple-darwin25.0)", true),
+            ("curl 10.0.0-DEV", true),
+            ("curl 7.54.0 (x86_64-apple-darwin17.0)", false),
+            ("curl 6.99.9", false),
+            ("curl x.y", false),
+            ("not curl 8.5.0", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                curl_reads_headers_from_stdin(output).is_ok(),
+                readable,
+                "{output:?}"
+            );
+        }
+
+        // A token that would add a header of its own, or none at all.
+        assert!(gitlab_token_header("glpat-a\nX-Other: b").is_err());
+        assert!(gitlab_token_header("glpat-a\rb").is_err());
+        assert!(gitlab_token_header("  ").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -170,9 +170,15 @@ def resolve_install_paths(agent: Dict) -> Dict[str, str]:
     }
 
 
+def listed_agents(registry: Dict) -> List[Dict]:
+    """Every agent of the registry. The ones added since 2.4.0 are under a key
+    of their own, which older clients do not read."""
+    return [*registry.get("agents", []), *registry.get("agents_since_2_4_0", [])]
+
+
 def iter_agents(registry: Dict) -> List[Dict]:
     agents: List[Dict] = []
-    for agent in registry.get("agents", []):
+    for agent in listed_agents(registry):
         enriched = dict(agent)
         enriched["sort_order"] = int(agent.get("sort_order") or 0)
         enriched["repo_path"] = str(resolve_repo_path(agent))
@@ -246,7 +252,7 @@ def cmd_validate(_: argparse.Namespace) -> int:
     errors: List[str] = []
     seen_types: Set[str] = set()
 
-    for agent in registry.get("agents", []):
+    for agent in listed_agents(registry):
         agent_type = agent["agent_type"]
         if agent_type in seen_types:
             errors.append(f"duplicate agent_type in registry: {agent_type}")
@@ -257,6 +263,10 @@ def cmd_validate(_: argparse.Namespace) -> int:
             icon_path = registry_root / icon_relpath
             if not icon_path.is_file():
                 errors.append(f"{agent_type}: missing registry icon {icon_path}")
+
+        # Observed from the host only: no plugin, no repository.
+        if not agent.get("repo_name"):
+            continue
 
         repo_path = resolve_repo_path(agent)
         if not repo_path.is_dir():

@@ -30,6 +30,17 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+// Posture runs threat-model scripts in process, as root or an administrator
+// in CI and as a service: it must load only models an Ed25519-signed
+// manifest covers, as the helper does (`edamame_helper/src/server.rs`).
+// The feature reaches foundation through edamame_core's default features;
+// a dependency line that dropped them would drop the verification silently.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const _: () = assert!(
+    edamame_foundation::model_authenticity::ENFORCED,
+    "edamame_posture must be built with edamame_foundation's model-signatures feature (edamame_core's default features, Cargo.toml)"
+);
+
 const ERROR_CODE_MISMATCH: i32 = 1;
 const ERROR_CODE_SERVER_ERROR: i32 = 2;
 const ERROR_CODE_PARAM: i32 = 3;

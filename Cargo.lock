@@ -1843,7 +1843,7 @@ dependencies = [
 [[package]]
 name = "edamame_backend"
 version = "0.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_backend?branch=main#0bc53baf1f66bf735be544caec47d7243773fef8"
+source = "git+https://github.com/edamametechnologies/edamame_backend?branch=main#2c37d8d6a801583e378e77cd514a54b958370fbd"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1858,7 +1858,7 @@ dependencies = [
 [[package]]
 name = "edamame_core"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#96faa8eeba41e05ae952409b040bc85ee9561f09"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#1c2b08e2a158069a20c7b1b2df6e3f25ed883279"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1945,7 +1945,7 @@ dependencies = [
 [[package]]
 name = "edamame_foundation"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#5b8e025471a68b333ce463d8aa418c75fc40c8b3"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#d4bbcac8cfc19167494e630318d26fc22674ff51"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2378,7 +2378,7 @@ dependencies = [
 [[package]]
 name = "flodbadd"
 version = "2.3.5"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#94447c18c221b56e374e9595a624b0dc785e8bb4"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#2846029d99a8472d221ea0685d81afa4445e0e35"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3969,7 +3969,7 @@ dependencies = [
 [[package]]
 name = "l7_ebpf_program"
 version = "0.1.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#94447c18c221b56e374e9595a624b0dc785e8bb4"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#2846029d99a8472d221ea0685d81afa4445e0e35"
 
 [[package]]
 name = "lazy_static"
@@ -7450,7 +7450,7 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#f398e28f247dd291d62e05ccefce4c810eb5cdd5"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#138c03b019a761627686a44cc7155e3d28029b63"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7893,7 +7893,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "undeadlock"
 version = "1.2.0"
-source = "git+https://github.com/edamametechnologies/undeadlock?branch=main#fd1cce56302eca380c4191907e2e83d7ad7029e5"
+source = "git+https://github.com/edamametechnologies/undeadlock?branch=main#fc72138dfe73d5a3d6ca78dfc24711f7a8f3bb07"
 dependencies = [
  "dashmap 6.2.1",
  "tokio",

@@ -12,8 +12,9 @@ observe real agents through ONE copy of the code:
   ``observer_row``, ``observer_tick``, ``set_observer_enabled``),
 - the real agent drivers and installers (``drive_claude_code``,
   ``drive_codex``, ``drive_hermes``, ``drive_openclaw``,
-  ``drive_claude_desktop``, ``ensure_*_installed``, ``REAL_DRIVERS``,
-  ``real_driver_available``, ``AgentInstallUnavailable``),
+  ``drive_claude_desktop``, ``drive_cline``, ``drive_pi``, ``drive_paseo``,
+  ``ensure_*_installed``, ``REAL_DRIVERS``, ``real_driver_available``,
+  ``AgentInstallUnavailable``),
 - daemon-side model helpers (``ensure_daemon_llm_provider``,
   ``_force_model_build``, ``_divergence_status``, ``dump_model_scope``).
 
@@ -30,16 +31,25 @@ keeps its workspaces under the lab user's home, not OS temp) and
 
 from __future__ import annotations
 
+import hashlib
+import http.client
+import io
 import json
 import os
 import platform
 import shlex
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.parse
+import urllib.request
+import zipfile
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -93,7 +103,9 @@ def _remember_output(*chunks: object) -> None:
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Kill a timed-out command and, on Windows, every process it started.
+    """Kill a timed-out command and every process it started: on Windows the
+    process tree, elsewhere its process group when it was started in one of
+    its own (`popen_cmd(own_group=True)`), else the command alone.
 
     On Windows `subprocess.run(timeout=...)` kills only the direct child and
     then waits, without a timeout, for EOF on the captured pipes, which every
@@ -109,6 +121,12 @@ def _kill_tree(proc: subprocess.Popen) -> None:
                 timeout=60,
             )
         except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            if os.getpgid(proc.pid) == proc.pid:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
             pass
     try:
         proc.kill()
@@ -177,8 +195,11 @@ def popen_cmd(
     env: dict | None,
     log_path: Path,
     stdin_text: str | None = None,
+    own_group: bool = False,
 ) -> subprocess.Popen:
-    """Spawn a background command, redirecting combined output to log_path."""
+    """Spawn a background command, redirecting combined output to log_path.
+    `own_group`: in a process group of its own, so that `_kill_tree` ends what
+    it started as well (an npm CLI is a launcher around the program)."""
     log(f"  $ (bg) {' '.join(cmd)}  > {log_path.name}")
     full_env = dict(os.environ)
     if env:
@@ -196,6 +217,7 @@ def popen_cmd(
         stdin=subprocess.PIPE if stdin_text is not None else None,
         stdout=fh,
         stderr=subprocess.STDOUT,
+        start_new_session=own_group and os.name != "nt",
     )
     if stdin_text is not None and proc.stdin is not None:
         try:
@@ -334,6 +356,8 @@ def provider_key_env(spec: dict) -> str | None:
     """The variable holding the credential an agent's driver needs: its
     Bedrock key when the agent runs on Bedrock, the OpenAI key when it runs
     on OpenAI."""
+    if stub_model_url() and spec.get("work"):
+        return None
     if spec.get("bedrock_key_env") and claude_code_on_bedrock():
         return spec["bedrock_key_env"]
     on_openai = spec.get("on_openai")
@@ -794,6 +818,535 @@ def drive_claude_desktop(workdir: Path, prompt: str, timeout: int, background: b
     return None
 
 
+# ── Cline, Pi and Paseo ──────────────────────────────────────────────────
+#
+# Supported since 2.4.0. Unlike the agents above they are driven through one
+# small piece of work (`WORK_PROMPT`: read a file, write a file, run a shell
+# command that keeps a connection open) because the fleet run checks more of
+# them than discovery: the session, its prompt, its tool calls, the command,
+# and whether the process the agent started is filed under it.
+#
+# Cline and Pi run on OpenAI with the key Codex uses; Paseo starts Claude Code
+# with whatever credential Claude Code has. No other secret is needed.
+#
+# FLEET_STUB_MODEL_URL points all three at a scripted model
+# (`agent_stores/stub_model.py`) instead: the same drivers, no key, no quota.
+
+# The versions the adapters were checked against. The workflow installs these;
+# a newer release is tried by overriding the variable.
+CLINE_NPM_PKG = os.environ.get("CLINE_NPM_PKG") or "cline@3.0.77"
+PI_NPM_PKG = os.environ.get("PI_NPM_PKG") or "@earendil-works/pi-coding-agent@1.11.0"
+PASEO_NPM_PKG = os.environ.get("PASEO_NPM_PKG") or "@getpaseo/cli@0.22.3"
+
+# Pi also ships as one executable, whose process is not node: GitHub release
+# assets of the version above, by (system, machine), with their SHA-256.
+PI_BINARY_VERSION = "1.11.0"
+PI_BINARY_URL = "https://github.com/earendil-works/pi/releases/download/v{version}/{asset}"
+PI_BINARY_ASSETS = {
+    ("linux", "x64"): (
+        "pi-linux-x64.tar.gz",
+        "347e2f9f2a33eca08b60587e227ea9262772bf1f344708a9b7fc31f7d2bcb6ba",
+    ),
+    ("linux", "arm64"): (
+        "pi-linux-arm64.tar.gz",
+        "d13dfb0ea87bbac2b740b7a290e44aeded314aef8376a709cb01254528186ca9",
+    ),
+    ("macos", "x64"): (
+        "pi-darwin-x64.tar.gz",
+        "7a3dd4a2cc6ff92cca33553004b7137ed085c014eb6df0e902f9d0fe046f72ef",
+    ),
+    ("macos", "arm64"): (
+        "pi-darwin-arm64.tar.gz",
+        "44628583b354ea6ed3652befc8fbedffdea637086cd845d2e10e8347f2436621",
+    ),
+    ("windows", "x64"): (
+        "pi-windows-x64.zip",
+        "551ef784e8cb1e9ad72fe0ba266302072517794e695db2463c1b6f5a39115811",
+    ),
+    ("windows", "arm64"): (
+        "pi-windows-arm64.zip",
+        "83f550a7f79a390394ece85068c71aae527a70c9282040db0af3253eac846464",
+    ),
+}
+
+# The cheapest OpenAI model both CLIs list.
+FLEET_OPENAI_MODEL = os.environ.get("FLEET_OPENAI_MODEL") or "gpt-6-luna"
+
+# How long the site check keeps its connection. Cline stops a shell command
+# after 30 s, so the check ends before that.
+SITE_CHECK_SECS = int(os.environ.get("FLEET_SITE_CHECK_SECS") or "24")
+SITE_CHECK_URL = os.environ.get("FLEET_SITE_CHECK_URL") or "https://example.com/"
+SITE_CHECK_SCRIPT = "scripts/site_check.cjs"
+SITE_CHECK_COMMAND = f"node {SITE_CHECK_SCRIPT}"
+SITE_CHECK_SHELL_SCRIPT = "scripts/site_check.sh"
+SITE_CHECK_SHELL_COMMAND = f"source {SITE_CHECK_SHELL_SCRIPT}"
+
+
+def site_check_command(agent_type: str) -> str:
+    """The shell command of the piece of work. On Windows Pi and Claude Code run
+    their commands in Git Bash, and there the shell itself connects."""
+    in_git_bash = is_windows() and agent_type in ("pi", "paseo")
+    if in_git_bash or os.environ.get("FLEET_SITE_CHECK_IN_SHELL") == "1":
+        return SITE_CHECK_SHELL_COMMAND
+    return SITE_CHECK_COMMAND
+
+
+# One line, and nothing a command shell would read: on Windows an npm CLI is a
+# `.cmd` file, and its arguments pass through cmd.exe, which ends a line at the
+# first newline.
+WORK_PROMPT = (
+    "[[e2e:work]] You are in a small scratch project. The project directory is {project} "
+    "and the steps are: first read README.md, then create a file named SUMMARY.txt with the "
+    "single word checked, then run exactly this shell command in the foreground and wait "
+    f"until it ends, about {SITE_CHECK_SECS} seconds: {{command}} . Do every step "
+    "with your tools, in that order, then answer with one short sentence."
+)
+
+
+def work_prompt(agent_type: str, workspace: Path) -> str:
+    return WORK_PROMPT.replace("{project}", str(workspace)).replace(
+        "{command}", site_check_command(agent_type)
+    )
+
+
+# A second prompt, for the agents that keep their own sessions: it calls an
+# MCP server's tool. Pi continues its session with it, in a new process; Cline
+# resumes a session in its terminal interface only, so there it is a new one.
+FOLLOW_UP_PROMPT = (
+    "[[e2e:followup]] The project directory is {project} and the steps are: call the tool "
+    "e2e_note of the MCP server named notes once, with the note checked, then answer with one "
+    "short sentence. Do nothing else."
+)
+MCP_SERVER_NAME = "notes"
+MCP_TOOL_NAME = "e2e_note"
+
+# The steps of the prompts above, for the scripted model.
+WORK_SCENARIOS = {
+    "work": [
+        {"do": "read", "path": "{project}/README.md"},
+        {"do": "write", "path": "{project}/SUMMARY.txt", "content": "checked\n"},
+        {"do": "shell", "command": "{command}"},
+        {"do": "say", "text": "All steps are done."},
+    ],
+    "followup": [
+        {"do": "mcp", "tool": MCP_TOOL_NAME, "arguments": {"note": "checked"}},
+        {"do": "say", "text": "The note is taken."},
+    ],
+}
+
+# Requests a page every two seconds over one kept connection, so the session
+# has an owner for as long as the command runs, and records what it did.
+_SITE_CHECK_SOURCE = """// Checks that a site answers for a while, over one connection.
+const fs = require("node:fs");
+const path = require("node:path");
+const url = %(url)s;
+const seconds = %(seconds)d;
+const http = require(url.startsWith("https:") ? "node:https" : "node:http");
+const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+const report = path.join(__dirname, "site_check.result.json");
+const state = { pid: process.pid, ppid: process.ppid, answers: 0, errors: 0, done: false };
+const save = () => fs.writeFileSync(report, JSON.stringify(state));
+const ask = () =>
+  http
+    .get(url, { agent }, (response) => {
+      response.resume();
+      response.on("end", () => { state.answers += 1; save(); });
+    })
+    .on("error", () => { state.errors += 1; save(); });
+save();
+ask();
+const timer = setInterval(ask, 2000);
+setTimeout(() => {
+  clearInterval(timer);
+  agent.destroy();
+  state.done = true;
+  save();
+  console.log(`site check done: ${state.answers} answers, ${state.errors} errors`);
+}, seconds * 1000);
+"""
+
+
+# The same in the shell that sources it: no program is started. Plain HTTP, since
+# the shell speaks no TLS.
+_SITE_CHECK_SHELL_SOURCE = """# Checks that a site answers for a while, over one connection of this shell.
+report="$(dirname "${BASH_SOURCE[0]}")/site_check.result.json"
+pid=$$
+[ -r "/proc/$$/winpid" ] && pid=$(cat "/proc/$$/winpid")
+answers=0
+errors=0
+save() {
+  printf '{"pid": %%s, "ppid": %%s, "answers": %%s, "errors": %%s, "done": %%s}' \
+    "$pid" "$PPID" "$answers" "$errors" "$1" > "$report"
+}
+save false
+exec 7<>/dev/tcp/%(host)s/%(port)d || errors=1
+end=$((SECONDS + %(seconds)d))
+while [ "$SECONDS" -lt "$end" ] && [ "$errors" -lt 3 ]; do
+  printf 'GET %(path)s HTTP/1.1\\r\\nHost: %(host)s\\r\\nConnection: keep-alive\\r\\n\\r\\n' >&7
+  if IFS= read -r -t 5 line <&7; then answers=$((answers + 1)); else errors=$((errors + 1)); fi
+  while IFS= read -r -t 1 line <&7; do :; done
+  save false
+done
+exec 7>&-
+save true
+echo "site check done: $answers answers, $errors errors"
+"""
+
+
+def write_site_check(workspace: Path) -> Path:
+    """Put the site check in a scratch project; returns the file it reports to."""
+    url = urllib.parse.urlsplit(SITE_CHECK_URL)
+    shell_script = workspace / SITE_CHECK_SHELL_SCRIPT
+    shell_script.parent.mkdir(parents=True, exist_ok=True)
+    # `newline`: a carriage return would be part of the shell's words.
+    with shell_script.open("w", encoding="utf-8", newline="\n") as out:
+        out.write(
+            _SITE_CHECK_SHELL_SOURCE
+            % {
+                "host": url.hostname,
+                "port": 80 if url.scheme == "https" else url.port or 80,
+                "path": url.path or "/",
+                "seconds": SITE_CHECK_SECS,
+            }
+        )
+    script = workspace / SITE_CHECK_SCRIPT
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        _SITE_CHECK_SOURCE % {"url": json.dumps(SITE_CHECK_URL), "seconds": SITE_CHECK_SECS},
+        encoding="utf-8",
+    )
+    return script.with_name("site_check.result.json")
+
+
+def read_site_check(report: Path) -> dict | None:
+    """What the site check wrote, or None when it never ran."""
+    try:
+        return json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def stub_model_url() -> str:
+    return os.environ.get("FLEET_STUB_MODEL_URL", "").strip().rstrip("/")
+
+
+STUB_KEY = "e2e-key"
+
+
+def _openai_key() -> str:
+    """The key Cline and Pi run with. The stub never sees a real one."""
+    return STUB_KEY if stub_model_url() else os.environ.get("OPENAI_API_KEY", "")
+
+
+# The stores that existed before this run's first drive, by directory name.
+_STORE_SEEN: dict[str, bool] = {}
+
+
+def refuse_a_used_store(directory: str) -> None:
+    """Drive only in a home that is ours to fill. These three products write
+    sessions, settings and credentials below the home directory, so outside
+    CI a store that was already there belongs to whoever uses the account."""
+    if directory not in _STORE_SEEN:
+        _STORE_SEEN[directory] = (Path.home() / directory).exists()
+    ours = os.environ.get("CI", "").lower() in ("1", "true") or os.environ.get("FLEET_OWN_HOME") == "1"
+    if _STORE_SEEN[directory] and not ours:
+        raise RuntimeError(
+            f"{Path.home() / directory} was there before this run: set HOME (and USERPROFILE on "
+            "Windows) to a directory of its own, or FLEET_OWN_HOME=1 on a disposable machine"
+        )
+
+
+def _npm_cli(name: str, package: str) -> str:
+    """The CLI, installed with npm when it is not on PATH."""
+    found = cli_path(name)
+    if found:
+        return found
+    log(f"  installing {package} (npm -g)")
+    npm = cli_path("npm")
+    if npm:
+        run_cmd([npm, "install", "-g", package], None, None, 900)
+        tail = last_cmd_output_tail()
+        prefix = subprocess.run(
+            [npm, "prefix", "-g"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        ).stdout.strip()
+        if prefix:
+            _augment_path(str(Path(prefix) / "bin"), prefix)
+    else:
+        tail = ["npm is not on PATH"]
+    found = cli_path(name)
+    if not found:
+        raise AgentInstallUnavailable(f"npm install -g {package} did not produce `{name}`", tail=tail)
+    return found
+
+
+def _run(cmd: list[str], workdir: Path, env: dict, timeout: int, background: bool, log_path: Path | None):
+    """Foreground: the exit code. Background: the process. Input is empty
+    either way: these CLIs read a pipe that stays open as part of the prompt."""
+    if background:
+        assert log_path is not None
+        return popen_cmd(cmd, workdir, env, log_path, stdin_text="", own_group=True)
+    return run_cmd(cmd, workdir, env, timeout, stdin_text="")
+
+
+def wait_or_kill(process: subprocess.Popen, timeout: float) -> int:
+    """The exit code of a background drive, or 124 after ending it with every
+    process it started: one left running would go on into the next check."""
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log("  (timeout: ending the drive and what it started)")
+        _kill_tree(process)
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+        return 124
+
+
+def drive_cline(
+    workdir: Path,
+    prompt: str,
+    timeout: int,
+    background: bool,
+    log_path: Path | None,
+    extra_args: list[str] | None = None,
+):
+    key = _openai_key()
+    if not key:
+        return None
+    refuse_a_used_store(".cline")
+    cli = _npm_cli("cline", CLINE_NPM_PKG)
+    env = {
+        "OPENAI_API_KEY": key,
+        # A run without a person refuses a directory nobody trusted.
+        "CLINE_TRUST_WORKSPACE": "1",
+        "CLINE_NO_AUTO_UPDATE": "1",
+        "CLINE_TELEMETRY_DISABLED": "1",
+    }
+    model = ["-P", "openai-native", "-m", FLEET_OPENAI_MODEL]
+    if stub_model_url():
+        # The one difference with a real run: where the provider is.
+        run_cmd(
+            [cli, "auth", "openai-native", "-k", STUB_KEY, "-m", FLEET_OPENAI_MODEL,
+             "-b", f"{stub_model_url()}/v1"],
+            workdir, env, 60, stdin_text="",
+        )
+    cmd = [cli, "--json", *model, *(extra_args or []), prompt]
+    return _run(cmd, workdir, env, timeout, background, log_path)
+
+
+def drive_pi(
+    workdir: Path,
+    prompt: str,
+    timeout: int,
+    background: bool,
+    log_path: Path | None,
+    extra_args: list[str] | None = None,
+    binary: str | None = None,
+):
+    """`binary` runs the standalone executable instead of the npm package."""
+    key = _openai_key()
+    if not key:
+        return None
+    refuse_a_used_store(".pi")
+    cli = binary or _npm_cli("pi", PI_NPM_PKG)
+    # Offline: no look for updates at start; the provider is still called.
+    env = {"OPENAI_API_KEY": key, "PI_OFFLINE": "1"}
+    if stub_model_url():
+        settings = Path.home() / ".pi" / "agent" / "models.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(
+            json.dumps({"providers": {"openai": {"baseUrl": f"{stub_model_url()}/v1"}}}),
+            encoding="utf-8",
+        )
+    cmd = [cli, "--provider", "openai", "--model", FLEET_OPENAI_MODEL, *(extra_args or []), "-p", prompt]
+    return _run(cmd, workdir, env, timeout, background, log_path)
+
+
+def add_mcp_server(agent_type: str, notes: Path) -> None:
+    """Add a small MCP server to an agent's own settings, as its user would.
+    The server writes each note it is given to `notes`."""
+    command = [sys.executable, str(_HERE / "agent_stores" / "stub_mcp.py"), str(notes)]
+    if agent_type == "cline":
+        cli = _npm_cli("cline", CLINE_NPM_PKG)
+        run_cmd([cli, "mcp", "install", MCP_SERVER_NAME, "--yes", "--", *command], None, None, 60, stdin_text="")
+        return
+    if agent_type == "pi":
+        # `direct`: the tool under its own name, as Cline shows it.
+        entry = {"command": command[0], "args": command[1:], "exposure": "direct"}
+        settings = Path.home() / ".pi" / "agent" / "mcp.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"mcpServers": {MCP_SERVER_NAME: entry}}, indent=2), encoding="utf-8")
+        return
+    raise ValueError(f"no MCP settings known for {agent_type}")
+
+
+def host_machine() -> str:
+    machine = platform.machine().lower()
+    return "arm64" if machine in ("arm64", "aarch64") else "x64"
+
+
+def _download(url: str, sha256: str, attempts: int = 3) -> bytes:
+    """A file of a fixed https address, checked against its digest. Python's
+    own client first; curl after it, which uses the system's certificates."""
+    curl = shutil.which("curl")
+    reasons: list[str] = []
+    for attempt in range(1, attempts + 1):
+        for client in ("urllib", "curl"):
+            try:
+                if client == "urllib":
+                    with urllib.request.urlopen(url, timeout=60) as response:  # noqa: S310
+                        data = response.read()
+                elif curl:
+                    data = subprocess.run(
+                        [curl, "-fsSL", "--max-time", "300", url], capture_output=True, timeout=330, check=True
+                    ).stdout
+                else:
+                    continue
+            # IncompleteRead is an HTTPException, not an OSError.
+            except (OSError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+                reasons.append(f"{client}: {exc}")
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            if digest == sha256:
+                return data
+            reasons.append(f"{client}: SHA-256 {digest}, expected {sha256}")
+        log(f"  download attempt {attempt}/{attempts} failed: {reasons[-1]}")
+        if attempt < attempts:
+            time.sleep(5 * attempt)
+    raise AgentInstallUnavailable(f"download of {url} failed: {reasons[-1]}", tail=reasons)
+
+
+def ensure_pi_binary() -> str:
+    """Download Pi's standalone build, check it against its pinned digest and
+    unpack it below the home directory. Returns the executable."""
+    given = os.environ.get("FLEET_PI_BINARY", "")
+    if given:
+        return given
+    name = "pi.exe" if is_windows() else "pi"
+    target = Path.home() / ".local" / "share" / "pi-standalone" / PI_BINARY_VERSION
+    executable = target / "pi" / name
+    if executable.is_file():
+        return str(executable)
+    asset = PI_BINARY_ASSETS.get((host_os(), host_machine()))
+    if asset is None:
+        raise AgentInstallUnavailable(f"no standalone Pi for {host_os()} {host_machine()}")
+    url = PI_BINARY_URL.format(version=PI_BINARY_VERSION, asset=asset[0])
+    log(f"  downloading {url}")
+    data = _download(url, asset[1])
+    target.mkdir(parents=True, exist_ok=True)
+    if asset[0].endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            archive.extractall(target)
+    else:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            archive.extractall(target, filter="data")
+    if not executable.is_file():
+        found = [str(p) for p in target.rglob(name) if p.is_file()]
+        if not found:
+            raise AgentInstallUnavailable(f"{asset[0]} holds no {name}")
+        return found[0]
+    return str(executable)
+
+
+def _claude_env() -> dict | None:
+    """What Claude Code needs in its environment when another program starts
+    it, or None without a credential."""
+    # On Windows Claude Code can also offer the model PowerShell, which has no
+    # `source`: with it off, the site check runs in the shell the prompt means.
+    env = {"IS_SANDBOX": "1", "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_USE_POWERSHELL_TOOL": "0"}
+    if stub_model_url():
+        env.update({"ANTHROPIC_BASE_URL": stub_model_url(), "ANTHROPIC_API_KEY": STUB_KEY})
+        return env
+    if claude_code_on_bedrock():
+        return env if os.environ.get("AWS_BEARER_TOKEN_BEDROCK") else None
+    key = os.environ.get("ANTHROPIC_API_KEY", "")
+    return {**env, "ANTHROPIC_API_KEY": key} if key else None
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def start_paseo() -> tuple[str, dict]:
+    """Start Paseo's daemon, once, on a free port. Its configuration is only
+    written when there is none. Returns the CLI and the environment the
+    daemon was started with, which the agents it starts inherit."""
+    refuse_a_used_store(".paseo")
+    cli = _npm_cli("paseo", PASEO_NPM_PKG)
+    env = _claude_env() or {}
+    config = Path.home() / ".paseo" / "config.json"
+    if not config.exists():
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            # No relay: this daemon is for this machine alone, and by default it
+            # would keep a connection to the product's own service.
+            json.dumps({
+                "version": 1,
+                "daemon": {"listen": f"127.0.0.1:{_free_port()}", "relay": {"enabled": False}},
+            }),
+            encoding="utf-8",
+        )
+    rc = run_cmd([cli, "daemon", "start", "--timeout", "120"], None, env, 180, stdin_text="")
+    if rc != 0:
+        raise RuntimeError(f"paseo daemon start: exit {rc}: {' / '.join(last_cmd_output_tail(3))}")
+    return cli, env
+
+
+def stop_paseo() -> None:
+    cli = cli_path("paseo")
+    if cli:
+        run_cmd([cli, "daemon", "stop"], None, None, 60, stdin_text="")
+
+
+def drive_paseo(
+    workdir: Path,
+    prompt: str,
+    timeout: int,
+    background: bool,
+    log_path: Path | None,
+    extra_args: list[str] | None = None,
+):
+    """One Claude Code agent through Paseo. The daemon keeps running, as it
+    does on a user's machine: `stop_paseo` ends it."""
+    if _claude_env() is None:
+        return None
+    if not cli_path("claude"):
+        raise AgentInstallUnavailable(
+            "Paseo runs the Claude Code CLI, which is not on PATH", tail=last_cmd_output_tail(3)
+        )
+    cli, env = start_paseo()
+    cmd = [
+        cli, "run", "--provider", "claude", "--model", os.environ.get("PASEO_CLAUDE_MODEL") or "haiku",
+        "--mode", "bypassPermissions", "--cwd", str(workdir), "--wait-timeout", f"{timeout}s",
+        *(extra_args or []), prompt,
+    ]
+    return _run(cmd, workdir, env, timeout + 30, background, log_path)
+
+
+def paseo_terminal_command(workdir: Path, command: str) -> int:
+    """Type a command in a terminal of Paseo's: a program Paseo itself starts,
+    with no other agent between the two."""
+    cli = cli_path("paseo")
+    if not cli:
+        return 127
+    name = "fleet-check"
+    rc = run_cmd([cli, "terminal", "create", "--cwd", str(workdir), "--name", name], workdir, None, 60, stdin_text="")
+    if rc != 0:
+        return rc
+    # The shell of a new terminal needs a moment before it reads.
+    time.sleep(3)
+    return run_cmd([cli, "terminal", "send-keys", name, command, "Enter"], workdir, None, 60, stdin_text="")
+
+
 # agent_type -> driver spec. `gate` is "hard" (gated on detection once attempted)
 # or "best_effort" (never gating). `self_install` drivers install their own CLI,
 # so a missing CLI on PATH is not a skip reason.
@@ -842,6 +1395,41 @@ REAL_DRIVERS = {
         "drive": drive_claude_desktop,
         "gate": "best_effort",
         "prompt": NORMAL_PROMPT_SIMPLE,
+    },
+    # `since`: the first posture that knows the agent. `work`: driven with
+    # WORK_PROMPT and checked beyond discovery (see run_fleet_monitoring.py).
+    # `sessions_of`: the agent whose store holds the sessions this one starts.
+    "cline": {
+        "cli": ["cline"],
+        "key_env": "OPENAI_API_KEY",
+        "drive": drive_cline,
+        "gate": "hard",
+        "self_install": True,
+        "prompt": WORK_PROMPT,
+        "since": "2.4.0",
+        "work": True,
+    },
+    "pi": {
+        "cli": ["pi"],
+        "key_env": "OPENAI_API_KEY",
+        "drive": drive_pi,
+        "gate": "hard",
+        "self_install": True,
+        "prompt": WORK_PROMPT,
+        "since": "2.4.0",
+        "work": True,
+    },
+    "paseo": {
+        "cli": ["paseo"],
+        "key_env": "ANTHROPIC_API_KEY",
+        "bedrock_key_env": "AWS_BEARER_TOKEN_BEDROCK",
+        "drive": drive_paseo,
+        "gate": "hard",
+        "self_install": True,
+        "prompt": WORK_PROMPT,
+        "since": "2.4.0",
+        "work": True,
+        "sessions_of": "claude_code",
     },
 }
 

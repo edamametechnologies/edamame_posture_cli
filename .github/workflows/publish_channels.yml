@@ -1,0 +1,434 @@
+name: Publish a verified release to the package channels
+
+# The stable package channels of edamame_posture (since 2.4.0): apt
+# "stable", the Alpine repository, the Homebrew cask,
+# Chocolatey. The release workflows assemble a prerelease and write none of
+# them; edamame_app's release_all.sh dispatches this workflow in Phase 3a,
+# once Phase 2 verified the release and Phase 3a published it, with the
+# platforms Phase 2 passed and the sha256 of the SHA256SUMS it verified. Each
+# job downloads the release's own files (nothing is rebuilt here), checks
+# them against that SHA256SUMS and GitHub's digests
+# (.github/scripts/verified_release_assets.sh), and only then writes its
+# channel. A channel never moves backwards and a published version is never
+# rewritten, so a re-run changes nothing; a manual run takes the same
+# inputs:
+#   gh workflow run publish_channels.yml --repo edamametechnologies/edamame_posture_cli \
+#     -f version=X.Y.Z -f platforms=linux,macos,windows -f sums_sha256=<sha256 of SHA256SUMS>
+
+# The inputs in the run's title, in this order: release_all.sh finds the run
+# it dispatched by them.
+run-name: ${{ format('{0} [version={1} platforms={2} sums_sha256={3}]', github.workflow, inputs.version, inputs.platforms, inputs.sums_sha256) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'The release to publish (X.Y.Z). vX.Y.Z must be published (not a prerelease).'
+        type: string
+        required: true
+      platforms:
+        description: 'A comma list of linux (apt, apk), macos (Homebrew), windows (Chocolatey).'
+        type: string
+        default: 'linux,macos,windows'
+      sums_sha256:
+        description: 'The sha256 of the SHA256SUMS release_all.sh Phase 2 verified (empty on a manual run: the files are then checked against the SHA256SUMS the release holds now, and its GitHub digests).'
+        type: string
+        default: ''
+
+# One publication of a version at a time, never cancelled half-way.
+concurrency:
+  group: publish-channels-${{ inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      linux: ${{ steps.plan.outputs.linux }}
+      macos: ${{ steps.plan.outputs.macos }}
+      windows: ${{ steps.plan.outputs.windows }}
+    steps:
+      - name: Check the inputs
+        id: plan
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          PLATFORMS: ${{ inputs.platforms }}
+          SUMS_SHA256: ${{ inputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          # The package channels are production: only main publishes them. A
+          # run from another ref fails rather than passing with nothing done.
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::publish_channels.yml publishes only from main, not ${GITHUB_REF}: nothing was published."
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be X.Y.Z, not '${VERSION}'"
+            exit 1
+          fi
+          if [[ -n "$SUMS_SHA256" && ! "$SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::sums_sha256 is not a sha256"
+            exit 1
+          fi
+          if [[ -z "$SUMS_SHA256" ]]; then
+            echo "::warning::No sums_sha256: the files are checked against the SHA256SUMS the release holds now, not the one a Phase 2 verified."
+          fi
+          linux=false macos=false windows=false
+          IFS=',' read -ra items <<< "$PLATFORMS"
+          for p in "${items[@]}"; do
+            case "$p" in
+              linux) linux=true ;;
+              macos) macos=true ;;
+              windows) windows=true ;;
+              *) echo "::error::unknown platform '${p}'"; exit 1 ;;
+            esac
+          done
+          { echo "linux=$linux"; echo "macos=$macos"; echo "windows=$windows"; } >> "$GITHUB_OUTPUT"
+
+  apt:
+    needs: plan
+    if: needs.plan.outputs.linux == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Setup EDAMAME Posture
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+          edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+          edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          edamame_id: ${{ github.run_id }}-publish-apt
+          auto_remediate: true
+          network_scan: true
+          auto_whitelist: true
+          auto_whitelist_artifact_name: edamame-auto-whitelist-publish-channels-apt
+          # The release reads come after the action: the org IP allow list
+          # refuses them until the Hub lists this hosted runner.
+          wait_for_api: true
+          wait_repository: edamametechnologies/edamame_core
+          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          wait_for_https: true
+          packet_capture: true
+          vulnerability_detection: true
+          vulnerability_detection_interval: "60"
+          agentic_mode: analyze
+          agentic_provider: edamame
+          agentic_interval: 600
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download and verify the release's packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          SUMS_SHA256: ${{ inputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          args=(--sums-sha256 "$SUMS_SHA256")
+          [[ -n "$SUMS_SHA256" ]] || args=()
+          names=()
+          for arch in amd64 arm64 armhf i386; do
+            names+=("edamame-posture_${VERSION}-1_${arch}.deb")
+          done
+          bash .github/scripts/verified_release_assets.sh ${args[@]+"${args[@]}"} \
+            "${GITHUB_REPOSITORY}" "v${VERSION}" "$RUNNER_TEMP/debs" "${names[@]}"
+
+      - name: Install deb-s3
+        run: sudo gem install deb-s3 -v 26.1.0 --no-document
+
+      - name: Publish to apt stable
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY_B64: ${{ secrets.GPG_PRIVATE_KEY_B64 }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.gnupg
+          chmod 700 ~/.gnupg
+          # The passphrase comes from a file only this account can read.
+          GPG_PASSPHRASE_FILE="$RUNNER_TEMP/gpg-passphrase"
+          (umask 077 && printf '%s' "$GPG_PASSPHRASE" > "$GPG_PASSPHRASE_FILE")
+          echo "$GPG_PRIVATE_KEY_B64" | base64 -d | gpg --batch --yes --passphrase-file "$GPG_PASSPHRASE_FILE" --import
+          rm -f "$GPG_PASSPHRASE_FILE"
+          GPG_KEY_ID=$(gpg --list-secret-keys --keyid-format LONG | grep sec | awk '{print $2}' | cut -d'/' -f2)
+          export GPG_KEY_ID
+          bash .github/scripts/apt_stable_publish.sh edamame-posture "$VERSION" "$RUNNER_TEMP"/debs/*.deb | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dump EDAMAME Posture sessions
+        if: always()
+        # soft: diagnostic, session and findings dump for debugging the job; the publish steps fail the job on their own
+        continue-on-error: true
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          dump_sessions_log: true
+          dump_vulnerability_findings: true
+
+  apk:
+    needs: plan
+    if: needs.plan.outputs.linux == 'true'
+    strategy:
+      fail-fast: false
+      # One leg at a time: both rebuild an index under the same S3 lock.
+      max-parallel: 1
+      matrix:
+        include:
+          - runs-on: ubuntu-24.04
+            arch: x86_64
+          - runs-on: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    steps:
+      - name: Setup EDAMAME Posture
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+          edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+          edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          edamame_id: ${{ github.run_id }}-publish-apk-${{ matrix.arch }}
+          auto_remediate: true
+          network_scan: true
+          auto_whitelist: true
+          auto_whitelist_artifact_name: edamame-auto-whitelist-publish-channels-apk-${{ matrix.arch }}
+          wait_for_api: true
+          wait_repository: edamametechnologies/edamame_core
+          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          wait_for_https: true
+          packet_capture: true
+          vulnerability_detection: true
+          vulnerability_detection_interval: "60"
+          agentic_mode: analyze
+          agentic_provider: edamame
+          agentic_interval: 600
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download and verify the release's package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          SUMS_SHA256: ${{ inputs.sums_sha256 }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          args=(--sums-sha256 "$SUMS_SHA256")
+          [[ -n "$SUMS_SHA256" ]] || args=()
+          bash .github/scripts/verified_release_assets.sh ${args[@]+"${args[@]}"} \
+            "${GITHUB_REPOSITORY}" "v${VERSION}" "$RUNNER_TEMP/apk" \
+            "edamame-posture-${VERSION}-r1-${MATRIX_ARCH}.apk"
+
+      # In an Alpine container (apk index, abuild-sign), as release_apks.yml
+      # did in its chroot. The public key must be the one install.sh
+      # carries (its sha256 below, as test_installers.yml checks it).
+      - name: Publish to the Alpine repository
+        shell: bash
+        env:
+          ABUILD_PRIVATE_KEY_B64: ${{ secrets.ABUILD_PRIVATE_KEY_B64 }}
+          ABUILD_PUBLIC_KEY_B64: ${{ secrets.ABUILD_PUBLIC_KEY_B64 }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          VERSION: ${{ inputs.version }}
+          APK_ARCH: ${{ matrix.arch }}
+          APK_KEY_SHA256: 32bb30b9b83d56a84d65155c7e04095da4a554ec451627dcdd789ac4ede89d7c
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/.github/scripts:/scripts:ro" \
+            -v "$RUNNER_TEMP/apk:/apk:ro" \
+            -e APK_FILE="/apk/edamame-posture-${VERSION}-r1-${APK_ARCH}.apk" \
+            -e APK_OBJECT="edamame-posture-${VERSION}-r1.apk" \
+            -e APK_ARCH -e APK_KEY_SHA256 \
+            -e LOCK_OWNER="edamame_posture-${GITHUB_RUN_ID}" \
+            -e ABUILD_PRIVATE_KEY_B64 -e ABUILD_PUBLIC_KEY_B64 \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION \
+            alpine:3.19 sh /scripts/apk_repository_publish.sh
+
+      - name: Dump EDAMAME Posture sessions
+        if: always()
+        # soft: diagnostic, session and findings dump for debugging the job; the publish steps fail the job on their own
+        continue-on-error: true
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          dump_sessions_log: true
+          dump_vulnerability_findings: true
+
+  homebrew:
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Setup EDAMAME Posture
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+          edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+          edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          edamame_id: ${{ github.run_id }}-publish-homebrew
+          auto_remediate: true
+          network_scan: true
+          auto_whitelist: true
+          auto_whitelist_artifact_name: edamame-auto-whitelist-publish-channels-homebrew
+          # The tap clone and push (DEV_GITHUB_TOKEN) need the runner on the
+          # org IP allow list.
+          wait_for_api: true
+          wait_repository: edamametechnologies/edamame_core
+          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          wait_for_https: true
+          packet_capture: true
+          vulnerability_detection: true
+          vulnerability_detection_interval: "60"
+          agentic_mode: analyze
+          agentic_provider: edamame
+          agentic_interval: 600
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download and verify the release's PKG
+        id: pkg
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          SUMS_SHA256: ${{ inputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          args=(--sums-sha256 "$SUMS_SHA256")
+          [[ -n "$SUMS_SHA256" ]] || args=()
+          line=$(bash .github/scripts/verified_release_assets.sh ${args[@]+"${args[@]}"} \
+            "${GITHUB_REPOSITORY}" "v${VERSION}" "$RUNNER_TEMP/pkg" "edamame-posture-macos-${VERSION}.pkg")
+          echo "sha256=${line%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the Homebrew cask
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          PKG_SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          # The formula the cask replaced is removed with it.
+          bash .github/scripts/homebrew_tap_publish.sh homebrew/edamame-posture.rb \
+            Casks/edamame-posture.rb "$VERSION" "$PKG_SHA256" --remove Formula/edamame-posture.rb \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dump EDAMAME Posture sessions
+        if: always()
+        # soft: diagnostic, session and findings dump for debugging the job; the publish steps fail the job on their own
+        continue-on-error: true
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          dump_sessions_log: true
+          dump_vulnerability_findings: true
+
+  chocolatey:
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: vm-runner-windows
+    timeout-minutes: 30
+    steps:
+      - name: Setup EDAMAME Posture
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+          edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+          edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          edamame_id: ${{ github.run_id }}-publish-chocolatey
+          auto_remediate: true
+          network_scan: true
+          auto_whitelist: true
+          auto_whitelist_artifact_name: edamame-auto-whitelist-publish-channels-chocolatey
+          wait_for_api: true
+          wait_repository: edamametechnologies/edamame_core
+          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          wait_for_https: true
+          packet_capture: true
+          vulnerability_detection: true
+          vulnerability_detection_interval: "60"
+          agentic_mode: analyze
+          agentic_provider: edamame
+          agentic_interval: 600
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download and verify the release's Windows binary
+        id: exe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          SUMS_SHA256: ${{ inputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          args=(--sums-sha256 "$SUMS_SHA256")
+          [[ -n "$SUMS_SHA256" ]] || args=()
+          line=$(bash .github/scripts/verified_release_assets.sh ${args[@]+"${args[@]}"} \
+            "${GITHUB_REPOSITORY}" "v${VERSION}" "$RUNNER_TEMP/exe" \
+            "edamame_posture-${VERSION}-x86_64-pc-windows-msvc.exe")
+          echo "sha256=${line%% *}" >> "$GITHUB_OUTPUT"
+
+      # chocolatey/publish.ps1 -Mode Promote: nothing pushed when the feed
+      # has the version (approved or in moderation), and a download that is
+      # not the verified binary is refused. A 403 while another version is
+      # in moderation DEFERS the push (chocolatey_deferred.yml retries it
+      # daily): the chocolatey-deferred artifact below is the marker
+      # release_all.sh reads.
+      - name: Publish to Chocolatey
+        id: choco
+        shell: pwsh
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+          CHOCOLATEY_PUSH_CLIENT: ${{ vars.CHOCOLATEY_PUSH_CLIENT || 'in-process' }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          EXPECTED_SHA256: ${{ steps.exe.outputs.sha256 }}
+        run: |
+          ./chocolatey/publish.ps1 -Mode Promote -Version $env:RELEASE_VERSION -ExpectedSha256 $env:EXPECTED_SHA256 -MarkerDir $env:RUNNER_TEMP
+
+      - name: Record the deferred Chocolatey publish (read by edamame_app release_all.sh)
+        if: steps.choco.outputs.result == 'deferred'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chocolatey-deferred
+          path: ${{ runner.temp }}/chocolatey-deferred.json
+          if-no-files-found: error
+
+      - name: Dump EDAMAME Posture sessions
+        if: always()
+        # soft: diagnostic, session and findings dump for debugging the job; the publish steps fail the job on their own
+        continue-on-error: true
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          dump_sessions_log: true
+          dump_vulnerability_findings: true

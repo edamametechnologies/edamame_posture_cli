@@ -1004,6 +1004,56 @@ WantedBy=multi-user.target
     )
 }
 
+/// Asks `done` until it says yes, at most `tries` times, `pause` apart.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn wait_until(tries: u32, pause: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    for attempt in 0..tries {
+        if attempt > 0 {
+            std::thread::sleep(pause);
+        }
+        if done() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Removes the service from launchd and waits until launchd no longer knows
+/// it. `launchctl bootout` can return while the program is still ending, and a
+/// `bootstrap` in that time fails ("Input/output error"): the service was then
+/// neither the old one nor the new one. Also waits when somebody else started
+/// the removal (`brew upgrade`). launchd kills a program that has not ended
+/// after 20 s, so 30 s is enough.
+#[cfg(target_os = "macos")]
+fn launchd_remove(target: &str) {
+    let launchctl = |args: &[&str]| {
+        std::process::Command::new("/bin/launchctl")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    launchctl(&["bootout", target]);
+    if !wait_until(60, std::time::Duration::from_millis(500), || {
+        !launchctl(&["print", target])
+    }) {
+        eprintln!("launchd still lists {} after 30 s.", target);
+    }
+}
+
+/// Loads the LaunchDaemon. launchd can refuse for a moment after a removal,
+/// so a refusal is final only after five tries in 8 s.
+#[cfg(target_os = "macos")]
+fn launchd_bootstrap() -> Result<(), String> {
+    let mut last = Ok(());
+    wait_until(5, std::time::Duration::from_secs(2), || {
+        last = run_tool("/bin/launchctl", &["bootstrap", "system", LAUNCHD_PLIST]);
+        last.is_ok()
+    });
+    last
+}
+
 #[cfg(target_os = "macos")]
 fn install_service(conf: &Path, no_start: bool) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -1016,10 +1066,7 @@ fn install_service(conf: &Path, no_start: bool) -> Result<(), String> {
 
     let target = format!("system/{}", LAUNCHD_LABEL);
     // Re-install / upgrade: unload the previous definition first.
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["bootout", &target])
-        .stderr(std::process::Stdio::null())
-        .status();
+    launchd_remove(&target);
 
     let plist = launchd_plist(LAUNCHD_LABEL, &exe, conf, &workdir);
     std::fs::write(LAUNCHD_PLIST, plist).map_err(|e| format!("{}: {}", LAUNCHD_PLIST, e))?;
@@ -1038,7 +1085,7 @@ fn install_service(conf: &Path, no_start: bool) -> Result<(), String> {
         );
         return Ok(());
     }
-    run_tool("/bin/launchctl", &["bootstrap", "system", LAUNCHD_PLIST])?;
+    launchd_bootstrap()?;
     let _ = run_tool("/bin/launchctl", &["enable", &target]);
     println!(
         "Service {} started. Configuration: {} (after a change: sudo launchctl kickstart -k {}).",
@@ -1053,10 +1100,7 @@ fn install_service(conf: &Path, no_start: bool) -> Result<(), String> {
 fn uninstall_service(conf: &Path, purge: bool) -> Result<(), String> {
     require_root()?;
     let target = format!("system/{}", LAUNCHD_LABEL);
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["bootout", &target])
-        .stderr(std::process::Stdio::null())
-        .status();
+    launchd_remove(&target);
     if Path::new(LAUNCHD_PLIST).exists() {
         std::fs::remove_file(LAUNCHD_PLIST).map_err(|e| format!("{}: {}", LAUNCHD_PLIST, e))?;
     }
@@ -1379,6 +1423,24 @@ fn purge_conf(conf: &Path, purge: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_until_stops_at_the_first_yes_and_at_the_limit() {
+        let none = std::time::Duration::ZERO;
+        let mut asked = 0;
+        assert!(wait_until(5, none, || {
+            asked += 1;
+            asked == 3
+        }));
+        assert_eq!(asked, 3);
+        asked = 0;
+        assert!(!wait_until(5, none, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(asked, 5);
+    }
 
     #[test]
     fn conf_value_matches_the_linux_wrapper_parser() {

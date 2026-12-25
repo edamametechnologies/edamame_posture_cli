@@ -1,0 +1,108 @@
+name: Chocolatey deferred publish
+
+# Chocolatey takes no new version of a package while an earlier one is in
+# moderation. publish_channels.yml (release_all.sh Phase 3a) then records its
+# Chocolatey publish as DEFERRED (a warning, its job summary and the
+# chocolatey-deferred artifact edamame_app's release_all.sh reads) instead of
+# failing the phase (as edamame_cli's).
+#
+# This workflow retries the push every day for the newest published release
+# that carries the Windows binary, while Chocolatey lacks it, and fails (with a
+# Slack alert) once Chocolatey has missed a release for more than
+# MAX_DEFERRED_DAYS: a deferral never becomes a silent skip. It also warns at
+# once when the version in moderation waits for its maintainer. The logic is
+# chocolatey/publish.ps1 -Mode Retry (kept in step with edamame_cli's).
+
+on:
+  schedule:
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  MAX_DEFERRED_DAYS: 7
+
+jobs:
+  retry:
+    name: Retry a deferred Chocolatey publish
+    # Chocolatey is production: main only.
+    if: github.ref == 'refs/heads/main'
+    # Self-hosted Windows: the package is built and pushed with the
+    # Chocolatey CLI. The org IP allow list admits the runner through the
+    # Setup EDAMAME Posture step below, as for every job.
+    runs-on: vm-runner-windows
+    timeout-minutes: 30
+    steps:
+      # First step of every job (rule: edamame_app/self-hosted-runners.mdc,
+      # "applies to all workflow types"): the action's Hub registration is
+      # what admits this runner to the org IP allow list; without it the gh
+      # calls below get the allow list's 403 (edamame_cli's copy of this
+      # workflow, every day from 2026-10-10 to 2026-10-17).
+      - name: Setup EDAMAME Posture
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+          edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+          edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          edamame_id: ${{ github.run_id }}-chocolatey-deferred
+          network_scan: true
+          auto_whitelist: true
+          auto_whitelist_artifact_name: edamame-auto-whitelist-chocolatey-deferred
+          auto_remediate: true
+          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          wait_for_api: true
+          wait_repository: edamametechnologies/edamame_core
+          wait_for_https: true
+          packet_capture: true
+          vulnerability_detection: true
+          vulnerability_detection_interval: "60"
+          agentic_mode: analyze
+          agentic_provider: edamame
+          agentic_interval: 600
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Publish the latest release to Chocolatey when it is deferred
+        shell: pwsh
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+          CHOCOLATEY_PUSH_CLIENT: ${{ vars.CHOCOLATEY_PUSH_CLIENT || 'in-process' }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./chocolatey/publish.ps1 -Mode Retry -MaxDeferredDays $env:MAX_DEFERRED_DAYS -MarkerDir $env:RUNNER_TEMP
+
+      - name: Check job status before posture dump
+        id: job_status_check
+        if: failure()
+        run: echo "job_was_failing=true" >> "$GITHUB_OUTPUT"
+
+      - name: Dump EDAMAME Posture sessions
+        id: dump_sessions
+        if: always()
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          dump_sessions_log: true
+          promote_exceptions: ${{ vars.EDAMAME_AUTO_WHITELIST_PROMOTE_EXCEPTIONS }}
+          dump_vulnerability_findings: true
+          exit_on_vulnerability_findings: true
+
+  notify:
+    name: Slack alert
+    needs: [retry]
+    if: always() && github.event_name != 'pull_request'
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
+    with:
+      results: ${{ toJSON(needs) }}
+    secrets:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

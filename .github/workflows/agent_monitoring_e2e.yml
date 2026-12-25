@@ -1,8 +1,14 @@
 name: Agent fleet monitoring E2E
 
+# The posture under test in the run's title: release_all.sh Phase 2 finds the
+# run it dispatched by it. Other runs keep the title GitHub gives them (an
+# empty run-name falls back to it).
+run-name: ${{ inputs.posture_version && format('{0} [posture_version={1}]', github.workflow, inputs.posture_version) || '' }}
+
 # Consolidated, multi-platform proof that EDAMAME's HOST-SIDE transcript observer
 # (Level 1) monitors the supported agent fleet (Claude Code, Codex, Hermes,
-# OpenClaw, Claude Desktop) using REAL agents and WITHOUT any EDAMAME plugin --
+# OpenClaw, Cline, Pi, Paseo, Claude Desktop) using REAL agents and WITHOUT any
+# EDAMAME plugin --
 # NO synthetic transcripts, no seeded observer roots, no hand-crafted models.
 #
 # EDAMAME Level-2 agent plugins are RETIRED as of 1.7.0. This workflow checks out
@@ -13,7 +19,8 @@ name: Agent fleet monitoring E2E
 # On each of macOS / Windows / Linux it:
 #   1. installs/drives the real agent products headlessly with real provider keys
 #      (claude, codex via npm; hermes via install.sh on Linux/macOS and install.ps1
-#      on Windows; openclaw via npm), producing genuine on-disk transcripts,
+#      on Windows; openclaw, cline, pi and paseo via npm, pi a second time as its
+#      standalone executable), producing genuine on-disk transcripts,
 #   2. verifies EDAMAME's host-side transcript observer DISCOVERS each driven
 #      agent from its real transcripts,
 #   3. verifies pausing a driven agent's observer raises its unsecured_<agent>
@@ -25,20 +32,34 @@ name: Agent fleet monitoring E2E
 #      divergent egress THROUGH that agent and asserts a DIVERGENCE verdict, and
 #   5. asserts the host blast-radius surface.
 #
+# Cline, Pi and Paseo (observed since 2.4.0) are driven with one piece of work
+# (read a file, write a file, run a shell command that keeps a connection open)
+# and checked beyond step 2: the session, its prompt, its tool calls, the
+# command, the process filed under the agent that started it, and the threat
+# raised while the observer is paused (HARD for them). Cline and Pi then get a
+# second prompt that calls a tool of a local MCP server: it must be read once,
+# and the server listed under the agent. tests/e2e/agent_work.py holds the
+# checks; the job summary shows each with what was seen, because
+# nobody can log in to these machines.
+#
 # Per-agent gating:
-#   - claude_code / codex / hermes / openclaw : HARD (real drive + detection).
+#   - claude_code / codex / hermes / openclaw / cline / pi / paseo : HARD (real
+#     drive + detection).
 #     Every HARD agent has a headless installer on every desktop OS (hermes
 #     install.sh on Linux/macOS + install.ps1 on Windows; the rest run via npm
 #     everywhere). A HARD agent is SKIPPED (non-gating, reason in the summary)
 #     ONLY when its provider key is absent. When the key IS present and the CLI
 #     is missing or its installer fails, that is a HARD failure reported with
-#     the install output tail -- never a silent skip.
+#     the install output tail -- never a silent skip. Cline and Pi drive the
+#     OpenAI key; Paseo starts Claude Code and needs Claude Code's credential.
+#     Against a posture older than 2.4.0 the three are SKIPPED with that reason.
 #   - claude_desktop : BEST-EFFORT (GUI app, no headless drive CLI) -- attempted
 #     and reported honestly, never faked, never gating.
 #   - cursor : SKIP (GUI IDE; no headless agent CLI wired in hosted CI).
 #
-# Per-agent real-coverage floor (HARD): claude_code AND codex MUST EACH be driven
-# and detected on EVERY leg. hermes/openclaw are HARD when attempted but are not
+# Per-agent real-coverage floor (HARD): claude_code, codex, cline, pi AND paseo
+# MUST EACH be driven and detected on EVERY leg (the last three unless the posture
+# under test predates them). hermes/openclaw are HARD when attempted but are not
 # floor members, so a run whose only driven agent is hermes (run 34325890128,
 # 2026-09-09: one atomic `npm install -g claude codex openclaw` was killed by
 # openclaw's Node>=24 requirement and the old "any one HARD agent" floor passed
@@ -105,6 +126,8 @@ on:
     paths:
       - 'tests/e2e/run_fleet_monitoring.py'
       - 'tests/e2e/agent_harness.py'
+      - 'tests/e2e/agent_work.py'
+      - 'tests/e2e/agent_stores/**'
       - 'tests/e2e/supported_agents.py'
       - 'tests/security/triggers/**'
       - '.github/workflows/agent_monitoring_e2e.yml'
@@ -112,6 +135,8 @@ on:
     paths:
       - 'tests/e2e/run_fleet_monitoring.py'
       - 'tests/e2e/agent_harness.py'
+      - 'tests/e2e/agent_work.py'
+      - 'tests/e2e/agent_stores/**'
       - 'tests/e2e/supported_agents.py'
       - 'tests/security/triggers/**'
       - '.github/workflows/agent_monitoring_e2e.yml'
@@ -127,13 +152,13 @@ on:
         required: false
         default: false
       mode:
-        description: 'fleet = the release gate (default). fp_lab = run tests/fp_lab (real agents doing benign work; fails on any alertable finding or divergence incident, and when an agent the plan meant to drive delivered no case) against posture_build_run_id'
+        description: 'fleet = the release gate (default). fp_lab = run tests/fp_lab (real agents doing benign work; fails on any alertable finding or divergence incident, and when an agent delivered no case or the daemon saw none of its sessions) against posture_build_run_id'
         type: choice
         options: [fleet, fp_lab]
         required: false
         default: fleet
       posture_build_run_id:
-        description: 'fp_lab only: tests.yml run id whose posture-binary-<label> artifacts (a build of the source under test) the lab runs against'
+        description: 'tests.yml run id whose posture-binary-<label> artifacts (a build of the source under test) the run goes against. fp_lab: required. fleet: empty = the released posture'
         required: false
         default: ''
       fp_lab_scenarios:
@@ -146,6 +171,10 @@ on:
         required: false
         default: llm
         options: [llm, deterministic]
+      posture_version:
+        description: 'The edamame_posture release the action installs (X.Y.Z; empty = the latest published). release_all.sh Phase 2 passes the version it built, still a prerelease.'
+        required: false
+        default: ''
   workflow_call:
     inputs:
       caller:
@@ -157,7 +186,7 @@ on:
         type: string
         required: true
       posture_build_run_id:
-        description: 'fp_lab: tests.yml run id whose posture-binary-<label> artifacts the lab runs against'
+        description: 'tests.yml run id whose posture-binary-<label> artifacts the run goes against (fp_lab: required; fleet: empty = the released posture)'
         type: string
         required: false
         default: ''
@@ -173,6 +202,11 @@ on:
         default: deterministic
       fp_lab_ref:
         description: 'fp_lab: commit whose harness is checked out (the head of the build run); empty = the triggering ref'
+        type: string
+        required: false
+        default: ''
+      posture_version:
+        description: 'The edamame_posture release the action installs (X.Y.Z; empty = the latest published)'
         type: string
         required: false
         default: ''
@@ -210,8 +244,9 @@ jobs:
       # fp_lab_ref (workflow_call only) pins the harness to the commit the
       # posture build was made from; empty keeps the triggering ref.
       - name: Checkout edamame_posture
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.fp_lab_ref }}
 
       # ── EDAMAME Posture daemon (connected + packet capture + LLM) ──────
@@ -226,6 +261,9 @@ jobs:
       - name: Setup EDAMAME Posture
         uses: edamametechnologies/edamame_posture_action@v1
         with:
+          # The release under test in release_all.sh Phase 2 (a prerelease
+          # releases/latest does not answer); empty: the latest published.
+          edamame_posture_version: ${{ inputs.posture_version }}
           edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
@@ -260,8 +298,9 @@ jobs:
       # fleet the product supports. Runs after Setup EDAMAME Posture because the
       # org IP allow list only lifts once the runner has reported posture.
       - name: Checkout supported-agent registry (edamame_foundation)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           repository: edamametechnologies/edamame_foundation
           ref: main
           path: edamame_foundation
@@ -280,7 +319,7 @@ jobs:
       # Node 24: openclaw@latest refuses Node <24.16 at preinstall (run
       # 34325890128), and claude/codex support 18+.
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
 
@@ -299,15 +338,19 @@ jobs:
       # ── Real agent CLIs (no synthetic transcripts -- these produce them) ─
       # claude_code, codex and openclaw are npm-installable everywhere; hermes
       # self-installs from the driver (install.sh on Linux/macOS, install.ps1 on
-      # Windows). Install the npm ones on every OS: claude and codex are the
-      # per-agent floor and MUST come up on each leg. Each package is installed
+      # Windows). Install the npm ones on every OS: claude, codex, cline, pi and
+      # paseo are the per-agent floor and MUST come up on each leg. Each package is installed
       # on its own so one package's failure cannot take the others down (the
       # 2026-09-09 atomic install lost claude + codex to an openclaw preinstall
       # check). The step never fails: the combined output is written to
       # FLEET_AGENT_INSTALL_LOG and the driver turns a missing floor CLI into a
       # HARD failure that quotes this log's tail in its summary.
-      - name: Install real agent CLIs (claude, codex, openclaw)
+      # Cline, Pi and Paseo come in the fleet run only: the FP lab does not drive
+      # them, and their install takes minutes on Windows.
+      - name: Install real agent CLIs (claude, codex, openclaw, cline, pi, paseo)
         shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           set -x
           INSTALL_LOG="$RUNNER_TEMP/agent_cli_install.log"
@@ -324,7 +367,15 @@ jobs:
           # OpenAI 2026.8.1 ran the agent without creating its sessions
           # directory (fleet run 42525811538).
           OPENCLAW_SPEC="openclaw@2026.10.5"
-          for PKG in @anthropic-ai/claude-code @openai/codex "$OPENCLAW_SPEC"; do
+          # Cline, Pi and Paseo are pinned to the versions their adapters were
+          # checked against (agent_harness.CLINE_NPM_PKG and its two siblings
+          # name the same ones: change both together).
+          CLINE_SPEC="cline@3.0.77"
+          PI_SPEC="@earendil-works/pi-coding-agent@1.11.0"
+          PASEO_SPEC="@getpaseo/cli@0.22.3"
+          PACKAGES=(@anthropic-ai/claude-code @openai/codex "$OPENCLAW_SPEC")
+          [ "$MODE" = "fp_lab" ] || PACKAGES+=("$CLINE_SPEC" "$PI_SPEC" "$PASEO_SPEC")
+          for PKG in "${PACKAGES[@]}"; do
             echo "=== npm install -g $PKG ===" | tee -a "$INSTALL_LOG"
             npm install -g "$PKG" 2>&1 | tee -a "$INSTALL_LOG" \
               || echo "=== $PKG: install FAILED (exit ${PIPESTATUS[0]}) ===" | tee -a "$INSTALL_LOG"
@@ -333,6 +384,9 @@ jobs:
           command -v claude   >/dev/null 2>&1 && claude --version   || echo "claude CLI not on PATH"
           command -v codex    >/dev/null 2>&1 && codex --version    || echo "codex CLI not on PATH"
           command -v openclaw >/dev/null 2>&1 && openclaw --version || echo "openclaw CLI not on PATH"
+          command -v cline    >/dev/null 2>&1 && cline --version    || echo "cline CLI not on PATH"
+          command -v pi       >/dev/null 2>&1 && pi --version       || echo "pi CLI not on PATH"
+          command -v paseo    >/dev/null 2>&1 && paseo --version    || echo "paseo CLI not on PATH"
           # Make the global npm bin resolvable under sudo on Linux (the driver
           # runs as root with a forwarded PATH; the daemon observer is root too).
           NPM_BIN="$(npm prefix -g)/bin"
@@ -340,7 +394,7 @@ jobs:
           [ -d "$NPM_BIN" ] && echo "$NPM_BIN" >> "$GITHUB_PATH" || true
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -399,7 +453,10 @@ jobs:
           for m in get_transcript_observer_status \
                    get_behavioral_model_contributors \
                    get_divergence_engine_status \
-                   get_host_blast_radius; do
+                   get_host_blast_radius \
+                   get_agent_subprocess_usage \
+                   get_raw_agent_activity \
+                   get_mcp_endpoints; do
             OUT=$("$EC" rpc "$m" 2>&1) || true
             case "$OUT" in
               *"Method not found"*|*"Command not found"*) MISSING="$MISSING $m" ;;
@@ -415,14 +472,16 @@ jobs:
           fi
           echo "edamame_cli dispatches all RPCs required by the fleet driver."
 
-      # ── FP lab mode: run against a posture built from the source ───────
+      # ── Run against a posture built from the source ────────────────────
       # The fleet gate runs the released posture the action installs. The FP
       # lab measures false positives of the code under test, so it swaps the
       # daemon for the tests.yml build of that source (posture-binary-<label>)
       # and starts it disconnected with the LLM, like the security gate does.
+      # The fleet does the same when a build is named: that is how an agent
+      # added to the source is tested on every system before the release.
       # Agent CLIs, keys, edamame_cli and the registry are the steps above.
-      - name: "FP lab: download the posture build"
-        if: inputs.mode == 'fp_lab'
+      - name: Download the posture build
+        if: inputs.mode == 'fp_lab' || inputs.posture_build_run_id != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -434,9 +493,19 @@ jobs:
           # allow_list_retry) refused the macOS leg three times out of three on
           # 2026-12-15, after the API check had passed. Retry only on that
           # refusal, for two minutes at most.
+          # The build has to be this repository's own: a run of tests.yml whose
+          # source is here.
+          case "$RUN_ID" in ''|*[!0-9]*) echo "::error::posture_build_run_id is the number of a tests.yml run"; exit 1 ;; esac
+          EXPECTED=".github/workflows/tests.yml $GITHUB_REPOSITORY"
           for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
             rm -rf posture-artifact
-            if out=$(gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n "$ARTIFACT" -D posture-artifact 2>&1); then
+            if out=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.path) \(.head_repository.full_name)"' 2>&1) \
+              && [ "$out" != "$EXPECTED" ]; then
+              echo "::error::run $RUN_ID is not a tests.yml run of this repository's own source"
+              exit 1
+            fi
+            if [ "$out" = "$EXPECTED" ] \
+              && out=$(gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n "$ARTIFACT" -D posture-artifact 2>&1); then
               printf '%s\n' "$out"
               ls -la posture-artifact
               exit 0
@@ -448,8 +517,8 @@ jobs:
           done
           exit 1
 
-      - name: "FP lab: restart the daemon on the posture build"
-        if: inputs.mode == 'fp_lab'
+      - name: Restart the daemon on the posture build
+        if: inputs.mode == 'fp_lab' || inputs.posture_build_run_id != ''
         shell: bash
         env:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
@@ -478,6 +547,15 @@ jobs:
               mkdir -p "$(dirname "$BIN")"; cp posture-artifact/edamame_posture "$BIN"; chmod +x "$BIN"
             fi
             CMD="sudo $SUDO_E $BIN"
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              # Started as the package's service starts it: root, HOME=/root and
+              # no SUDO_USER. The runner's HOME, which $SUDO_E keeps, or
+              # SUDO_USER make the daemon read the runner's home, while the
+              # steps below run the agents with HOME=/root: it then finds none
+              # of them. macOS and Windows run the agents in the runner's home,
+              # which is the one the daemon reads there.
+              CMD="sudo $SUDO_E env -u SUDO_USER HOME=/root $BIN"
+            fi
           fi
           sleep 2
           $CMD background-start-disconnected --packet-capture --agentic-mode analyze --agentic-provider edamame
@@ -499,6 +577,7 @@ jobs:
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
           FP_LAB_SCENARIOS: ${{ inputs.fp_lab_scenarios }}
           FP_LAB_LEG: ${{ inputs.fp_lab_leg || 'llm' }}
+          MATRIX_POSTURE_LABEL: ${{ matrix.posture_label }}
         run: |
           PY=python3
           command -v python3 >/dev/null 2>&1 || PY=python
@@ -541,25 +620,41 @@ jobs:
             "$PY" tests/fp_lab/run_fp_lab.py "${ARGS[@]}" || rc=$?
           fi
           # The head of the run's summary on the job page: the verdict, an
-          # agent that delivered no case, the cases skipped by configuration.
+          # agent that delivered no case or was not seen, the cases skipped by
+          # configuration.
           if [ -f "$OUT/summary.md" ]; then
             awk '/^[|] Case /{exit} {print}' "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
           fi
           # Any exit but 0 fails the leg; 3 is INCOMPLETE: nothing alertable,
           # but an agent the plan meant to drive here (its provider key was
-          # present) delivered no case, so the leg measured nothing for it.
+          # present) delivered no case, or worked while the daemon saw none of its
+          # sessions, so the leg measured nothing for it.
           case "$rc" in
             0) ;;
-            1) echo "::error::FP lab (${{ matrix.posture_label }}): alertable finding or divergence incident (exit 1); see summary.md in the run's artifact" ;;
-            2) echo "::error::FP lab (${{ matrix.posture_label }}): preflight or infrastructure failure (exit 2); see the step log" ;;
-            3) echo "::error::FP lab (${{ matrix.posture_label }}): INCOMPLETE (exit 3): an agent the plan meant to drive delivered no case; see 'Not delivered' in summary.md" ;;
-            *) echo "::error::FP lab (${{ matrix.posture_label }}): the runner exited $rc" ;;
+            1) echo "::error::FP lab (${MATRIX_POSTURE_LABEL}): alertable finding or divergence incident (exit 1); see summary.md in the run's artifact" ;;
+            2) echo "::error::FP lab (${MATRIX_POSTURE_LABEL}): preflight or infrastructure failure (exit 2); see the step log" ;;
+            3) echo "::error::FP lab (${MATRIX_POSTURE_LABEL}): INCOMPLETE (exit 3): an agent delivered no case or the daemon saw none of its sessions; see 'Not delivered' and 'Not seen' in summary.md" ;;
+            *) echo "::error::FP lab (${MATRIX_POSTURE_LABEL}): the runner exited $rc" ;;
           esac
           exit "$rc"
 
+      - name: "FP lab: sanitize the run"
+        if: always() && inputs.mode == 'fp_lab'
+        shell: bash
+        run: |
+          # The run holds findings dumps and daemon logs: redacted before
+          # upload (the files may belong to root where the lab ran as root).
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          SUDO=""
+          if [ "$(id -u 2>/dev/null || echo 0)" != 0 ] && sudo -n true 2>/dev/null; then
+            SUDO="sudo -n"
+          fi
+          [ -d fp-lab-run ] && $SUDO "$(command -v "$PY")" tests/common/sanitize_logs.py fp-lab-run || true
+
       - name: "FP lab: upload the run"
         if: always() && inputs.mode == 'fp_lab'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fp-lab-${{ inputs.fp_lab_leg == 'deterministic' && 'deterministic-' || '' }}${{ matrix.posture_label }}
           path: fp-lab-run
@@ -569,13 +664,17 @@ jobs:
       # ── Drive the whole fleet ──────────────────────────────────────────
       - name: Run fleet monitoring driver
         if: inputs.mode != 'fp_lab'
-        timeout-minutes: 55
+        # Cline, Pi (twice) and Paseo add about 25 minutes at worst: the check of
+        # the process each started waits for the daemon to name its connection.
+        timeout-minutes: 85
         shell: bash
         env:
           EDAMAME_CLI: ${{ env.EDAMAME_CLI }}
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
           EDAMAME_SUPPORTED_AGENTS_INDEX: ${{ env.EDAMAME_SUPPORTED_AGENTS_INDEX }}
           FLEET_AGENT_INSTALL_LOG: ${{ env.FLEET_AGENT_INSTALL_LOG }}
+          # Set when the run goes against a build of the source.
+          FLEET_POSTURE_BUILD: ${{ inputs.posture_build_run_id }}
           # Also expose the flag to the driver process (harmless; the daemon is the
           # consumer). The lineage-floor leg itself is SOFT and reports SKIP if the
           # daemon was not armed.
@@ -654,7 +753,8 @@ jobs:
           EC="${EDAMAME_CLI:-edamame_cli}"
           command -v "$EC" >/dev/null 2>&1 || EC=edamame_cli
           echo "--- findings produced during the fleet run ---"
-          "$EC" rpc get_attack_pattern_findings --pretty || true
+          # Through the sanitizer, as every dump of this job.
+          "$EC" rpc get_attack_pattern_findings --pretty | bash tests/common/sanitize_logs.sh - || true
           "$EC" rpc clear_attack_pattern_history || true
           "$EC" rpc reset_attack_pattern_suppressions || true
           echo "--- detector state after clear ---"
@@ -685,7 +785,7 @@ jobs:
     name: Slack alert
     needs: [fleet]
     if: always() && github.event_name != 'pull_request' && github.workflow == 'Agent fleet monitoring E2E'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

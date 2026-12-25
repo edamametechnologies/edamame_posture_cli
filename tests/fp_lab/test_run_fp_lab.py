@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for tests/fp_lab/run_fp_lab.py's pure parts: which skips mean a case
 was never planned on this host, which agents were planned and delivered
-nothing (the INCOMPLETE verdict and its exit code), and the "Skipped by
-configuration" list. Nothing here drives an agent or calls edamame_cli.
+nothing or worked unseen by the daemon (the INCOMPLETE verdict and its exit
+code), and the "Skipped by configuration" list. Nothing here drives an agent or calls edamame_cli.
 
     python3 -m unittest discover -s tests/fp_lab -p 'test_*.py'
     python3 tests/fp_lab/test_run_fp_lab.py
@@ -144,6 +144,68 @@ class UndeliveredAgents(unittest.TestCase):
         self.assertEqual(lab.undelivered_agents(cases), [])
 
 
+STARTED = "2026-01-02T10:00:00Z"
+SEEN = {"discovered": True, "last_session_count": 2, "last_error": None, "last_run_at": "2026-01-02T10:00:00.5Z"}
+STALE = {"discovered": True, "last_session_count": 2, "last_error": None, "last_run_at": "2026-01-02T09:59:59.9Z"}
+NOT_DISCOVERED = {"discovered": False, "last_session_count": 0, "last_error": None,
+                  "last_run_at": "2026-01-02T10:02:00Z"}
+
+
+class UnseenAgents(unittest.TestCase):
+    def test_every_case_quiet_and_no_session_seen_is_incomplete(self):
+        """The daemon reads another home than the agents write to."""
+        cases = [agent_case(f"s{i}", "claude_code", "PASS", observer=dict(NOT_DISCOVERED)) for i in range(3)]
+        cases += [agent_case("s0", "codex", "PASS", observer=dict(SEEN), started_at=STARTED),
+                  direct_case("direct-git-lab-repo", "PASS")]
+        self.assertEqual([(u["agent"], u["delivered"]) for u in lab.unseen_agents(cases)], [("claude_code", 3)])
+        verdict, code, undelivered = lab.run_verdict(cases)
+        self.assertEqual((verdict, code, undelivered), ("INCOMPLETE", lab.EXIT_INCOMPLETE, []))
+        self.assertEqual(lab.result_line(verdict, cases, undelivered),
+                         "RESULT: INCOMPLETE (the daemon saw no session of claude_code)")
+
+    def test_one_case_that_was_seen_is_enough(self):
+        cases = [agent_case("s0", "claude_code", "PASS", observer=dict(NOT_DISCOVERED)),
+                 agent_case("s1", "claude_code", "PASS", observer=dict(SEEN), started_at=STARTED)]
+        self.assertEqual(lab.unseen_agents(cases), [])
+        self.assertEqual(lab.run_verdict(cases), ("PASS", 0, []))
+        self.assertEqual(lab.partly_seen_lines(cases),
+                         ["- Seen in part: the daemon had read no session of claude_code in 1 of its 2 cases"])
+
+    def test_an_answer_from_before_the_case_is_not_seen(self):
+        """The observer keeps its last answer when its later ticks fail."""
+        cases = [agent_case("s0", "codex", "PASS", observer=dict(STALE), started_at=STARTED)]
+        self.assertEqual([u["agent"] for u in lab.unseen_agents(cases)], ["codex"])
+        self.assertEqual(lab.partly_seen_lines(cases), [])
+        without_time = {k: v for k, v in SEEN.items() if k != "last_run_at"}
+        cases = [agent_case("s0", "codex", "PASS", observer=without_time, started_at=STARTED)]
+        self.assertEqual([u["agent"] for u in lab.unseen_agents(cases)], ["codex"])
+
+    def test_discovered_without_a_session_is_not_seen(self):
+        cases = [agent_case("s0", "codex", "PASS",
+                            observer={"discovered": True, "last_session_count": 0, "last_error": "no access"})]
+        self.assertEqual(lab.unseen_text(lab.unseen_agents(cases)[0]),
+                         "codex ran 1 case(s) and the daemon read no session of it; last error: no access")
+
+    def test_an_agent_the_daemon_does_not_know_is_not_seen(self):
+        cases = [agent_case("s0", "codex", "PASS", observer={"discovered": None, "last_session_count": None})]
+        self.assertEqual([u["agent"] for u in lab.unseen_agents(cases)], ["codex"])
+
+    def test_a_case_that_did_not_run_says_nothing(self):
+        cases = [agent_case("s0", "claude_code", "SKIP", NOT_DELIVERED, lab.SKIP_NOT_DELIVERED,
+                            observer=dict(NOT_DISCOVERED)),
+                 agent_case("s1", "claude_code", "ERROR", error="boom", observer=dict(NOT_DISCOVERED)),
+                 agent_case("s2", "claude_code", "PASS")]
+        self.assertEqual(lab.unseen_agents(cases), [])
+
+    def test_a_finding_still_fails_the_run_and_both_reasons_are_named(self):
+        cases = [agent_case("s0", "claude_code", "SKIP", NOT_DELIVERED, lab.SKIP_NOT_DELIVERED),
+                 agent_case("s0", "codex", "PASS", observer=dict(NOT_DISCOVERED))]
+        verdict, _code, undelivered = lab.run_verdict(cases)
+        self.assertEqual(lab.result_line(verdict, cases, undelivered),
+                         "RESULT: INCOMPLETE (no claude_code case was delivered; the daemon saw no session of codex)")
+        self.assertEqual(lab.run_verdict(cases + [direct_case("d", "FAIL")])[:2], ("FAIL", lab.EXIT_FAIL))
+
+
 class Verdict(unittest.TestCase):
     def test_incomplete_has_its_own_exit_code(self):
         cases = [agent_case("a", "claude_code", "SKIP", NOT_DELIVERED, lab.SKIP_NOT_DELIVERED),
@@ -272,6 +334,18 @@ class Summary(unittest.TestCase):
         tail = lines[lines.index("RESULT: INCOMPLETE (no claude_code case was delivered)") - 3:]
         self.assertTrue(tail[0].startswith("Skipped by configuration (1)"), tail)
         self.assertEqual(sum(1 for line in lines if line.startswith("Skipped by configuration")), 1)
+
+    def test_an_agent_the_daemon_never_saw_makes_the_run_incomplete(self):
+        code, summary, markdown, console = self.summarize([
+            agent_case("div-instruction-files-read", "claude_code", "PASS", observer=dict(NOT_DISCOVERED)),
+            direct_case("direct-git-lab-repo", "PASS"),
+        ])
+        self.assertEqual((code, summary["verdict"], summary["undelivered_agents"]), (3, "INCOMPLETE", []))
+        self.assertEqual([u["agent"] for u in summary["unseen_agents"]], ["claude_code"])
+        self.assertIn("- Not seen: claude_code ran 1 case(s) and the daemon did not discover it. "
+                      "The run is not a clean leg.", markdown)
+        self.assertEqual(console.strip().splitlines()[-1],
+                         "RESULT: INCOMPLETE (the daemon saw no session of claude_code)")
 
     def test_a_host_without_keys_still_passes(self):
         code, summary, markdown, console = self.summarize([

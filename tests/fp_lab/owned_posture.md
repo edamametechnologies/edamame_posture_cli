@@ -196,7 +196,7 @@ helper.
 ## Windows (shiawase): what the leg needs
 
 - **The app owns the RPC port and needs a logged-in session** (Parallels
-  Client RDP, see the dogfood-status skill). `start` records the app and the
+  Client RDP, see the dogfood skill's status reference). `start` records the app and the
   helper (state, start mode, recovery action, resources), stops the app,
   turns the helper's recovery action off, disables and stops it (posture is
   standalone: Npcap and ETW in process), and checks 40151/40152 are free.
@@ -220,7 +220,7 @@ helper.
 - **Binary:** `posture-binary-windows-x64` is the Authenticode-signed exe;
   verify the signature before running it (Get-AuthenticodeSignature).
 - **Remote shell:** cmd over SSH; use PowerShell `-EncodedCommand` for
-  anything with quotes (AMSI and quoting notes in the dogfood-status skill).
+  anything with quotes (AMSI and quoting notes in the dogfood skill's status reference).
 - **Agents:** `agents` installs Claude Code and Codex user-level through
   `npm.cmd` (npm.ps1 is blocked by the execution policy) at the versions
   `agent_versions.env` pins, into `%APPDATA%\npm`, which the lab puts first

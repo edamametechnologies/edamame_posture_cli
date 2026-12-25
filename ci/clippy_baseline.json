@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "clippy": "clippy 0.1.100 (20ddd01716 2026-11-25)",
+  "note": "Counts of `cargo clippy` warnings per lint (ci/clippy_ratchet.py). Lower a count when you remove warnings: python3 ci/clippy_ratchet.py update <clippy JSON>.",
+  "total": 51,
+  "lints": {
+    "clippy::cmp_owned": 7,
+    "clippy::comparison_to_empty": 4,
+    "clippy::field_reassign_with_default": 4,
+    "clippy::needless_borrows_for_generic_args": 1,
+    "clippy::needless_return": 19,
+    "clippy::question_mark": 1,
+    "clippy::redundant_closure": 1,
+    "clippy::redundant_pattern_matching": 1,
+    "clippy::single_component_path_imports": 2,
+    "clippy::single_match": 1,
+    "clippy::too_many_arguments": 3,
+    "clippy::type_complexity": 1,
+    "clippy::undocumented_unsafe_blocks": 6
+  }
+}

@@ -2,6 +2,9 @@ on:
   push:
     branches: [ dev, main ]
   pull_request:
+  # A required check of main's ruleset: the merge queue needs it reported
+  # on the merge group too.
+  merge_group:
 
 # Auto cancel previous runs if they were not completed.
 concurrency:
@@ -10,16 +13,18 @@ concurrency:
 
 name: Rust format
 
+permissions:
+  contents: read
+
 jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
 
-    # CI-3 / SG-002: secrets are step-scoped, not job-scoped. The envcrypt
-    # compile inputs live on the one step that compiles (`cargo hack check`);
-    # fmt / install steps see no secrets. LLM API keys are not used by any
-    # step this workflow runs and are deliberately absent.
-    
+    # No credential and no secret but the Hub PIN: cargo fmt reads this
+    # repository's sources only (it lists the packages with cargo metadata
+    # --no-deps) and never fetches the private crates. The token and the
+    # build-time secrets are in the queue job, on the steps that compile.
     steps:
 
       - name: Setup EDAMAME Posture
@@ -30,19 +35,101 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}
           checkout: true
-          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          persist_credentials: false
           wait_for_api: true
-          wait_repository: edamametechnologies/edamame_core
 
-      - name: Configure Git Authentication to import private crates
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
+
+      # Every continue-on-error carries a `# soft: <class>, <reason>` line
+      # (diagnostic, judged-elsewhere or matrix-experimental); a
+      # judged-elsewhere step needs a later step or job that fails on its
+      # outcome. A gate made soft without one looks green when it failed.
+      - name: Check soft (continue-on-error) steps
         run: |
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          python3 -m unittest discover -s ci -p 'test_soft_step_lint.py'
+          python3 ci/soft_step_lint.py
+
+      # The steps that give a job the private-crate token, run offline as
+      # GitHub runs them, and a lint: a secret does not go on a command line.
+      - name: Check the git credential steps
+        run: bash ci/test_git_credentials_steps.sh
+
+      # The log sanitizer's own tests (tests/common/sanitize_logs.py).
+      - name: Test the log sanitizer
+        run: |
+          python3 -m unittest discover -s tests/common -p 'test_sanitize_logs.py' -v
+
+      # The checks of the agent fleet (tests/e2e/agent_work.py) against a daemon
+      # that answers from a table: each has to fail on a wrong answer.
+      - name: Test the agent fleet's checks
+        run: |
+          python3 -m unittest discover -s tests/e2e -p 'test_agent_work.py' -v
 
       - run: rustup component add rustfmt
 
       - name: Check code format
         run: |
           cargo fmt --all -- --check
+
+  # The merge queue's half of the required checks. cargo hack check takes most
+  # of this workflow's time: it runs on merge groups and on pushes, and the
+  # job's `if:` skips it on pull requests. A job skipped by its `if:` reports
+  # success, so the required check "Check all features" passes on the pull
+  # request, and the queue checks the merged result before main moves. Keep
+  # this job out of the `needs:` of a job that must run on pull requests: a
+  # skipped job skips its dependents. Both jobs are required checks of main's
+  # ruleset, which names each by its `name:` (renaming a job renames its
+  # check).
+  all_features:
+    name: Check all features
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Setup EDAMAME Posture
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+          edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+          edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          edamame_id: ${{ github.run_id }}-all-features
+          checkout: true
+          persist_credentials: false
+          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          wait_for_api: true
+          wait_repository: edamametechnologies/edamame_core
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
+
+      - name: Configure Git Authentication to import private crates
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
+        run: |
+          # git reads the token through a credential helper, from a file only this
+          # account can read. The empty helper first drops the system's and the
+          # account's own (osxkeychain, manager).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          (umask 077 && printf '%s' "$DEV_GITHUB_TOKEN" > "$tok")
+          git config --global --replace-all credential.https://github.com.helper ''
+          git config --global --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # cargo fetches through the git CLI, and so through that helper.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
         run: |
@@ -51,7 +138,7 @@ jobs:
 
       - name: Install cargo-hack
         run: |
-          cargo install -f cargo-hack
+          cargo install -f cargo-hack --version 0.6.48 --locked
   
       - name: Check all features
         # envcrypt consumes these at compile time (envc! fails the build when
@@ -70,4 +157,18 @@ jobs:
           LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
           MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         run: |
-          cargo hack check --all-features --all-targets
+          cargo hack check --locked --all-features --all-targets
+
+  # The credential test on macOS, where the setup and cleanup steps it runs
+  # also run under /bin/bash 3.2 (a second pass when the PATH's bash is a
+  # newer one): the job above has no bash 3.2.
+  git-credential-steps-macos:
+    name: Git credential steps (macOS, /bin/bash 3.2)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check the git credential steps
+        run: bash ci/test_git_credentials_steps.sh

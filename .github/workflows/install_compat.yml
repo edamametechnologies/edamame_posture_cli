@@ -35,12 +35,18 @@ on:
       - 'install.sh'
       - 'linux/**'
       - 'tests/installer/**'
+      - 'tests/release/**'
+      - 'chocolatey/**'
+      - '.github/scripts/**'
       - '.github/workflows/install_compat.yml'
   pull_request:
     paths:
       - 'install.sh'
       - 'linux/**'
       - 'tests/installer/**'
+      - 'tests/release/**'
+      - 'chocolatey/**'
+      - '.github/scripts/**'
       - '.github/workflows/install_compat.yml'
   schedule:
     - cron: '30 */6 * * *'
@@ -62,7 +68,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Syntax
         run: |
@@ -85,6 +93,45 @@ jobs:
               "$shell" "tests/installer/$suite"
               echo "::endgroup::"
             done
+          done
+
+      # PowerShell refuses a whole file that does not parse, every mode of it
+      # (2026-12-19: three publish.ps1 did not load).
+      # Parse every .ps1 here, where pwsh is preinstalled, so a parse error
+      # fails the change instead of a release. tests/release's
+      # ps1_variable_colon_test.sh guards the commonest shape offline.
+      - name: PowerShell parse check
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path . -Recurse -File -Include *.ps1, *.psm1 |
+            Where-Object { $_.FullName -notmatch '[\\/](\.git|node_modules|target|build)[\\/]' })
+          $failed = 0
+          foreach ($f in $files) {
+            $tokens = $null
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+              foreach ($e in $errs) {
+                Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              }
+              $failed++
+            } else {
+              Write-Host "parsed: $($f.FullName)"
+            }
+          }
+          Write-Host "$($files.Count) PowerShell file(s), $failed that do not parse"
+          if ($failed -gt 0) { exit 1 }
+
+      # The scripts publish_channels.yml and the release workflows run to
+      # write the stable package channels (fake deb-s3, gh, a local tap).
+      - name: Release channel scripts
+        run: |
+          set -euo pipefail
+          for suite in tests/release/*.sh; do
+            echo "::group::$suite"
+            bash "$suite"
+            echo "::endgroup::"
           done
 
   compat:
@@ -117,7 +164,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install the latest release with this install.sh (connected mode)
         env:
@@ -348,7 +397,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       # Plain release URLs, not the GitHub API: the org's IP allow list
       # refuses API calls from hosted runners (HTTP 403).

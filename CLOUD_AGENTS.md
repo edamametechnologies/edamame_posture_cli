@@ -126,8 +126,10 @@ Behavioral (two-plane) monitoring of the agent's *own* activity is **automatic a
 plugin**: EDAMAME's host-side transcript observer reads any discovered agent's session
 transcripts directly and correlates that reasoning-plane intent against the live system-plane
 telemetry `edamame_posture` already collects. Any supported agent whose transcripts are on the
-host (Cursor, Claude Code, Claude Desktop, Codex, Hermes, OpenClaw) is monitored the moment it
-is discovered on disk, and a compromised agent cannot pause or silence that observation.
+host (Cursor, Claude Code, Claude Desktop, Codex, Hermes, OpenClaw, Cline, Pi) is monitored the
+moment it is discovered on disk, and a compromised agent cannot pause or silence that observation.
+Paseo is detected too: the Claude Code, Codex and Pi sessions it starts are read from those
+agents' own transcripts, and the agents it starts that are not in this list are not read.
 
 The matching EDAMAME agent integrations below are **optional and additive** — they do not
 provide the core monitoring. They extend it only where the host observer cannot reach:

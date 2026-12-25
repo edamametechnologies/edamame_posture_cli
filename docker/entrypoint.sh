@@ -11,7 +11,14 @@ if [ -n "$DEV_GITHUB_TOKEN" ]; then
   echo "Configuring Git authentication..."
   git config --global user.email "dev@edamame.tech"
   git config --global user.name "EDAMAME Dev Local"
-  git config --global url."https://edamamedev:${DEV_GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"
+  # git reads the token through a credential helper, from the container's
+  # environment.
+  git config --global --replace-all credential.https://github.com.helper ''
+  # shellcheck disable=SC2016  # the helper's shell expands $1 and $DEV_GITHUB_TOKEN
+  git config --global --add credential.https://github.com.helper \
+    '!f() { test "$1" = get || exit 0; echo username=edamamedev; echo "password=$DEV_GITHUB_TOKEN"; }; f'
+  # cargo fetches through the git CLI, and so through that helper.
+  export CARGO_NET_GIT_FETCH_WITH_CLI=true
 else
   echo "DEV_GITHUB_TOKEN not provided, skipping Git authentication configuration."
   echo "Build might fail if private crates are required."

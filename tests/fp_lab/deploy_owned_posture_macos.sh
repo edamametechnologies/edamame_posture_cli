@@ -22,8 +22,8 @@
 #   run [args]       start run_fp_lab.py detached (args go to `run`)
 #   wait <run>       follow a detached run until its summary exists, print it
 #                    and its verdict; ends 3 when the run is INCOMPLETE (an
-#                    agent the plan meant to drive delivered no case: not a
-#                    clean leg), 2 without a summary or verdict, else 0
+#                    agent delivered no case or was not seen by the daemon:
+#                    not a clean leg), 2 without a summary or verdict, else 0
 #   collect <run>    copy the run back and shape attack-pattern candidates here
 #   stop             stop and remove posture, re-enable the helper, relaunch the
 #                    app, delete the keys, verify
@@ -76,8 +76,8 @@ die() { echo "deploy_owned_posture_macos: $*" >&2; exit 2; }
 say() { echo "== $*" >&2; }
 # leg_verdict <run> <summary.md text>: the verdict the runner wrote, as the
 # last line of `wait` (deploy_owned_posture.sh has the same function).
-# INCOMPLETE (run_fp_lab.py exit 3: an agent the plan meant to drive
-# delivered no case) is not a clean leg and ends `wait` with 3; PASS and FAIL
+# INCOMPLETE (run_fp_lab.py exit 3: an agent delivered no case
+# or was not seen by the daemon) is not a clean leg and ends `wait` with 3; PASS and FAIL
 # end it with 0, as before; a summary without a verdict line ends it with 2.
 leg_verdict() {
   local v
@@ -85,7 +85,7 @@ leg_verdict() {
   [[ -n "$v" ]] || die "$1: the summary has no verdict line: the leg is not known to be clean"
   echo "== $1: verdict $v"
   if [[ "$v" == INCOMPLETE ]]; then
-    echo "== $1: INCOMPLETE is not a clean leg: an agent delivered no case (see \"Not delivered\" in the summary); fix it and run the window again" >&2
+    echo "== $1: INCOMPLETE is not a clean leg: an agent delivered no case or the daemon saw none of its sessions (see \"Not delivered\" and \"Not seen\" in the summary); fix it and run the window again" >&2
     exit 3
   fi
 }

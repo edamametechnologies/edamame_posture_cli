@@ -341,8 +341,8 @@ expected_severity_for() {
 # detection on the github-hosted ubuntu runners (both x64 and arm64)
 # because L7 enrichment + iForest convergence lose the race against
 # the verify window under shared-runner CPU pressure. Per
-# `edamame_app/.cursor/rules/workspace.mdc` ("Self-Hosted Runners"
-# / known transient CI failures), the canonical fix is per-scenario
+# `edamame_app/.cursor/rules/self-hosted-runners.mdc` ("Known transient
+# CI failures"), the canonical fix is per-scenario
 # `POLL_ATTEMPTS` lift on the test side rather than relaxing the
 # deterministic gate.
 scenario_poll_attempts_for() {

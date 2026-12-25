@@ -57,7 +57,7 @@ jobs:
       # The script always comes from the default branch; only the version is
       # read from the commit the release workflow built.
       # First step of every job on a self-hosted runner (rule: edamame_app
-      # workspace.mdc "Self-Hosted Runner Protection" and the IP allow list's
+      # ci-workflows.mdc "Self-Hosted Runner Protection" and the IP allow list's
       # "Required pattern"): the detector watches the job and the Hub admits the
       # runner. The checkout below stays (it needs the tags: fetch-depth 0).
       - name: Setup EDAMAME Posture
@@ -85,12 +85,13 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4.1.2
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       - name: Resolve release tag
         id: tag

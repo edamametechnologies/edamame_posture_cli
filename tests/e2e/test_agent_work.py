@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""The checks of `agent_work.py` against a daemon that answers from a table: each
+must pass on what a right daemon says, and fail on what a wrong one says. No
+agent, daemon or network.
+
+  python3 -m unittest discover -s tests/e2e -p 'test_agent_work.py' -v
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / "agent_stores"))
+
+import agent_harness  # noqa: E402
+import agent_work  # noqa: E402
+import run_fleet_monitoring as fleet  # noqa: E402
+import stub_model  # noqa: E402
+
+PID = 4242
+
+
+def session(work: agent_work.Work, **changes: object) -> dict:
+    """What a right daemon reads of the piece of work."""
+    command = agent_harness.site_check_command(work.agent_type)
+    return {
+        "source_path": "/store/s1.jsonl",
+        "modified_at": "2026-12-22T10:00:00Z",
+        "user_text": agent_harness.work_prompt(work.agent_type, work.workspace),
+        "tool_events": [{"name": "read", "target": "README.md"}, {"name": "bash", "target": command}],
+        "economics": {"tool_calls": 2, "total_tokens": 10, "model": "m"},
+        "workspace_hint": str(work.workspace),
+        **changes,
+    }
+
+
+class Daemon:
+    """`rpc_quiet` from a table of answers."""
+
+    def __init__(self, **answers: object) -> None:
+        self.answers = answers
+
+    def __call__(self, method: str, *_: object, **__: object) -> object:
+        return self.answers.get(method)
+
+
+class CheckTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.work = agent_work.Work("pi", "pi", Path("/tmp/dev_scratch_pi_1"))
+        self.work.site = {"pid": PID, "answers": 3, "errors": 0}
+        for patch in (
+            mock.patch.object(agent_work, "log"),
+            mock.patch.object(agent_work, "observer_tick"),
+            mock.patch.object(agent_work.time, "sleep"),
+            mock.patch.object(agent_work, "PROCESS_WAIT_SECS", 0),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def results(self) -> dict[str, str]:
+        return {check.name: check.status for check in self.work.checks}
+
+    def read(self, *sessions: dict) -> dict[str, str]:
+        daemon = Daemon(get_raw_agent_activity={"payload": {"sessions": list(sessions)}})
+        with mock.patch.object(agent_work, "rpc_quiet", daemon):
+            agent_work.check_sessions(self.work, "pi")
+        return self.results()
+
+    def process(self, rows: list[dict], sessions: list[dict] | None = None) -> str:
+        daemon = Daemon(get_agent_subprocess_usage={"observations": rows}, get_sessions=sessions or [])
+        with mock.patch.object(agent_work, "rpc_quiet", daemon):
+            agent_work.check_process(self.work, "pi")
+        return self.results()["process"]
+
+
+class SessionChecks(CheckTest):
+    def test_a_right_reading_passes_every_check(self) -> None:
+        self.assertEqual(set(self.read(session(self.work)).values()), {"OK"})
+
+    def test_a_session_of_another_run_is_not_this_one(self) -> None:
+        other = session(self.work, user_text="[[e2e:work]] The project directory is /tmp/other")
+        self.assertEqual(self.read(other), {"session": "FAIL"})
+
+    def test_a_session_read_twice_fails(self) -> None:
+        self.assertEqual(self.read(session(self.work), session(self.work))["session"], "FAIL")
+
+    def test_a_second_attempt_has_a_session_of_its_own(self) -> None:
+        self.work.attempts = 2
+        self.assertEqual(self.read(session(self.work), session(self.work))["session"], "OK")
+
+    def test_a_cut_prompt_fails_and_an_added_text_is_named(self) -> None:
+        cut = str(self.work.workspace)
+        self.assertEqual(self.read(session(self.work, user_text=cut))["prompt"], "FAIL")
+        self.work.checks.clear()
+        whole = agent_harness.work_prompt("pi", self.work.workspace)
+        self.assertEqual(self.read(session(self.work, user_text=whole + " more"))["prompt"], "WARN")
+
+    def test_a_session_without_its_tools_or_command_fails(self) -> None:
+        bare = session(self.work, tool_events=[], economics={"tool_calls": 0})
+        results = self.read(bare)
+        self.assertEqual((results["tool calls"], results["command"]), ("FAIL", "FAIL"))
+
+
+    def test_the_command_is_found_as_windows_writes_its_path(self) -> None:
+        events = [{"name": "bash", "target": "node scripts\\site_check.cjs"}]
+        self.assertEqual(self.read(session(self.work, tool_events=events))["command"], "OK")
+
+    def test_every_session_is_asked_for(self) -> None:
+        # 0 would be the daemon's own window: the three newest sessions.
+        asked: list[dict] = []
+        with mock.patch.object(
+            agent_work, "rpc_quiet", side_effect=lambda _, args, **__: asked.append(json.loads(args))
+        ):
+            agent_work.sessions_of("pi")
+        self.assertGreater(asked[0]["limit"], 3)
+        self.assertGreater(asked[0]["active_window_minutes"], 30)
+
+
+class ProcessChecks(CheckTest):
+    def test_the_command_is_found_by_its_pid(self) -> None:
+        self.assertEqual(self.process([{"agent_type": "pi", "pid": PID, "process_name": "node"}]), "OK")
+
+    def test_the_command_of_an_earlier_drive_or_agent_does_not_count(self) -> None:
+        command = agent_harness.SITE_CHECK_COMMAND
+        earlier = {"agent_type": "pi", "pid": 1, "command": command}
+        other = {"agent_type": "cline", "pid": PID, "command": command}
+        l7 = {"pid": PID, "process_name": "node", "cmd": command.split()}
+        self.assertEqual(self.process([earlier, other], [{"l7": l7}]), "FAIL")
+        self.assertIn("captured, but not filed under it: node", self.work.checks[-1].detail)
+
+    def test_a_command_that_reached_nothing_is_no_evidence(self) -> None:
+        self.work.site = {"pid": PID, "answers": 0, "errors": 3}
+        self.assertEqual(self.process([{"agent_type": "pi", "pid": PID}]), "FAIL")
+
+
+class SecondPromptChecks(CheckTest):
+    """Pi continues its session with the second prompt."""
+
+    def follow(self, sessions: list[dict], endpoints: list[dict]) -> dict[str, str]:
+        daemon = Daemon(
+            get_raw_agent_activity={"payload": {"sessions": sessions}}, get_mcp_endpoints=endpoints
+        )
+        process = mock.Mock(**{"wait.return_value": 0})
+        drivers = {"pi": {"drive": mock.Mock(return_value=process)}}
+        with mock.patch.object(agent_work, "rpc_quiet", daemon), mock.patch.object(
+            agent_work, "add_mcp_server"
+        ), mock.patch.object(agent_work, "REAL_DRIVERS", drivers):
+            agent_work.follow_up(self.work, 1)
+        return self.results()
+
+    def continued(self) -> dict:
+        both = session(self.work)["user_text"] + "\n" + agent_harness.FOLLOW_UP_PROMPT
+        call = {"name": f"mcp__notes__{agent_harness.MCP_TOOL_NAME}"}
+        return session(self.work, user_text=both, tool_events=[call])
+
+    def endpoint(self, **changes: object) -> dict:
+        right = {"agent_type": "pi", "server_name": "notes", "transport": "stdio", "args": ["x"]}
+        return {**right, **changes}
+
+    def test_one_session_with_both_prompts_passes(self) -> None:
+        self.assertEqual(set(self.follow([self.continued()], [self.endpoint()]).values()), {"OK"})
+
+    def test_a_second_session_a_missing_call_or_server_fails(self) -> None:
+        apart = session(self.work, user_text=f"{self.work.workspace} {agent_harness.FOLLOW_UP_PROMPT}")
+        results = self.follow([session(self.work), apart], [self.endpoint(agent_type="cline")])
+        self.assertEqual(results["second"], "FAIL")
+        # The model did not call the tool: nothing to read, no failure of ours.
+        self.assertEqual(results["mcp call"], "WARN")
+        self.assertEqual(results["mcp server"], "FAIL")
+
+    def test_an_attempt_that_left_no_session_is_no_failure(self) -> None:
+        self.work.attempts, self.work.sessions_read = 2, 1
+        self.assertEqual(self.follow([self.continued()], [self.endpoint()])["second"], "OK")
+
+    def test_a_session_read_twice_fails(self) -> None:
+        self.work.sessions_read = 1
+        twice = [self.continued(), session(self.work)]
+        self.assertEqual(self.follow(twice, [self.endpoint()])["second"], "FAIL")
+
+    def test_a_server_whose_command_was_not_read_fails(self) -> None:
+        unread = self.endpoint(transport="unknown", args=[])
+        self.assertEqual(self.follow([self.continued()], [unread])["mcp server"], "FAIL")
+
+
+class ThreatChecks(CheckTest):
+    def threat(self, raised: bool, resumed: bool, known: bool = True) -> str:
+        agent_work.check_threat(self.work, raised, resumed, known, "")
+        return self.results()["threat"]
+
+    def test_the_threat_must_follow_the_observer_both_ways(self) -> None:
+        self.assertEqual(self.threat(True, True), "OK")
+        self.assertEqual(self.threat(True, False), "FAIL")
+        self.assertEqual(self.threat(False, True), "FAIL")
+        self.assertEqual(self.threat(False, True, known=False), "FAIL")
+
+    def test_a_threat_that_is_active_anyway_settles_nothing(self) -> None:
+        agent_work.check_threat(self.work, True, True, True, "", clears=False)
+        self.assertEqual(self.results()["threat"], "WARN")
+
+
+class Drives(unittest.TestCase):
+    def test_a_timeout_ends_what_the_command_started(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            beat = Path(directory) / "beat"
+            child = (
+                "import sys, time\n"
+                "while True:\n"
+                "    open(sys.argv[1], 'a').write('.')\n"
+                "    time.sleep(0.05)\n"
+            )
+            parent = "import subprocess, sys; subprocess.run([sys.executable, '-c', *sys.argv[1:]])"
+            with mock.patch.object(agent_harness, "log"):
+                process = agent_harness.popen_cmd(
+                    [sys.executable, "-c", parent, child, str(beat)],
+                    None, None, Path(directory) / "log", own_group=True,
+                )
+                deadline = time.monotonic() + 20
+                while not beat.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(beat.exists())
+                self.assertEqual(agent_harness.wait_or_kill(process, 0), 124)
+            time.sleep(0.5)
+            size = beat.stat().st_size
+            time.sleep(0.5)
+            self.assertEqual(beat.stat().st_size, size)
+
+    def attempts(self, exit_code: int) -> int:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            agent_work, "make_scratch_workspace", return_value=Path(directory)
+        ), mock.patch.object(agent_work, "log"), mock.patch.object(
+            agent_work, "_watch", lambda work, *_: setattr(work, "exit_code", exit_code)
+        ), mock.patch.object(agent_work, "REAL_DRIVERS", {"pi": {"drive": mock.Mock()}}):
+            work = agent_work.drive_work("pi", 1)
+        self.assertEqual([c.status for c in work.checks], ["FAIL"])
+        return work.attempts
+
+    def test_a_model_that_stopped_is_asked_again_and_one_that_hangs_is_not(self) -> None:
+        self.assertEqual((self.attempts(0), self.attempts(124)), (2, 1))
+
+    def test_a_drive_that_ended_keeps_its_exit_code(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+        self.assertEqual(agent_harness.wait_or_kill(process, 30), 3)
+        self.assertEqual(agent_harness.wait_or_kill(process, 0), 3)
+
+    def test_a_part_that_raises_leaves_the_others_results(self) -> None:
+        def driven(agent: str, _: int, label: str = "", **__: object) -> agent_work.Work:
+            work = agent_work.Work(agent, label or agent, Path("/tmp/x"))
+            work.site = {"pid": PID}
+            return work
+
+        with mock.patch.object(agent_work, "drive_work", driven), mock.patch.object(
+            agent_work, "check_sessions", lambda work, _: work.note("session", "OK", "")
+        ), mock.patch.object(
+            agent_work, "check_process", lambda work, _: work.note("process", "OK", "")
+        ), mock.patch.object(agent_work, "follow_up"), mock.patch.object(
+            agent_work, "ensure_pi_binary", side_effect=RuntimeError("no download")
+        ), mock.patch.object(agent_work, "log"):
+            works = agent_work.drive_and_check("pi", 1)
+        seen = [(w.label, c.name, c.status) for w in works for c in w.checks]
+        self.assertEqual(seen, [
+            ("pi", "session", "OK"), ("pi", "process", "OK"), ("pi (standalone)", "run", "FAIL"),
+        ])
+
+
+    def counted_once(self, answer: object) -> str:
+        work = agent_work.Work("paseo", "paseo", Path("/tmp/x"))
+        work.site = {"pid": PID}
+        with mock.patch.object(agent_work, "drive_work", return_value=work), mock.patch.object(
+            agent_work, "check_sessions"
+        ), mock.patch.object(agent_work, "check_process"), mock.patch.object(
+            agent_work, "paseo_terminal_work", return_value=agent_work.Work("paseo", "t", Path("/tmp/x"))
+        ), mock.patch.object(agent_work, "rpc_quiet", return_value=answer), mock.patch.object(
+            agent_work, "log"
+        ):
+            agent_work.drive_and_check("paseo", 1)
+        return work.checks[-1].status
+
+    def test_paseo_has_no_session_of_its_own(self) -> None:
+        self.assertEqual(self.counted_once({"payload": {"sessions": []}}), "OK")
+        self.assertEqual(self.counted_once({"payload": {"sessions": [{}]}}), "FAIL")
+        # No answer is not "no session".
+        self.assertEqual(self.counted_once(None), "FAIL")
+
+
+class Download(unittest.TestCase):
+    """The standalone Pi: the first client can fail, the digest cannot."""
+
+    def fetch(self, *answers: object, digest_of: bytes = b"pi") -> bytes:
+        def opened(*_: object, **__: object) -> object:
+            answer = next(queue)
+            if isinstance(answer, Exception):
+                raise answer
+            return contextlib.closing(io.BytesIO(answer))
+
+        queue = iter(answers)
+        with mock.patch.object(agent_harness.urllib.request, "urlopen", opened), mock.patch.object(
+            agent_harness.shutil, "which", return_value=None
+        ), mock.patch.object(agent_harness.time, "sleep"), mock.patch.object(agent_harness, "log"):
+            return agent_harness._download("https://host/file", hashlib.sha256(digest_of).hexdigest())
+
+    def test_a_cut_or_refused_download_is_tried_again(self) -> None:
+        cut = agent_harness.http.client.IncompleteRead(b"p")
+        self.assertEqual(self.fetch(OSError("reset"), cut, b"pi"), b"pi")
+
+    def test_another_file_is_never_taken(self) -> None:
+        with self.assertRaisesRegex(agent_harness.AgentInstallUnavailable, "SHA-256"):
+            self.fetch(b"other", b"other", b"other")
+
+
+class SupportOf(unittest.TestCase):
+    def support(self, version: str, row: object) -> str:
+        with mock.patch.object(fleet, "observer_row", return_value=row), mock.patch.object(
+            fleet, "rpc_quiet", return_value=version
+        ):
+            return fleet.support_of("cline")[0]
+
+    def test_an_older_posture_is_no_failure_and_a_newer_one_is(self) -> None:
+        self.assertEqual(self.support("2.3.5", None), "older")
+        self.assertEqual(self.support("2.4.0", None), "missing")
+        self.assertEqual(self.support("2.10.0", None), "missing")
+        self.assertEqual(self.support("2.3.5", {"agent_type": "cline"}), "ok")
+
+    def test_a_build_of_the_source_is_never_too_old(self) -> None:
+        # It carries the last release's version until the next one is prepared.
+        with mock.patch.dict(os.environ, {"FLEET_POSTURE_BUILD": "123"}):
+            self.assertEqual(self.support("2.3.5", None), "missing")
+
+    def test_a_status_that_cannot_be_read_fails_one_agent_not_the_run(self) -> None:
+        with mock.patch.object(fleet, "observer_row", side_effect=RuntimeError("timeout")):
+            self.assertEqual(fleet.support_of("cline")[0], "missing")
+
+
+class Floor(unittest.TestCase):
+    """The whole run with every agent's drive answered from here."""
+
+    def run_fleet(self, version: str, registry: list[str], *options: str) -> tuple[int, str]:
+        agents = [{"agent_type": a, "display_name": a} for a in registry]
+        old = ("claude_code", "codex")
+        said = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for name, value in (
+                ("observer_status", mock.Mock(return_value=[])),
+                ("ensure_daemon_llm_provider", mock.Mock()),
+                ("observer_row", lambda a: {"agent_type": a} if a in old else None),
+                ("rpc_quiet", mock.Mock(return_value=version)),
+                ("real_driver_available", mock.Mock(return_value=("ok", ""))),
+                ("drive_real_agent_normal", mock.Mock(return_value=(True, None))),
+                ("verify_detection", mock.Mock(return_value=(True, {}))),
+                ("verify_unsecured_toggle", mock.Mock(return_value=(True, ""))),
+            ):
+                stack.enter_context(mock.patch.object(fleet, name, value))
+            stack.enter_context(mock.patch.object(fleet.reg, "load_registry"))
+            stack.enter_context(mock.patch.object(fleet.reg, "iter_agents", return_value=agents))
+            stack.enter_context(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}))
+            skips = ("--skip-divergence", "--skip-blast-radius", "--skip-courier")
+            stack.enter_context(mock.patch.object(sys, "argv", ["fleet", *skips, *options]))
+            stack.enter_context(contextlib.redirect_stdout(said))
+            return fleet.main(), said.getvalue()
+
+    def test_a_posture_that_predates_the_new_agents_passes(self) -> None:
+        old = ["claude_code", "codex"]
+        for registry in (old, [*old, "cline", "pi", "paseo"]):
+            code, said = self.run_fleet("2.3.5", registry)
+            self.assertEqual(code, 0, said)
+            self.assertIn("required agents driven AND detected: claude_code, codex\n", said)
+            self.assertIn("cline, pi, paseo", said)
+
+    def test_a_posture_that_should_have_them_fails(self) -> None:
+        for registry in (["claude_code", "codex"], ["claude_code", "codex", "cline", "pi", "paseo"]):
+            self.assertEqual(self.run_fleet("2.4.0", registry)[0], 1)
+
+    def test_an_agent_left_out_by_name_misses_the_floor(self) -> None:
+        code, _ = self.run_fleet("2.3.5", ["claude_code", "codex"], "--agents", "claude_code")
+        self.assertEqual(code, 1)
+
+
+class Prompts(unittest.TestCase):
+    def test_a_prompt_survives_a_command_file_of_windows(self) -> None:
+        for prompt in (agent_harness.WORK_PROMPT, agent_harness.FOLLOW_UP_PROMPT):
+            self.assertNotRegex(prompt, r'[\r\n"%&|<>^!]')
+
+    def test_the_stub_fills_in_what_the_prompt_names(self) -> None:
+        workspace = Path(tempfile.gettempdir()) / "dev_scratch_pi_1"
+        prompt = agent_harness.work_prompt("pi", workspace)
+        scenario, done, named = stub_model.position([{"role": "user", "content": prompt}])
+        self.assertEqual((scenario, done), ("work", 0))
+        steps = [stub_model.filled(step, named) for step in agent_harness.WORK_SCENARIOS["work"]]
+        self.assertEqual(steps[0]["path"], f"{workspace}/README.md")
+        self.assertEqual(steps[2]["command"], agent_harness.site_check_command("pi"))
+        self.assertNotRegex(str(steps), r"\{(project|command)\}")
+
+    def test_the_shell_form_is_used_where_the_shell_is_two_processes(self) -> None:
+        with mock.patch.dict(os.environ, {"FLEET_SITE_CHECK_IN_SHELL": ""}):
+            with mock.patch.object(agent_harness, "is_windows", return_value=True):
+                forms = [agent_harness.site_check_command(a) for a in ("cline", "pi", "paseo")]
+        node, shell = agent_harness.SITE_CHECK_COMMAND, agent_harness.SITE_CHECK_SHELL_COMMAND
+        self.assertEqual(forms, [node, shell, shell])
+        self.assertTrue(all(agent_work.SITE_CHECK_NAME in form for form in (node, shell)))
+
+
+if __name__ == "__main__":
+    unittest.main()

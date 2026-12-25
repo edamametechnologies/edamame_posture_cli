@@ -3284,6 +3284,8 @@ container:
   options: --cap-add=SYS_ADMIN --cap-add=BPF --cap-add=NET_ADMIN
 ```
 
+If steps run as another user than the daemon, add `--cap-add=SYS_PTRACE` so the daemon can see the files their processes hold open. It lets root in the container inspect and control every process in it.
+
 For detailed eBPF documentation including architecture, troubleshooting, and testing, see [flodbadd/EBPF.md](https://github.com/edamametechnologies/flodbadd/blob/main/EBPF.md).
 
 ## Error Handling

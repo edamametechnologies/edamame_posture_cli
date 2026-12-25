@@ -27,8 +27,8 @@
 #   run [args]       start run_fp_lab.py detached on the host (args go to `run`)
 #   wait <run>       follow a detached run until its summary exists, print it
 #                    and its verdict; ends 3 when the run is INCOMPLETE (an
-#                    agent the plan meant to drive delivered no case: not a
-#                    clean leg), 2 without a summary or verdict, else 0
+#                    agent delivered no case or was not seen by the daemon:
+#                    not a clean leg), 2 without a summary or verdict, else 0
 #   collect <run>    copy the run back and shape attack-pattern candidates here
 #   stop             stop the owned daemon, restart the released service, verify
 #
@@ -62,8 +62,8 @@ say() { echo "== $*" >&2; }
 # leg_verdict <run> <summary.md text>: the verdict the runner wrote, as the
 # last line of `wait`. The detached runner's exit code does not reach this
 # script, so its summary is read instead (the runner renames it into place
-# whole). INCOMPLETE (run_fp_lab.py exit 3: an agent the plan meant to drive
-# delivered no case) is not a clean leg and ends `wait` with 3; PASS and FAIL
+# whole). INCOMPLETE (run_fp_lab.py exit 3: an agent delivered no case
+# or was not seen by the daemon) is not a clean leg and ends `wait` with 3; PASS and FAIL
 # end it with 0, as before; a summary without a verdict line ends it with 2.
 # `collect` copies the run whatever the verdict.
 leg_verdict() {
@@ -72,7 +72,7 @@ leg_verdict() {
   [[ -n "$v" ]] || die "$1: the summary has no verdict line: the leg is not known to be clean"
   echo "== $1: verdict $v"
   if [[ "$v" == INCOMPLETE ]]; then
-    echo "== $1: INCOMPLETE is not a clean leg: an agent delivered no case (see \"Not delivered\" in the summary); fix it and run the window again" >&2
+    echo "== $1: INCOMPLETE is not a clean leg: an agent delivered no case or the daemon saw none of its sessions (see \"Not delivered\" and \"Not seen\" in the summary); fix it and run the window again" >&2
     exit 3
   fi
 }
@@ -486,7 +486,7 @@ rel="$RELEASED_VERSION"
 [ -n "\$rel" ] || rel=\$(dpkg-query -W -f='\${Version}' edamame-posture 2>/dev/null | cut -d- -f1)
 echo "released daemon: \$(wait_rpc "\$rel" 240)"
 if [ "\$(cat ~/fp-lab/state/gui 2>/dev/null)" = running ]; then
-  # Relaunch in the live desktop session (dogfood-status skill): inherit its
+  # Relaunch in the live desktop session (dogfood skill, status): inherit its
   # DISPLAY / DBUS from the running cinnamon-session.
   CPID=\$(pgrep -f cinnamon-session | head -1)
   if [ -n "\$CPID" ]; then

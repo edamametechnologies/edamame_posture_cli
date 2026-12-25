@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       assemble_as_prerelease:
-        description: 'Create the GitHub release as a prerelease, so that releases/latest keeps answering the previous version while this version is assembled; the caller then publishes it (gh release edit <tag> --prerelease=false --latest). release_all.sh passes true once it carries that publish step. Default: the release is the latest as soon as it is created, as before.'
+        description: 'Create the GitHub release as a prerelease (the default since 2.4.0), so that releases/latest keeps answering the previous version while this version is assembled; release_all.sh tests the prerelease (Phase 2), then publishes it (Phase 3a). false: the release is the latest as soon as it is created, as before 2.4.0 (nothing tests it first: an operator decision).'
         type: boolean
-        default: false
+        default: true
       generic_release_notes:
         description: 'Publish "Bug fixes" as the release notes when release_notes/<version>.md does not exist (release_all.sh --generic-release-notes). Without it a release with no notes is refused.'
         type: boolean
@@ -17,12 +17,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Write permissions are required to upload the release asset.
-permissions: write-all
+# Read-only by default; the build job asks for the scopes it writes with.
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write      # create the release, move its tag, upload its assets
+      id-token: write      # attest-build-provenance signs through Sigstore
+      attestations: write  # attest-build-provenance stores the attestation
+      actions: read        # the posture action reads this run and its auto-whitelist artifacts
     timeout-minutes: 90
 
     steps:
@@ -38,6 +44,7 @@ jobs:
           auto_whitelist: true
           auto_whitelist_artifact_name: edamame-auto-whitelist-ubuntu-latest
           checkout: true
+          persist_credentials: false
           # The release lookup and upload below call the GitHub API, which the
           # org IP allow list refuses from a hosted runner until the Hub has
           # listed its IP. This repository is public, so the default probe
@@ -54,7 +61,9 @@ jobs:
         env:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Determine release version
         id: version
@@ -97,10 +106,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_VERSION_OUTPUTS_TAG: ${{ steps.version.outputs.tag }}
+          STEPS_VERSION_OUTPUTS_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.version.outputs.tag }}"
-          VERSION="${{ steps.version.outputs.version }}"
+          TAG="${STEPS_VERSION_OUTPUTS_TAG}"
+          VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
           {
             echo "version=$VERSION"
             echo "tag=$TAG"
@@ -111,8 +122,10 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.release_lookup.outputs.exists == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_VERSION_OUTPUTS_TAG: ${{ steps.version.outputs.tag }}
+          STEPS_NOTES_OUTPUTS_PATH: ${{ steps.notes.outputs.path }}
         run: |
-          gh release edit ${{ steps.version.outputs.tag }} --repo ${{ github.repository }} --target ${{ github.sha }} --notes-file "${{ steps.notes.outputs.path }}"
+          gh release edit "${STEPS_VERSION_OUTPUTS_TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --notes-file "${STEPS_NOTES_OUTPUTS_PATH}"
 
       # With the `assemble_as_prerelease` input the release is created as a
       # prerelease: several workflows assemble one version, and the public
@@ -126,7 +139,7 @@ jobs:
       - name: Create release if it doesn't exist
         if: github.ref == 'refs/heads/main' && steps.release_lookup.outputs.exists != 'true'
         id: create_release
-        uses: actions/create-release@v1
+        uses: actions/create-release@0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e # v1.1.4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -143,9 +156,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_VERSION_OUTPUTS_TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.version.outputs.tag }}"
+          TAG="${STEPS_VERSION_OUTPUTS_TAG}"
           BODY=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.body // ""')
           if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
             echo "::error::Release $TAG has no notes"
@@ -155,13 +169,13 @@ jobs:
       # Verify with: gh attestation verify install.sh --repo edamametechnologies/edamame_posture_cli
       - name: Attest build provenance
         if: github.ref == 'refs/heads/main'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: install.sh
 
       - name: Upload install.sh to release
         if: github.ref == 'refs/heads/main'
-        uses: shogo82148/actions-upload-release-asset@v1
+        uses: shogo82148/actions-upload-release-asset@73f83b114970a3485e1423ecc1fb93d887c9b096 # v1.10.7
         with:
           upload_url: ${{ steps.release_lookup.outputs.exists == 'true' && steps.release_lookup.outputs.upload_url || steps.create_release.outputs.upload_url }}
           asset_path: install.sh
@@ -188,7 +202,7 @@ jobs:
           exit_on_vulnerability_findings: true
       - name: Slack alert on failure
         if: failure()
-        uses: slackapi/slack-github-action@v1.26.0
+        uses: slackapi/slack-github-action@70cd7be8e40a46e8b0eced40b0de447bdb42f68e # v1.26.0
         with:
           channel-id: ${{ vars.SLACK_ALERTS_CHANNEL || 'C072J0U9TH7' }}
           slack-message: "${{ steps.job_status_check.outcome == 'success' && '[JOB FAILURE]' || '' }}${{ steps.dump_sessions.outcome == 'failure' && '[POSTURE POST JOB FAILURE]' || '' }} Release workflow ${{ github.workflow }} for ${{ github.repository }} on ${{ runner.os }} failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"

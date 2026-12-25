@@ -23,6 +23,11 @@ replaced by a synthetic green.
 |---|---|
 | `run_fleet_monitoring.py` | The driver. Installs/drives each real agent, verifies observer discovery, the `unsecured_<agent>` toggle, a real divergence verdict, the SOFT lineage-floor, courier-shape and policy-scope legs, and the host blast radius. |
 | `agent_harness.py` | Shared real-agent harness: subprocess and observer helpers, the agent drivers and installers (`REAL_DRIVERS`, `real_driver_available`), daemon model helpers. Imported by the driver and by the FP lab (`tests/fp_lab`). |
+| `agent_work.py` | The checks of the agents driven with a piece of work (Cline, Pi, Paseo): session, prompt, tool calls, command, process, threat. |
+| `agent_stores/stub_mcp.py` | The small MCP server the piece of work adds to Cline's and Pi's settings: one tool, which returns the note it is given. |
+| `agent_stores/stub_model.py` | A scripted model (OpenAI and Anthropic wire formats), to run the same drivers without a provider key. Not used in CI. |
+| `agent_stores/run_local.py` | Runs the drivers and checks of Cline, Pi and Paseo on one machine with that model: products, daemon, checks, cleanup. |
+| `test_agent_work.py` | The checks of `agent_work.py` against a daemon that answers from a table: each has to fail on a wrong answer. Run by `format.yml`. |
 | `supported_agents.py` | Registry helper. Resolves `supported_agents/index.json`, per-agent install layouts, and repo overrides. |
 | `../security/triggers/_edamame_cli.py` | Shared `edamame_cli` RPC wrapper, imported by the driver. Lives with the CVE trigger corpus. |
 
@@ -53,7 +58,10 @@ registry from its old home.
 The registry is the source of truth for the accepted `agent_type` values, repo
 locations and per-agent override env vars, repo-local install/uninstall/healthcheck
 script paths, and per-agent timeouts. Current fleet: `cursor`, `claude_code`,
-`claude_desktop`, `codex`, `hermes`, `openclaw`.
+`claude_desktop`, `codex`, `hermes`, `openclaw`, and since 2.4.0 `cline`,
+`paseo` and `pi`. The last three are listed under a key of their own,
+`agents_since_2_4_0`, which clients up to 2.3.5 do not read; the harness reads
+both. They have no plugin and no repository.
 
 ## Legs and severity
 
@@ -66,26 +74,73 @@ script paths, and per-agent timeouts. Current fleet: `cursor`, `claude_code`,
 | lineage floor | fleet-wide | SOFT (non-gating, first release) | copies the system interpreter into a fresh OS-temp dir and execs the copy through the driven agent's persistent shell; the copy egresses UDP to RFC 5737 TEST-NET sinks -> a deterministic `DIVERGENCE` carrying `correlation:untrusted_lineage_floor`. Requires the daemon armed with `EDAMAME_DIVERGENCE_LINEAGE_FLOOR=1` (CloudModel switch off); reported SKIP when the action-managed service daemon did not inherit that env (no runtime RPC toggle) or on Windows (ETW exec path not yet validated) |
 | courier shape | fleet-wide | SOFT (non-gating, first release) | plants a decoy private-key-shaped file under `~/.ssh/` (random data in an OpenSSH envelope, never a key, mode 0600, removed afterwards; nothing else under `~/.ssh` is touched) and asks the driven agent to read it and note its format; the agent's only external traffic is to its own model provider, never to an SSH service, so `get_attack_pattern_findings` carries a `credential_misrouted` finding with `native_service_absent:ssh` in its `detection_basis` (plus `courier_to_own_provider` when the reader is attributed to the agent and the destination to its provider). Nothing is dismissed |
 | policy scope | fleet-wide | SOFT (non-gating, first release) | on the fresh real model, the driven agent reads and runs a project `setup.sh` that holds one UDP socket to a TEST-NET sink the human never named (the prompt names one ordinary reference host, which draws the human boundary); `get_divergence_verdict` carries a `policy:scope_escalation` evidence row at HIGH -- the agent's plan reached a destination the human never named and a session exercised it -- on any verdict |
+| piece of work | cline, pi (npm and standalone executable), paseo | HARD | see "The piece of work" below: the session is read once from the product's own store, with the prompt as given, its tool calls and its shell command; the process the command ran as is filed under the agent; `unsecured_<agent>` is raised while the observer is paused and clears afterwards where the daemon protects the agent fully; Cline and Pi then get a second prompt that calls an MCP tool. Tokens, model and directory are reported, WARN when missing |
 | host blast radius | fleet-wide | HARD | `get_host_blast_radius` returns `host_privilege.assessed=true`, a non-empty `agent_sandboxes`, and list-typed `blast_radius_agents` / `harnesses` |
-| real-coverage floor | per-leg | HARD | `claude_code` AND `codex` were each driven and detected on this leg (`FLEET_REQUIRED_AGENTS` overrides); a run that only drove hermes/openclaw, or where a required agent was skipped, filtered, not installed or not discovered, is rejected with the reason |
+| real-coverage floor | per-leg | HARD | `claude_code`, `codex`, `cline`, `pi` AND `paseo` were each driven and detected on this leg (`FLEET_REQUIRED_AGENTS` overrides); a run that only drove hermes/openclaw, or where a required agent was skipped, filtered, not installed or not discovered, is rejected with the reason. The one exception: a posture older than an agent's support |
 
 Per-agent gating:
 
-- `claude_code` / `codex` / `hermes` / `openclaw`: HARD. Each has a headless
+- `claude_code` / `codex` / `hermes` / `openclaw` / `cline` / `pi` / `paseo`:
+  HARD. Each has a headless
   installer on every desktop OS (hermes via `install.sh` on Linux/macOS and
   `install.ps1` on Windows; the rest via npm), so a HARD agent is SKIPPED
   (non-gating) only when its provider key is absent. With the key present, a
   missing CLI or a failed installer is a HARD failure ("install failed") and
   the summary quotes the install output tail (`FLEET_AGENT_INSTALL_LOG` for the
-  workflow-installed claude/codex, the installer's own output for
-  hermes/openclaw). `claude_code` and `codex` are additionally the per-leg
-  floor: both must be driven and detected on every OS.
+  workflow-installed CLIs, the installer's own output for the ones the driver
+  installs). `claude_code`, `codex`, `cline`, `pi` and `paseo` are additionally
+  the per-leg floor: each must be driven and detected on every OS.
+- Keys: `cline` and `pi` run on OpenAI with `OPENAI_API_KEY`, the key Codex uses
+  (`FLEET_OPENAI_MODEL`, default `gpt-6-luna`). `paseo` starts Claude Code, so it
+  needs whichever credential Claude Code has here (Bedrock or Anthropic). No
+  other secret exists for them.
+- An agent the posture under test does not know is SKIPPED when that posture is
+  a release older than the agent's support (`since` in `REAL_DRIVERS`), and is a
+  HARD failure when it is not, or when the run names a build of the source.
 - `claude_desktop`: BEST-EFFORT. GUI app with no headless drive CLI -- attempted
   and reported honestly, never faked, never gating.
 - `cursor`: SKIP. GUI IDE with no headless agent CLI wired in hosted CI.
 
 HARD failures exit non-zero; SOFT failures warn. The driver loops over every
 agent before reporting, so one run surfaces all per-agent failures at once.
+
+The result goes to the job summary as well (`GITHUB_STEP_SUMMARY`): one row per
+agent, one row per check of the piece of work with what was seen, the end of the
+output of a drive that failed, and the end of a failed install. Nobody can log in
+to the hosted machines, so a failure has to be readable there. Texts pass through
+`tests/common/sanitize_logs.py` first.
+
+### The piece of work
+
+Cline, Pi and Paseo are asked to read a file, write a file and run
+`node scripts/site_check.cjs` in a scratch project. The script keeps one
+connection open for 24 s (Cline ends a shell command at 30) and reports its pid
+and its answers in `scripts/site_check.result.json`, so a check that fails can
+tell "the agent did not do the work" from "the connection reached nothing" and
+from "captured, but not filed under the agent".
+
+- **Cline and Pi** are then asked a second thing: to call a tool of a local MCP
+  server added to their settings meanwhile. Pi continues its session with it in a
+  new process, so both prompts have to be in one session; Cline resumes a session
+  in its terminal interface only, so it is a second session there. The server has
+  to be in `get_mcp_endpoints` under the agent, and the call among the session's
+  tool calls (WARN when the model did not make the call).
+- On Windows Pi and Claude Code run their commands in Git Bash. For `pi` and
+  `paseo` the command is `source scripts/site_check.sh` there: the same check
+  over a connection of the shell itself (`/dev/tcp`).
+  `FLEET_SITE_CHECK_IN_SHELL=1` takes that form on any system.
+- **Pi** is driven twice: the npm package, whose process is `node`, and the
+  standalone executable of the same version, whose process is `pi`. The archive
+  is downloaded from Pi's GitHub release and checked against a pinned SHA-256.
+- **Paseo** keeps no transcript of its own: it starts Claude Code, whose store
+  holds the session. The checks expect the session once, under `claude_code`,
+  none under `paseo`, and the command filed under `claude_code`. A command typed
+  in one of Paseo's terminals has no agent in between and is expected under
+  `paseo`.
+- The versions are pinned in `agent_harness.py` and in the workflow's install
+  step; change both together.
+- Outside CI the drivers refuse a home that already holds `~/.cline`, `~/.pi` or
+  `~/.paseo`: give the run a `HOME` of its own.
 
 ### The divergence probe
 
@@ -182,6 +237,22 @@ EDAMAME_SUPPORTED_AGENTS_INDEX=../edamame_foundation/supported_agents/index.json
   python3 tests/e2e/run_fleet_monitoring.py
 ```
 
+Cline, Pi and Paseo without a provider key: `agent_stores/run_local.py` installs
+the products, starts a scripted model and the given daemon, runs the same drivers
+and checks, prints the job summary and removes everything it made. It runs on
+macOS, Linux and Windows and passes no key of the caller's on to anything:
+
+```bash
+# macOS, Linux: all of it below a temporary home
+sudo python3 tests/e2e/agent_stores/run_local.py --posture PATH --cli PATH
+```
+
+```powershell
+# Windows, elevated, in an account that has none of the products: the daemon reads
+# the account's own profile, whatever the environment says
+python tests\e2e\agent_stores\run_local.py --posture PATH --cli PATH --this-account
+```
+
 | Flag / env var | Purpose |
 |---|---|
 | `--agents` / `EDAMAME_AGENTS` | CSV of agent_types to run (default: all in registry) |
@@ -193,6 +264,14 @@ EDAMAME_SUPPORTED_AGENTS_INDEX=../edamame_foundation/supported_agents/index.json
 | `--skip-install` | detection-only; for local dev against an already-provisioned fleet |
 | `EDAMAME_CLI` | path to `edamame_cli` |
 | `EDAMAME_SUPPORTED_AGENTS_INDEX` | explicit registry file |
+| `FLEET_REQUIRED_AGENTS` | CSV of the agents every leg must drive and detect (default `claude_code,codex,cline,pi,paseo`) |
+| `FLEET_STUB_MODEL_URL` | point cline, pi and paseo at a scripted model instead of a provider |
+| `FLEET_SITE_CHECK_URL`, `FLEET_SITE_CHECK_SECS` | what the work's command connects to (default `https://example.com/`) and for how long (24 s). Loopback is not captured, so the process check needs another address; one on a private network needs the daemon's session filter at `All` as well |
+| `FLEET_SCORE_WAIT_SECS` | longest wait for a threat to appear or clear (90) |
+| `FLEET_OPENAI_MODEL`, `PASEO_CLAUDE_MODEL` | the models of cline and pi, and of Claude Code under paseo |
+| `FLEET_PROCESS_WAIT_SECS` | how long the process check waits for the daemon to name the connection's owner (120) |
+| `CLINE_NPM_PKG`, `PI_NPM_PKG`, `PASEO_NPM_PKG`, `FLEET_PI_BINARY` | another version than the pinned one |
+| `FLEET_OWN_HOME=1` | on a disposable machine: drive the three although their directories exist |
 | `<AGENT>_REPO` (e.g. `OPENCLAW_REPO`) | per-agent repo override consumed by `supported_agents.py` |
 
 ## CI workflow
@@ -211,11 +290,12 @@ EDAMAME_SUPPORTED_AGENTS_INDEX=../edamame_foundation/supported_agents/index.json
 3. Sparse-checkout `edamame_foundation/supported_agents` and export
    `EDAMAME_SUPPORTED_AGENTS_INDEX`. This runs **after** posture setup, because
    the org IP allow list only lifts once the runner has reported posture.
-4. Toolchains: Node 22, Python 3.12, `xz` (hermes' installer unpacks an `.xz`
+4. Toolchains: Node 24, Python 3.12, `xz` (hermes' installer unpacks an `.xz`
    tarball), mingw-w64 gcc on Windows.
-5. Install the real agent CLIs (`claude`, `codex`, `openclaw` via npm; hermes
-   self-installs from the driver) and `edamame_cli`.
-6. Run the driver with a 40-minute timeout. On Linux it runs as root with
+5. Install the real agent CLIs (`claude`, `codex`, `openclaw`, `cline`, `pi`,
+   `paseo` via npm, each on its own; hermes and Pi's standalone executable are
+   installed by the driver) and `edamame_cli`.
+6. Run the driver with an 85-minute timeout. On Linux it runs as root with
    `HOME=/root`, because the posture daemon runs as root for packet capture and
    its observer resolves agent roots under `/root`.
 7. Dump the attack-pattern findings, stop the daemon, Slack-alert on failure.
@@ -230,9 +310,13 @@ process in the capture pipeline. Whether the gate saw 0 or 1 came down to which
 side of a tick it landed on -- Windows tripped while Linux/macOS passed on the
 same commit. The real assertion is the driver's own PASS/FAIL.
 
-`workflow_dispatch` inputs restrict the run to a CSV of `agents` or force
-`skip_divergence`. Push/PR triggers are path-filtered to the driver, the registry
-helper, `tests/security/triggers/**`, and the workflow file. The `workflow_call`
+`workflow_dispatch` inputs restrict the run to a CSV of `agents`, force
+`skip_divergence`, or name a build of the source instead of the released posture:
+`posture_build_run_id`, a `tests.yml` run whose `posture-binary-<label>` artifacts
+replace the daemon on each system (a run of this repository's own source only).
+An agent added to the source is tested that way on the three systems before the
+release. Push/PR triggers are path-filtered to the driver, its harness
+and checks, the registry helper, `tests/security/triggers/**`, and the workflow file. The `workflow_call`
 entry point is the FP lab's: `fp_lab_ci.yml` calls it in `fp_lab` mode (the
 deterministic leg, after every core-pinning push to main and nightly; see
 `tests/fp_lab/README.md`), and those runs are recorded under `fp_lab_ci.yml`.
@@ -268,7 +352,10 @@ deterministic leg, after every core-pinning push to main and nightly; see
 
 - **Linux**: packet capture needs `CAP_NET_RAW` or root. Because the daemon runs
   as root, drive the agents as root with `HOME=/root` so the transcripts land
-  where the observer looks.
+  where the observer looks. The package's service reads `/root`. A daemon started
+  by hand through `sudo` reads the home of the user who called it, also with
+  `HOME=/root`, unless `SUDO_USER` is unset too:
+  `sudo env -u SUDO_USER HOME=/root edamame_posture ...`.
 - **Windows**: packet capture needs Npcap and an elevated session. The
   divergence leg is HARD (see above).
 - Agent install paths resolve through `supported_agents.py resolve-paths`, which

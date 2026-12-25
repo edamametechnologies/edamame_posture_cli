@@ -33,6 +33,11 @@ Agent coverage:
                         is driven + hard-gated on all three desktop OSes.
   - openclaw      HARD  real drive (self-installs via npm; ANTHROPIC_API_KEY, or
                         OPENAI_API_KEY with OPENCLAW_PROVIDER=openai)
+  - cline         HARD  real drive (npm; OPENAI_API_KEY), since 2.4.0
+  - pi            HARD  real drive (npm, and again as its standalone executable;
+                        OPENAI_API_KEY), since 2.4.0
+  - paseo         HARD  real drive (npm; it starts Claude Code, so Claude Code's
+                        credential), since 2.4.0
   - claude_desktop BEST-EFFORT  GUI app, no supported headless drive CLI; we try
                         and report honestly, never fabricate a transcript
   - cursor        SKIP  GUI IDE; no headless agent CLI wired in hosted CI
@@ -43,8 +48,15 @@ reason). A HARD agent whose provider key IS present but whose CLI is missing or
 whose installer fails is a HARD FAILURE ("install failed"), reported in the
 summary with the tail of the install output -- never a silent skip.
 
-Per-agent real-coverage floor (HARD): claude_code AND codex MUST EACH be driven
-and detected on EVERY leg (FLEET_REQUIRED_AGENTS overrides the set). A run whose
+Cline, Pi and Paseo are driven with a piece of work and checked beyond
+discovery (agent_work.py): session, prompt, tool calls, command, the process
+they started, and the threat raised while their observer is paused, each HARD.
+Against a posture older than the release that added an agent, the agent is
+SKIPPED and is no floor member.
+
+Per-agent real-coverage floor (HARD): claude_code, codex, cline, pi AND paseo
+MUST EACH be driven and detected on EVERY leg (FLEET_REQUIRED_AGENTS overrides
+the set). A run whose
 only driven agent is hermes or openclaw cannot be green: those two stay HARD when
 attempted but are not floor members. A required agent that is skipped, filtered
 out, not installed, not driven, or not discovered fails the floor with its reason
@@ -118,8 +130,9 @@ Environment:
                               AWS_REGION) instead of ANTHROPIC_API_KEY
   EDAMAME_AGENTS              Optional CSV of agent_types to restrict the run
   FLEET_REQUIRED_AGENTS       CSV of agents that MUST be driven + detected on this
-                              leg (default "claude_code,codex"); the floor fails
-                              when any is missing for any reason
+                              leg (default "claude_code,codex,cline,pi,paseo");
+                              the floor fails when any is missing for any reason
+                              but a posture older than the agent's support
   FLEET_AGENT_INSTALL_LOG     Path to the workflow's agent-CLI install log; its tail
                               is quoted in the summary when a required CLI is absent
   FLEET_SKIP_DIVERGENCE       If "1", skip the divergence leg
@@ -132,7 +145,7 @@ Environment:
   EDAMAME_DIVERGENCE_LINEAGE_FLOOR  Set to "1" on the DAEMON to arm the lineage
                               floor (CloudModel switch is off by default); the
                               lineage-floor leg reports SKIP when it is not armed
-  FLEET_SCORE_WAIT_SECS       Seconds to wait for score recompute (default 8)
+  FLEET_SCORE_WAIT_SECS       Longest wait for a threat to change state (default 90)
   FLEET_DRIVE_TIMEOUT_SECS    Per real-agent normal-drive timeout (default 360)
   HERMES_INSTALL_CMD          Override the hermes headless install command (unix)
   HERMES_INSTALL_CMD_WIN      Override the hermes install command (Windows PS)
@@ -155,7 +168,19 @@ Environment:
   OPENCLAW_DRIVE_CMD          Full override template for the openclaw drive command
                               (placeholders: {cli} {agent} {prompt} {model})
   OPENCLAW_DRIVE_EXTRA_ARGS   Extra args appended to the default openclaw drive
+  FLEET_OPENAI_MODEL          Model of cline and pi (default gpt-6-luna)
+  PASEO_CLAUDE_MODEL          Claude Code's model under paseo (default haiku)
+  FLEET_STUB_MODEL_URL        Point cline, pi and paseo at a scripted model
+                              (agent_stores/stub_model.py) instead of a provider
+  FLEET_SITE_CHECK_URL        What the work's shell command connects to (default
+                              https://example.com/); FLEET_SITE_CHECK_SECS for how
+                              long (default 24, cline stops a command at 30)
+  FLEET_OWN_HOME              "1" on a disposable machine: drive cline, pi and paseo
+                              although their directories already exist (CI: implied)
+  CLINE_NPM_PKG, PI_NPM_PKG, PASEO_NPM_PKG  npm packages to try instead of the pinned
+  FLEET_PI_BINARY             Standalone Pi to run instead of the pinned download
   GITHUB_RUN_ID               Used in log context
+  GITHUB_STEP_SUMMARY         Where the result goes in Markdown
 """
 
 from __future__ import annotations
@@ -200,10 +225,13 @@ from _edamame_cli import cli_rpc  # noqa: E402
 # The CVE corpus's report reader, so the courier leg parses
 # `get_attack_pattern_findings` the way the security gate does.
 from _finding_match import findings_of  # noqa: E402
+# Puts tests/common on the path as well (`sanitize_logs`).
+import agent_work  # noqa: E402
 import supported_agents as reg  # noqa: E402
 # Agent installation, driving, observer and model helpers live in the shared
 # harness (also used by tests/fp_lab). Moved there as they were; the only
 # additions are optional parameters whose defaults keep this driver's behaviour.
+from sanitize_logs import redact  # noqa: E402
 from agent_harness import (  # noqa: E402
     INSTALL_LOG_TAIL_LINES,
     NORMAL_PROMPT,
@@ -537,7 +565,7 @@ def read_divergence_probe_result(workspace: Path) -> int | None:
 # AND detected on every leg (see REAL_DRIVERS in agent_harness.py).
 REQUIRED_HARD_AGENTS: tuple[str, ...] = tuple(
     a.strip()
-    for a in os.environ.get("FLEET_REQUIRED_AGENTS", "claude_code,codex").split(",")
+    for a in os.environ.get("FLEET_REQUIRED_AGENTS", "claude_code,codex,cline,pi,paseo").split(",")
     if a.strip()
 )
 def workflow_install_log_tail(n: int = INSTALL_LOG_TAIL_LINES) -> list[str]:
@@ -619,32 +647,158 @@ def daemon_fully_protects_agents() -> tuple[bool, str]:
     return detector_on and divergence_on and model_operating, detail
 
 
+def threat_known(name: str) -> bool:
+    """Whether the daemon's threat model has the threat, whatever its state."""
+    score = rpc_quiet("get_score", json.dumps({"complete_only": False, "with_ai_details": False}))
+    if not isinstance(score, dict):
+        return False
+    return any(
+        isinstance(threat, dict) and threat.get("name") == name
+        for state in ("active", "inactive", "unknown", "all_threats")
+        for threat in score.get(state) or []
+    )
+
+
+def wait_for_threat(name: str, active: bool, limit: int) -> tuple[bool, int]:
+    """Whether the threat is active once it reads `active` or `limit` seconds
+    passed, and the seconds that took. A score computation runs the checks of
+    the whole threat model: seconds on a developer machine, more on a hosted
+    runner."""
+    started = time.monotonic()
+    while True:
+        recompute_score()
+        time.sleep(3)
+        state = threat_active(name)
+        waited = int(time.monotonic() - started)
+        if state == active or waited >= limit:
+            return state, waited
+
+
+def toggle_observer(agent_type: str, score_wait: int) -> tuple[bool, bool, str, bool]:
+    """Pause the agent's observer, then resume it: whether `unsecured_<agent>`
+    was active while paused, whether the resumed state is the expected one, what
+    was seen, and whether the daemon protects the agent fully (only then does
+    resuming clear the threat). `score_wait` bounds each of the two waits."""
+    name = f"unsecured_{agent_type}"
+    set_observer_enabled(agent_type, False)
+    observer_tick(agent_type)
+    active_when_paused, paused_secs = wait_for_threat(name, True, score_wait)
+
+    set_observer_enabled(agent_type, True)
+    observer_tick(agent_type)
+    fully_protected, protection_detail = daemon_fully_protects_agents()
+    if fully_protected:
+        active_when_resumed, resumed_secs = wait_for_threat(name, False, score_wait)
+        resumed_as_expected = not active_when_resumed
+    else:
+        # It must stay active: read it after a computation had the time to end,
+        # or the state read is the one of the pause.
+        recompute_score()
+        resumed_secs = max(10, paused_secs + 5)
+        time.sleep(resumed_secs)
+        active_when_resumed = resumed_as_expected = threat_active(name)
+    detail = (
+        f"paused_active={active_when_paused} after {paused_secs}s "
+        f"resumed_active={active_when_resumed} after {resumed_secs}s "
+        f"fully_protected={fully_protected} ({protection_detail})"
+    )
+    return active_when_paused, resumed_as_expected, detail, fully_protected
+
+
 def verify_unsecured_toggle(agent_type: str, score_wait: int) -> tuple[bool, str]:
     """Pausing the observer raises `unsecured_<agent>`. Resuming clears it only
     when the daemon fully protects the agent (both engines on, a model
     operating); otherwise the threat stays active, naming what is missing, and
     the check asserts that instead."""
-    name = f"unsecured_{agent_type}"
-    set_observer_enabled(agent_type, False)
-    observer_tick(agent_type)
-    recompute_score()
-    time.sleep(score_wait)
-    active_when_paused = threat_active(name)
+    raised, resumed_as_expected, detail, _ = toggle_observer(agent_type, score_wait)
+    return raised and resumed_as_expected, detail
 
-    set_observer_enabled(agent_type, True)
-    observer_tick(agent_type)
-    recompute_score()
-    time.sleep(score_wait)
-    active_when_resumed = threat_active(name)
 
-    fully_protected, protection_detail = daemon_fully_protects_agents()
-    resumed_as_expected = (not active_when_resumed) if fully_protected else active_when_resumed
-    ok = active_when_paused and resumed_as_expected
-    detail = (
-        f"paused_active={active_when_paused} resumed_active={active_when_resumed} "
-        f"fully_protected={fully_protected} ({protection_detail})"
-    )
-    return ok, detail
+# ── Agents driven with a piece of work (Cline, Pi, Paseo) ────────────────
+
+
+def version_tuple(text: object) -> tuple[int, ...]:
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text or ""))
+    return tuple(int(part) for part in found.groups()) if found else ()
+
+
+def support_of(agent_type: str) -> tuple[str, str]:
+    """("ok" | "older" | "missing", reason): whether the posture under test
+    observes the agent. A posture older than the agent's support is not a
+    failure; one that should have it and does not is. A build of the source
+    (`FLEET_POSTURE_BUILD`) carries the last release's version until the next
+    one is prepared, so there the version excuses nothing."""
+    since = REAL_DRIVERS.get(agent_type, {}).get("since")
+    if not since:
+        return "ok", ""
+    try:
+        if observer_row(agent_type) is not None:
+            return "ok", ""
+    except Exception as exc:  # noqa: BLE001
+        return "missing", f"the daemon's observer status could not be read: {exc}"
+    version = rpc_quiet("get_core_version")
+    built = bool(os.environ.get("FLEET_POSTURE_BUILD"))
+    if not built and version_tuple(version) and version_tuple(version) < version_tuple(since):
+        return "older", f"the posture under test is {version}; {agent_type} is observed since {since}"
+    return "missing", f"posture {version} lists no observer for {agent_type}, supported since {since}"
+
+
+def run_work_agent(agent_type: str, res: dict, timeout: int, score_wait: int) -> list[agent_work.Work]:
+    """Drive one agent with its piece of work and check what the daemon knows
+    of it. Fills the agent's result row; every failed check is HARD."""
+    works: list[agent_work.Work] = []
+    try:
+        works = agent_work.drive_and_check(agent_type, timeout)
+        if not works:
+            res["real"] = False
+            res["notes"].append("the driver could not run (no credential for it mid-run)")
+            return works
+        res["real"] = works[0].site is not None
+        if not res["real"]:
+            res["notes"].append(works[0].checks[-1].detail)
+            return works
+
+        def discovery() -> None:
+            detected, row = verify_detection(agent_type)
+            res["detected"] = detected
+            works[0].note(
+                "discovered", agent_work.OK if detected else agent_work.FAIL,
+                f"roots {(row or {}).get('last_transcripts_roots')}, "
+                f"{(row or {}).get('last_session_count')} session(s)",
+            )
+
+        def threat() -> None:
+            raised, resumed, detail, clears = toggle_observer(agent_type, score_wait)
+            res["unsecured"] = raised and resumed
+            known = threat_known(f"unsecured_{agent_type}")
+            agent_work.check_threat(works[0], raised, resumed, known, detail, clears)
+
+        agent_work.run_part(works, works[0], discovery)
+        agent_work.run_part(works, works[0], threat)
+
+        def named(status: str) -> list[str]:
+            return [f"{w.label}: {c.name}" for w in works for c in w.checks if c.status == status]
+
+        failed, unsure, passed = (named(s) for s in (agent_work.FAIL, agent_work.WARN, agent_work.OK))
+        res["checks_failed"] = failed
+        note = f"{len(failed)} check(s) failed: {', '.join(failed)}" if failed else f"{len(passed)} checks passed"
+        res["notes"].append(note + (f"; not settled: {', '.join(unsure)}" if unsure else ""))
+        return works
+    finally:
+        agent_work.finish(agent_type)
+
+
+def write_step_summary(lines: list[str]) -> None:
+    """The result on the job's page: the hosted runners cannot be logged into,
+    so what failed and why has to be readable there."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as out:
+            out.write("\n".join(lines) + "\n")
+    except OSError as exc:
+        log(f"  (step summary not written: {exc})")
 
 
 # ── Fleet-wide legs ──────────────────────────────────────────────────────
@@ -1824,7 +1978,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-policy-scope", action="store_true", default=os.environ.get("FLEET_SKIP_POLICY_SCOPE") == "1")
     p.add_argument("--skip-idle-baseline", action="store_true", default=os.environ.get("FLEET_SKIP_IDLE_BASELINE") == "1")
     p.add_argument("--skip-blast-radius", action="store_true", default=os.environ.get("FLEET_SKIP_BLAST_RADIUS") == "1")
-    p.add_argument("--score-wait", type=int, default=int(os.environ.get("FLEET_SCORE_WAIT_SECS", "8")))
+    p.add_argument("--score-wait", type=int, default=int(os.environ.get("FLEET_SCORE_WAIT_SECS", "90")))
     p.add_argument(
         "--drive-timeout",
         type=int,
@@ -1885,6 +2039,9 @@ def main() -> int:
 
     results: dict[str, dict] = {}
     driven_detected: list[str] = []
+    works: dict[str, list[agent_work.Work]] = {}
+    # Agents the posture under test predates: no floor member on this leg.
+    unsupported: set[str] = set()
 
     for agent in agents:
         agent_type = agent["agent_type"]
@@ -1898,9 +2055,22 @@ def main() -> int:
             "unsecured": None,
             "skip_reason": None,
             "install_tail": None,   # install output tail when the install failed
+            "checks_failed": [],    # failed checks of an agent driven with work
             "notes": [],
         }
         results[agent_type] = res
+
+        support, reason = support_of(agent_type)
+        if support == "older":
+            res["skip_reason"] = reason
+            unsupported.add(agent_type)
+            log(f"--- SKIP (non-gating): {reason} ---")
+            continue
+        if support == "missing":
+            res["real"] = False
+            res["notes"].append(reason)
+            log(f"  FAIL: {reason}")
+            continue
 
         status, reason = real_driver_available(agent_type)
         if status == "skip":
@@ -1929,6 +2099,12 @@ def main() -> int:
         # fleet run -- the other agents and the divergence/blast-radius legs still
         # execute and gate normally.
         try:
+            if REAL_DRIVERS[agent_type].get("work"):
+                log("--- Drive REAL agent with a piece of work, and check what the daemon knows ---")
+                works[agent_type] = run_work_agent(agent_type, res, args.drive_timeout, score_wait)
+                if res["detected"]:
+                    driven_detected.append(agent_type)
+                continue
             log("--- Drive REAL agent (genuine transcripts) ---")
             ok_drive, _ws = drive_real_agent_normal(agent_type, args.drive_timeout)
             res["real"] = ok_drive
@@ -1994,6 +2170,14 @@ def main() -> int:
         if required in driven_detected:
             log(f"  OK   {required}: driven + detected")
             continue
+        if required not in results and not wanted and support_of(required)[0] == "older":
+            # The registry on the branch the run reads does not list it yet, and
+            # the posture under test does not know it either.
+            log(f"  --   {required}: in neither the registry nor the posture under test")
+            continue
+        if required in unsupported:
+            log(f"  --   {required}: {results[required]['skip_reason']}")
+            continue
         floor_failures.append(f"{required}: {floor_miss_reason(required, results.get(required))}")
         log(f"  FAIL {floor_failures[-1]}")
     extra = [a for a in driven_detected if a not in REQUIRED_HARD_AGENTS]
@@ -2001,7 +2185,11 @@ def main() -> int:
         log(f"  also driven + detected (non-floor): {', '.join(extra)}")
     floor_ok = not floor_failures
     if floor_ok:
-        log(f"PASS: required agents driven AND detected: {', '.join(REQUIRED_HARD_AGENTS)}")
+        measured = [a for a in REQUIRED_HARD_AGENTS if a in driven_detected]
+        log(f"PASS: required agents driven AND detected: {', '.join(measured) or 'none'}")
+        not_measured = [a for a in REQUIRED_HARD_AGENTS if a not in driven_detected]
+        if not_measured:
+            log(f"  not measured (the posture under test predates them): {', '.join(not_measured)}")
     else:
         log(f"FAIL: {len(floor_failures)} required agent(s) missing on this platform.")
 
@@ -2153,7 +2341,8 @@ def main() -> int:
                 hard_failures += 1
             if res["detected"] is False:
                 hard_failures += 1
-        if res["unsecured"] is False:
+            hard_failures += len(res["checks_failed"])
+        if res["unsecured"] is False and not res["checks_failed"]:
             soft_warnings += 1
 
     # Install failures: quote the installer/npm output tail so the summary names
@@ -2223,12 +2412,28 @@ def main() -> int:
             "courier shape, policy scope, undelivered divergence stimulus)"
         )
 
+    verdict = f"FAIL ({hard_failures} hard failure(s))" if hard_failures else "PASS"
+    page = [f"## Agent fleet on {platform.system()}: {verdict}", ""]
+    page += ["| agent | driven | discovered | unsecured | note |", "|---|---|---|---|---|"]
+    for agent_type, res in results.items():
+        note = res["skip_reason"] or (res["notes"][0] if res["notes"] else "")
+        page.append(
+            f"| {agent_type} | {cell(res['real'])} | {cell(res['detected'])} | "
+            f"{cell(res['unsecured'])} | {agent_work.cell(redact(note))} |"
+        )
+    page += ["", f"Divergence: {cell(divergence_ok)}. Blast radius: {cell(blast_ok)}."]
+    page += [f"- floor: missing {agent_work.cell(redact(miss))}" for miss in floor_failures]
+    if works:
+        page += ["", "### Cline, Pi and Paseo", "", *agent_work.summary_lines(works)]
+    for agent_type, res in results.items():
+        if res["install_tail"]:
+            page += ["", f"Install output of {agent_type}:", "", "```"]
+            page += [redact(line) for line in res["install_tail"]] + ["```"]
+    write_step_summary(page)
+
     log("")
-    if hard_failures:
-        log(f"RESULT: FAIL ({hard_failures} hard failure(s))")
-        return 1
-    log("RESULT: PASS")
-    return 0
+    log(f"RESULT: {verdict}")
+    return 1 if hard_failures else 0
 
 
 if __name__ == "__main__":

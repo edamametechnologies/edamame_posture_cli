@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       assemble_as_prerelease:
-        description: 'Create the GitHub release as a prerelease, so that releases/latest keeps answering the previous version while this version is assembled; the caller then publishes it (gh release edit <tag> --prerelease=false --latest). release_all.sh passes true once it carries that publish step. Default: the release is the latest as soon as it is created, as before.'
+        description: 'Create the GitHub release as a prerelease (the default since 2.4.0): releases/latest keeps answering the previous version and the stable Homebrew and Chocolatey channels are not written; release_all.sh tests the prerelease (Phase 2), then publishes it and moves the channels (Phase 3a, publish_channels.yml). false: the release is the latest as soon as it is created, and this run also writes the stable Homebrew and Chocolatey channels, as before 2.4.0 (nothing tests it first: an operator decision).'
         type: boolean
-        default: false
+        default: true
       generic_release_notes:
         description: 'Publish "Bug fixes" as the release notes when release_notes/<version>.md does not exist (release_all.sh --generic-release-notes). Without it a release with no notes is refused.'
         type: boolean
@@ -25,8 +25,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Write permissions are required to upload the release asset.
-permissions: write-all
+# Read-only by default; the build job asks for the scopes it writes with.
+permissions:
+  contents: read
     
 jobs:
 
@@ -65,26 +66,12 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.platforms.outputs.include) }}
     runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: write      # create the release, move its tag, upload its assets
+      id-token: write      # attest-build-provenance signs through Sigstore
+      attestations: write  # attest-build-provenance stores the attestation
+      actions: read        # the posture action reads this run and its auto-whitelist artifacts
 
-    env:
-      EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-      PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
-      EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
-      MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
-      APPLE_APPSTORE_CONNECT_API_ISSUER_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_ISSUER_ID }}
-      APPLE_APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY_ID }}
-      APPLE_APPSTORE_CONNECT_API_KEY: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY }}
-      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.DEV_GITHUB_TOKEN_B64 }}
-      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
 
     steps:
 
@@ -100,6 +87,7 @@ jobs:
           auto_whitelist_artifact_name: edamame-auto-whitelist-${{ matrix.runs-on }}
           auto_remediate: true
           checkout: true
+          persist_credentials: false
           # We are using the token of the the private repo to checkout the public repo and properly wait for access to the private repo
           token: ${{ secrets.DEV_GITHUB_TOKEN }}
           wait_for_api: true
@@ -135,10 +123,43 @@ jobs:
           echo "path=$NOTES_FILE" >> "$GITHUB_OUTPUT"
 
       - name: Configure Git Authentication to import private crates
+        # The job's git settings live in a file under $RUNNER_TEMP: this
+        # runner keeps its disk between jobs.
+        shell: bash
+        env:
+          DEV_GITHUB_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
         run: |
-          git config --global user.email "dev@edamame.tech"
-          git config --global user.name "EDAMAME Dev"
-          git config --global url."https://edamamedev:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          set -euo pipefail
+          umask 077
+          cfg="$RUNNER_TEMP/edamame-gitconfig"
+          # Forward slashes: the path goes into a command git runs (Windows too).
+          # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+          tok=$(printf '%s' "$RUNNER_TEMP/edamame-git-token" | tr '\\' '/')
+          rm -f "$cfg" "$tok"
+          # git reads the token through a credential helper, from a file only this
+          # account can read.
+          printf '%s' "$DEV_GITHUB_TOKEN" > "$tok"
+          # github.com rewritten to itself, for fetches and for pushes (pushInsteadOf
+          # is a table of its own), read before the account's own settings: of two
+          # equal rewrites git takes the first it reads.
+          git config --file "$cfg" url."https://github.com/".insteadOf "https://github.com/"
+          git config --file "$cfg" url."https://github.com/".pushInsteadOf "https://github.com/"
+          # The account's own settings (safe.directory, core.longpaths, ...).
+          # shellcheck disable=SC2088  # git expands the ~ of include.path itself
+          git config --file "$cfg" include.path '~/.gitconfig'
+          # After the include: an empty helper drops every helper read so far (the
+          # system's osxkeychain or manager, the account's own); then this job's, for
+          # github.com only.
+          git config --file "$cfg" credential.https://github.com.helper ''
+          git config --file "$cfg" --add credential.https://github.com.helper \
+            "!f() { test \"\$1\" = get || exit 0; echo username=edamamedev; IFS= read -r p < '$tok'; echo \"password=\$p\"; }; f"
+          # After the include, so the account's own identity does not replace this one.
+          git config --file "$cfg" user.email "dev@edamame.tech"
+          git config --file "$cfg" user.name "EDAMAME Dev"
+          echo "GIT_CONFIG_GLOBAL=$cfg" >> "$GITHUB_ENV"
+          # cargo fetches through the git CLI, which reads this config and its helper
+          # (its built-in libgit2 reads only ~/.gitconfig).
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       ############################################################################################
       # Setup
@@ -154,7 +175,7 @@ jobs:
       # Windows
       - name: Setup .NET 8.0 for Windows
         if: matrix.os == 'windows'
-        uses: actions/setup-dotnet@v3
+        uses: actions/setup-dotnet@55ec9447dda3d1cf6bd587150f3262f30ee10815 # v3.4.2
         with:
           dotnet-version: 8.0.x
 
@@ -186,17 +207,24 @@ jobs:
           }
           protoc --version
           if ($LASTEXITCODE -ne 0) { throw "protoc --version failed (exit $LASTEXITCODE)" }
-          # Only install AzureSignTool if not already installed
-          if (-not (dotnet tool list --global | Select-String -Pattern "AzureSignTool")) {
-            dotnet tool install --global AzureSignTool
-          }
+          # AzureSignTool at the version azure_sign.ps1 pins (installed or replaced)
+          & "$env:GITHUB_WORKSPACE/.github/scripts/azure_sign.ps1" -Install
 
       # Install Rust
       - name: Install Rust
         if: matrix.os == 'windows'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
           
       ############################################################################################
       # Build
@@ -205,26 +233,71 @@ jobs:
       # Build application for Windows
       - name: Build application for Windows
         if: matrix.os == 'windows'
-        run: cargo build --release --target ${{ matrix.target }} --verbose
+        shell: pwsh
+        run: cargo build --locked --release --target $env:MATRIX_TARGET --verbose
         env:
           # Line tables: the linker already writes edamame_posture.pdb, with
           # public symbols only; with them it holds every function and its
           # lines for Sentry (uploaded below). No code changes.
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          MATRIX_TARGET: ${{ matrix.target }}
 
       # Build application in debug mode for Windows
       - name: Build application in debug mode for Windows
         if: matrix.os == 'windows'
-        run: cargo build --target ${{ matrix.target }}
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: cargo build --locked --target $env:MATRIX_TARGET
 
       # Build application for macOS as universal binary
       - name: Build application for macOS as universal binary
         if: matrix.os == 'macos'
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         run: |
           rustup target add x86_64-apple-darwin
           rustup target add aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-          cargo build --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
           mkdir -p target/universal-apple-darwin/release
           lipo -create -output target/universal-apple-darwin/release/edamame_posture \
             target/x86_64-apple-darwin/release/edamame_posture \
@@ -237,16 +310,19 @@ jobs:
       # warns.
       - name: Upload debug symbols to Sentry
         if: github.ref == 'refs/heads/main'
+        # soft: diagnostic, debug-symbol upload for crash reports; the shipped build does not depend on it
         continue-on-error: true
         timeout-minutes: 30
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
-          if [ "${{ matrix.os }}" = "windows" ]; then
+          if [ "${MATRIX_OS}" = "windows" ]; then
             ./tools/upload_debug_symbols.sh \
-              target/${{ matrix.target }}/release/edamame_posture.exe \
-              target/${{ matrix.target }}/release/edamame_posture.pdb
+              "target/${MATRIX_TARGET}/release/edamame_posture.exe" \
+              "target/${MATRIX_TARGET}/release/edamame_posture.pdb"
           else
             ./tools/upload_debug_symbols.sh \
               target/x86_64-apple-darwin/release/edamame_posture \
@@ -256,11 +332,25 @@ jobs:
       # Build application in debug mode for macOS as universal binary
       - name: Build application in debug mode for macOS as universal binary
         if: matrix.os == 'macos'
+        env:
+          EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
+          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
+          EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
+          EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
+          EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
+          EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
+          EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
+          EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
+          EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
+          EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
+          EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
+          LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
+          MIXPANEL_TOKEN: ${{ secrets.MIXPANEL_TOKEN }}
         run: |
           rustup target add x86_64-apple-darwin
           rustup target add aarch64-apple-darwin
-          cargo build --target x86_64-apple-darwin
-          cargo build --target aarch64-apple-darwin
+          cargo build --locked --target x86_64-apple-darwin
+          cargo build --locked --target aarch64-apple-darwin
           mkdir -p target/universal-apple-darwin/debug
           lipo -create -output target/universal-apple-darwin/debug/edamame_posture \
             target/x86_64-apple-darwin/debug/edamame_posture \
@@ -274,12 +364,26 @@ jobs:
       - name: Decode ES provisioning profile for macOS
         if: matrix.os == 'macos'
         shell: bash
+        env:
+          APPLE_ES_POSTURE_PROVISIONING_PROFILE: ${{ secrets.APPLE_ES_POSTURE_PROVISIONING_PROFILE }}
         run: |
-          echo "${{ secrets.APPLE_ES_POSTURE_PROVISIONING_PROFILE }}" | base64 --decode > /tmp/EDAMAME_Posture.provisionprofile
+          echo "${APPLE_ES_POSTURE_PROVISIONING_PROFILE}" | base64 --decode > /tmp/EDAMAME_Posture.provisionprofile
 
       - name: Setup signing for macOS
         if: matrix.os == 'macos'
         shell: bash
+        env:
+          APPLE_DEVELOPMENT_CER: ${{ secrets.APPLE_DEVELOPMENT_CER }}
+          APPLE_DEVELOPMENT_KEY: ${{ secrets.APPLE_DEVELOPMENT_KEY }}
+          APPLE_DEVELOPER_ID_INSTALLER_CER: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CER }}
+          APPLE_DEVELOPER_ID_INSTALLER_KEY: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_KEY }}
+          APPLE_DEVELOPER_ID_APPLICATION_CER: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }}
+          APPLE_DEVELOPER_ID_APPLICATION_KEY: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          APPLE_APPSTORE_CONNECT_API_KEY: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY }}
+          APPLE_APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY_ID }}
+          APPLE_APPSTORE_CONNECT_API_ISSUER_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_ISSUER_ID }}
         run: |
           # The decoded keys, certificates, .p12 bundles and App Store Connect key
           # only feed the keychain and the notarytool profile: owner-only, and
@@ -289,35 +393,35 @@ jobs:
           umask 077
           trap 'rm -f certificate_*.cer certificate_*.key certificate_*.p12 appstore_connect_api_key.p8' EXIT
           # Create certificate files from secrets base64
-          echo ${{ secrets.APPLE_DEVELOPMENT_CER }} | base64 --decode > certificate_dev.cer
-          echo ${{ secrets.APPLE_DEVELOPMENT_KEY }} | base64 --decode > certificate_dev.key
-          echo ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CER }} | base64 --decode > certificate_installer.cer
-          echo ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_KEY }} | base64 --decode > certificate_installer.key
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }} | base64 --decode > certificate_application.cer
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }} | base64 --decode > certificate_application.key
+          echo "${APPLE_DEVELOPMENT_CER}" | base64 --decode > certificate_dev.cer
+          echo "${APPLE_DEVELOPMENT_KEY}" | base64 --decode > certificate_dev.key
+          echo "${APPLE_DEVELOPER_ID_INSTALLER_CER}" | base64 --decode > certificate_installer.cer
+          echo "${APPLE_DEVELOPER_ID_INSTALLER_KEY}" | base64 --decode > certificate_installer.key
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_CER}" | base64 --decode > certificate_application.cer
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_KEY}" | base64 --decode > certificate_application.key
           
           # Create p12 file
-          openssl pkcs12 -export -name zup -in certificate_dev.cer -inkey certificate_dev.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_dev.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
-          openssl pkcs12 -export -name zup -in certificate_installer.cer -inkey certificate_installer.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_installer.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
-          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_application.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          openssl pkcs12 -export -name zup -in certificate_dev.cer -inkey certificate_dev.key -passin env:APPLE_P12_PASSWORD -out certificate_dev.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
+          openssl pkcs12 -export -name zup -in certificate_installer.cer -inkey certificate_installer.key -passin env:APPLE_P12_PASSWORD -out certificate_installer.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
+          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin env:APPLE_P12_PASSWORD -out certificate_application.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
         
           # Configure Keychain
           export KEYCHAIN_PATH=/tmp/app-signing.keychain-db
-          security create-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
+          security create-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" $KEYCHAIN_PATH
           security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
+          security unlock-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" $KEYCHAIN_PATH
           
           # Import certificates on Keychain
-          security import certificate_dev.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security import certificate_installer.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security import certificate_application.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security import certificate_dev.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security import certificate_installer.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security import certificate_application.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
 
           # Verify Keychain
           security list-keychain -d user -s $KEYCHAIN_PATH
 
           # Store notarization credentials
-          echo ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY }} | base64 --decode > appstore_connect_api_key.p8
-          xcrun notarytool store-credentials -k appstore_connect_api_key.p8 -d ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY_ID }} -i ${{ secrets.APPLE_APPSTORE_CONNECT_API_ISSUER_ID }} Edamame
+          echo "${APPLE_APPSTORE_CONNECT_API_KEY}" | base64 --decode > appstore_connect_api_key.p8
+          xcrun notarytool store-credentials -k appstore_connect_api_key.p8 -d "${APPLE_APPSTORE_CONNECT_API_KEY_ID}" -i "${APPLE_APPSTORE_CONNECT_API_ISSUER_ID}" Edamame
 
           # No raw binary is published (see the PKG-only note at the uploads):
           # make-pkg.sh signs the binary inside the PKG's app bundle.
@@ -349,9 +453,16 @@ jobs:
       - name: Signing for Windows
         if: matrix.os == 'windows'
         # We can't use bash here, as the AzureSignTool is a .NET tool
+        env:
+          AZURE_SIGN_TENANT_ID: ${{ secrets.AZURE_SIGN_TENANT_ID }}
+          AZURE_SIGN_KEY_VAULT_URI: ${{ secrets.AZURE_SIGN_KEY_VAULT_URI }}
+          AZURE_SIGN_CLIENT_ID: ${{ secrets.AZURE_SIGN_CLIENT_ID }}
+          AZURE_SIGN_CLIENT_SECRET: ${{ secrets.AZURE_SIGN_CLIENT_SECRET }}
+          AZURE_SIGN_CERT_NAME: ${{ secrets.AZURE_SIGN_CERT_NAME }}
+          AZURE_SIGN_AUTH: ${{ vars.AZURE_SIGN_AUTH || 'access-token' }}
+        shell: pwsh
         run: |
-          AzureSignTool sign -kvt ${{ secrets.AZURE_SIGN_TENANT_ID }} -kvu ${{ secrets.AZURE_SIGN_KEY_VAULT_URI }} -kvi ${{ secrets.AZURE_SIGN_CLIENT_ID }} -kvs ${{ secrets.AZURE_SIGN_CLIENT_SECRET }} -kvc ${{ secrets.AZURE_SIGN_CERT_NAME }} -tr http://timestamp.digicert.com -v ./target/x86_64-pc-windows-msvc/release/edamame_posture.exe
-          AzureSignTool sign -kvt ${{ secrets.AZURE_SIGN_TENANT_ID }} -kvu ${{ secrets.AZURE_SIGN_KEY_VAULT_URI }} -kvi ${{ secrets.AZURE_SIGN_CLIENT_ID }} -kvs ${{ secrets.AZURE_SIGN_CLIENT_SECRET }} -kvc ${{ secrets.AZURE_SIGN_CERT_NAME }} -tr http://timestamp.digicert.com -v ./target/x86_64-pc-windows-msvc/debug/edamame_posture.exe
+          & "$env:GITHUB_WORKSPACE/.github/scripts/azure_sign.ps1" ./target/x86_64-pc-windows-msvc/release/edamame_posture.exe ./target/x86_64-pc-windows-msvc/debug/edamame_posture.exe
 
       # HARD GATE: refuse to ship a Windows package if Microsoft Defender
       # detected ANY EDAMAME binary during this build, even when our local
@@ -404,14 +515,14 @@ jobs:
       #   gh attestation verify <file> --repo edamametechnologies/edamame_posture_cli
       - name: Attest build provenance (macOS)
         if: github.ref == 'refs/heads/main' && matrix.os == 'macos'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             target/pkg/edamame-posture-macos-*.pkg
 
       - name: Attest build provenance (Windows)
         if: github.ref == 'refs/heads/main' && matrix.os == 'windows'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             target/x86_64-pc-windows-msvc/release/edamame_posture.exe
@@ -437,10 +548,13 @@ jobs:
       # Update the tag if it exists and points to a different commit
       - name: Update the tag if it exists and points to a different commit
         if: github.ref == 'refs/heads/main' && steps.get_release.outputs.exists == 'true'
+        shell: bash
         run: |
-          gh release edit ${{ steps.get_release.outputs.tag }} --repo ${{ github.repository }} --target ${{ github.sha }} --notes-file "${{ steps.notes.outputs.path }}"
+          gh release edit "${STEPS_GET_RELEASE_OUTPUTS_TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --notes-file "${STEPS_NOTES_OUTPUTS_PATH}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_GET_RELEASE_OUTPUTS_TAG: ${{ steps.get_release.outputs.tag }}
+          STEPS_NOTES_OUTPUTS_PATH: ${{ steps.notes.outputs.path }}
       
       # Main only
       # With the `assemble_as_prerelease` input the release is created as a
@@ -456,7 +570,7 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.get_release.outputs.exists != 'true'
         # This populates steps.get_release.outputs.upload_url with the upload_url of the release
         id: create_release
-        uses: actions/create-release@v1
+        uses: actions/create-release@0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e # v1.1.4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -473,22 +587,38 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_GET_RELEASE_OUTPUTS_TAG: ${{ steps.get_release.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.get_release.outputs.tag }}"
+          TAG="${STEPS_GET_RELEASE_OUTPUTS_TAG}"
           BODY=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.body // ""')
           if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
             echo "::error::Release $TAG has no notes"
             exit 1
           fi
 
+      # The stable package channels move here only when this run publishes
+      # the release as it builds it (assemble_as_prerelease false, the
+      # release published): see .github/scripts/stable_channels_gate.sh. A
+      # prerelease (release_all.sh Phase 1, a dispatch's default) moves none:
+      # Phase 3a publishes the verified files (publish_channels.yml).
+      - name: Whether this run moves the stable package channels
+        if: github.ref == 'refs/heads/main'
+        id: channels
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSEMBLE_AS_PRERELEASE: ${{ inputs.assemble_as_prerelease }}
+          TAG: ${{ steps.get_release.outputs.tag }}
+        run: bash .github/scripts/stable_channels_gate.sh "${GITHUB_REPOSITORY}" "$TAG" "$ASSEMBLE_AS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
       # Find next available Chocolatey version (appends .1, .2, ... suffix if base exists)
       - name: Resolve Chocolatey package version
-        if: github.ref == 'refs/heads/main' && matrix.os == 'windows'
+        if: github.ref == 'refs/heads/main' && matrix.os == 'windows' && steps.channels.outputs.stable == 'true'
         id: check_choco
         shell: pwsh
         run: |
-          $BASE_VERSION = "${{ steps.get_release.outputs.version }}"
+          $BASE_VERSION = "$env:STEPS_GET_RELEASE_OUTPUTS_VERSION"
           $CHOCO_VERSION = $BASE_VERSION
 
           # Only a definite 404 means "this version is not on the feed". Any
@@ -540,6 +670,8 @@ jobs:
 
           Write-Host "Resolved Chocolatey version: $CHOCO_VERSION"
           echo "choco_version=$CHOCO_VERSION" >> $env:GITHUB_OUTPUT
+        env:
+          STEPS_GET_RELEASE_OUTPUTS_VERSION: ${{ steps.get_release.outputs.version }}
 
       # Published assets are IMMUTABLE for a given version: Rust builds are not
       # bit-reproducible, so re-uploading a rebuilt binary changes its SHA256 and
@@ -555,10 +687,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_GET_RELEASE_OUTPUTS_TAG: ${{ steps.get_release.outputs.tag }}
+          STEPS_GET_RELEASE_OUTPUTS_VERSION: ${{ steps.get_release.outputs.version }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.get_release.outputs.tag }}"
-          V="${{ steps.get_release.outputs.version }}"
+          TAG="${STEPS_GET_RELEASE_OUTPUTS_TAG}"
+          V="${STEPS_GET_RELEASE_OUTPUTS_VERSION}"
           NAMES="$(bash .github/scripts/release_lookup.sh assets "${{ github.repository }}" "$TAG")"
           has() { grep -qxF "$1" <<<"$NAMES" && echo true || echo false; }
           {
@@ -576,7 +710,7 @@ jobs:
       # Main only - macOS .pkg upload (includes provisioning profile for ES entitlement)
       - name: Upload pkg to release (macOS)
         if: github.ref == 'refs/heads/main' && matrix.os == 'macos' && steps.published_macos.outputs.pkg != 'true'
-        uses: shogo82148/actions-upload-release-asset@v1
+        uses: shogo82148/actions-upload-release-asset@73f83b114970a3485e1423ecc1fb93d887c9b096 # v1.10.7
         with:
           upload_url: ${{ steps.get_release.outputs.exists == 'true' && steps.get_release.outputs.upload_url || steps.create_release.outputs.upload_url }}
           asset_path: target/pkg/edamame-posture-macos-${{ steps.get_release.outputs.version }}.pkg
@@ -589,7 +723,7 @@ jobs:
       # Main only - macOS debug upload
       - name: Upload debug pkg to release (macOS)
         if: github.ref == 'refs/heads/main' && matrix.os == 'macos' && steps.published_macos.outputs.pkg_debug != 'true'
-        uses: shogo82148/actions-upload-release-asset@v1
+        uses: shogo82148/actions-upload-release-asset@73f83b114970a3485e1423ecc1fb93d887c9b096 # v1.10.7
         with:
           upload_url: ${{ steps.get_release.outputs.exists == 'true' && steps.get_release.outputs.upload_url || steps.create_release.outputs.upload_url }}
           asset_path: target/pkg/edamame-posture-macos-${{ steps.get_release.outputs.version }}-debug.pkg
@@ -605,15 +739,18 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_GET_RELEASE_OUTPUTS_VERSION: ${{ steps.get_release.outputs.version }}
+          STEPS_GET_RELEASE_OUTPUTS_TAG: ${{ steps.get_release.outputs.tag }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.get_release.outputs.version }}"
-          TAG="${{ steps.get_release.outputs.tag }}"
+          VERSION="${STEPS_GET_RELEASE_OUTPUTS_VERSION}"
+          TAG="${STEPS_GET_RELEASE_OUTPUTS_TAG}"
 
-          RELEASE_SRC="${GITHUB_WORKSPACE}/target/${{ matrix.target }}/release/edamame_posture.exe"
-          RELEASE_NAME="edamame_posture-${VERSION}-${{ matrix.target }}.exe"
-          DEBUG_SRC="${GITHUB_WORKSPACE}/target/${{ matrix.target }}/debug/edamame_posture.exe"
-          DEBUG_NAME="edamame_posture-${VERSION}-${{ matrix.target }}-debug.exe"
+          RELEASE_SRC="${GITHUB_WORKSPACE}/target/${MATRIX_TARGET}/release/edamame_posture.exe"
+          RELEASE_NAME="edamame_posture-${VERSION}-${MATRIX_TARGET}.exe"
+          DEBUG_SRC="${GITHUB_WORKSPACE}/target/${MATRIX_TARGET}/debug/edamame_posture.exe"
+          DEBUG_NAME="edamame_posture-${VERSION}-${MATRIX_TARGET}-debug.exe"
 
           for ASSET_SRC in "$RELEASE_SRC" "$DEBUG_SRC"; do
             if [[ ! -f "$ASSET_SRC" ]]; then
@@ -683,27 +820,32 @@ jobs:
 
       # macOS - Publish to Homebrew (cask, installs .pkg with ES provisioning profile)
       - name: Publish to Homebrew Tap
-        if: github.ref == 'refs/heads/main' && matrix.os == 'macos'
+        if: github.ref == 'refs/heads/main' && matrix.os == 'macos' && steps.channels.outputs.stable == 'true'
         env:
           GH_TOKEN: ${{ secrets.DEV_GITHUB_TOKEN }}
+          STEPS_GET_RELEASE_OUTPUTS_VERSION: ${{ steps.get_release.outputs.version }}
         run: |
           set -e
-          VERSION=${{ steps.get_release.outputs.version }}
+          VERSION="${STEPS_GET_RELEASE_OUTPUTS_VERSION}"
           PKG_NAME="edamame-posture-macos-${VERSION}.pkg"
           
           # Download the .pkg release asset to calculate SHA256
-          wget -q "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/${PKG_NAME}"
+          wget -q "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${PKG_NAME}"
           SHA_MACOS=$(sha256sum "${PKG_NAME}" | awk '{print $1}')
           
           # Update Homebrew Cask
           sed -i '' "s|sha256 \".*\"|sha256 \"${SHA_MACOS}\"|g" homebrew/edamame-posture.rb
           sed -i '' "s|version \".*\"|version \"${VERSION}\"|g" homebrew/edamame-posture.rb
           
-          if [ -n "${{ secrets.DEV_GITHUB_TOKEN }}" ]; then
+          if [ -n "${GH_TOKEN}" ]; then
             export GIT_TERMINAL_PROMPT=0
-            git config --global credential.helper ""
-            
-            git clone https://oauth2:${{ secrets.DEV_GITHUB_TOKEN }}@github.com/edamametechnologies/homebrew-tap.git tap
+            # git reads the token through a credential helper, from this step's
+            # environment. The empty helper first drops the others (the keychain's
+            # included), for these commands only.
+            # shellcheck disable=SC2016  # git's shell expands the variable when it runs the helper
+            helper='!f() { test "$1" = get || exit 0; echo username=oauth2; echo "password=$GH_TOKEN"; }; f'
+            tap_git() { git -c credential.helper= -c "credential.helper=$helper" "$@"; }
+            tap_git clone https://github.com/edamametechnologies/homebrew-tap.git tap
             mkdir -p tap/Casks
             cp homebrew/edamame-posture.rb tap/Casks/edamame-posture.rb
             # Remove old Formula if it exists (migrating from formula to cask)
@@ -714,7 +856,7 @@ jobs:
             git add .
             if [ -z "$(git rev-parse HEAD 2>/dev/null)" ] || ! git diff-index --quiet HEAD 2>/dev/null; then
               git commit -m "Update edamame-posture to ${VERSION} (cask with ES provisioning profile)"
-              git push origin main
+              tap_git push origin main
             else
               echo "No changes to commit"
             fi
@@ -728,17 +870,21 @@ jobs:
 
       # Windows - Publish to Chocolatey with resolved version (may include .N suffix)
       - name: Publish to Chocolatey
-        if: github.ref == 'refs/heads/main' && matrix.os == 'windows'
+        if: github.ref == 'refs/heads/main' && matrix.os == 'windows' && steps.channels.outputs.stable == 'true'
         env:
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+          CHOCOLATEY_PUSH_CLIENT: ${{ vars.CHOCOLATEY_PUSH_CLIENT || 'in-process' }}
+          STEPS_GET_RELEASE_OUTPUTS_VERSION: ${{ steps.get_release.outputs.version }}
+          STEPS_CHECK_CHOCO_OUTPUTS_CHOCO_VERSION: ${{ steps.check_choco.outputs.choco_version }}
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $VERSION="${{ steps.get_release.outputs.version }}"
-          $CHOCO_VERSION="${{ steps.check_choco.outputs.choco_version }}"
+          $VERSION="$env:STEPS_GET_RELEASE_OUTPUTS_VERSION"
+          $CHOCO_VERSION="$env:STEPS_CHECK_CHOCO_OUTPUTS_CHOCO_VERSION"
           Write-Host "Cargo version: $VERSION / Chocolatey version: $CHOCO_VERSION"
           
           # Download the release asset to calculate SHA256 (retry for CDN propagation delay)
-          $DownloadUrl = "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/edamame_posture-${VERSION}-x86_64-pc-windows-msvc.exe"
+          $DownloadUrl = "https://github.com/${env:GITHUB_REPOSITORY}/releases/download/v${VERSION}/edamame_posture-${VERSION}-x86_64-pc-windows-msvc.exe"
           $DownloadPath = "edamame_posture-${VERSION}-x86_64-pc-windows-msvc.exe"
           Write-Host "Downloading: $DownloadUrl"
           $maxRetries = 5
@@ -768,7 +914,7 @@ jobs:
           # Chocolatey versions cannot be withdrawn. This is what killed
           # edamame-cli 1.8.1.1 and 1.8.2.1; edamame-posture has the same latent
           # defect and is intact only because its revision path never fired.
-          (Get-Content chocolatey/tools/chocolateyInstall.ps1) -replace '\$url64 = .*', "`$url64 = 'https://github.com/${{ github.repository }}/releases/download/v${VERSION}/edamame_posture-${VERSION}-x86_64-pc-windows-msvc.exe'" | Set-Content chocolatey/tools/chocolateyInstall.ps1
+          (Get-Content chocolatey/tools/chocolateyInstall.ps1) -replace '\$url64 = .*', "`$url64 = 'https://github.com/${env:GITHUB_REPOSITORY}/releases/download/v${VERSION}/edamame_posture-${VERSION}-x86_64-pc-windows-msvc.exe'" | Set-Content chocolatey/tools/chocolateyInstall.ps1
           (Get-Content chocolatey/tools/chocolateyInstall.ps1) -replace '\$checksum64 = ''.*''', "`$checksum64 = '${SHA_WIN}'" | Set-Content chocolatey/tools/chocolateyInstall.ps1
 
           # Publish to Chocolatey if API key is present.
@@ -782,7 +928,9 @@ jobs:
           # declaring another build's checksum. Chocolatey versions are
           # immutable, so publish the next revision suffix with the checksum
           # of the live asset instead (as edamame_cli and edamame_helper).
-          if ("${{ secrets.CHOCOLATEY_API_KEY }}" -ne "") {
+          if ("$env:CHOCOLATEY_API_KEY" -ne "") {
+            # Invoke-ChocolateyPush: the push, in process.
+            . ./chocolatey/push.ps1
             $published = $false
             for ($attempt = 0; $attempt -lt 20; $attempt++) {
               (Get-Content chocolatey/edamame-posture.nuspec) -replace '<version>.*</version>', "<version>${CHOCO_VERSION}</version>" | Set-Content chocolatey/edamame-posture.nuspec
@@ -796,13 +944,14 @@ jobs:
               }
 
               Write-Host "Pushing to Chocolatey ${CHOCO_VERSION}..."
-              $pushOut = choco push edamame-posture.${CHOCO_VERSION}.nupkg -s https://push.chocolatey.org/ -k ${{ secrets.CHOCOLATEY_API_KEY }} --verbose 2>&1 | Out-String
-              $pushRc = $LASTEXITCODE
+              $push = Invoke-ChocolateyPush -Package "edamame-posture.${CHOCO_VERSION}.nupkg"
+              $pushOut = $push.Text
+              $pushRc = $push.Rc
               Write-Host $pushOut
               if ($pushRc -eq 0) { $published = $true; break }
 
               if ($pushOut -match '409 \(Conflict\)' -or $pushOut -match 'already exists' -or $pushOut -match 'SkipDuplicate') {
-                $base = "${{ steps.get_release.outputs.version }}"
+                $base = "$env:STEPS_GET_RELEASE_OUTPUTS_VERSION"
                 $nextRev = 1
                 if ($CHOCO_VERSION -match "^$([regex]::Escape($base))\.(\d+)$") { $nextRev = [int]$Matches[1] + 1 }
                 $CHOCO_VERSION = "${base}.${nextRev}"
@@ -810,7 +959,7 @@ jobs:
                 continue
               }
 
-              Write-Host "ERROR: choco push failed with exit code $pushRc"
+              Write-Host "ERROR: the push to Chocolatey failed (exit code $pushRc)"
               exit $pushRc
             }
             if (-not $published) {
@@ -845,9 +994,56 @@ jobs:
           exit_on_vulnerability_findings: true
       - name: Slack alert on failure
         if: failure()
-        uses: slackapi/slack-github-action@v1.26.0
+        uses: slackapi/slack-github-action@70cd7be8e40a46e8b0eced40b0de447bdb42f68e # v1.26.0
         with:
           channel-id: ${{ vars.SLACK_ALERTS_CHANNEL || 'C072J0U9TH7' }}
           slack-message: "${{ steps.job_status_check.outcome == 'success' && '[JOB FAILURE]' || '' }}${{ steps.dump_sessions.outcome == 'failure' && '[POSTURE POST JOB FAILURE]' || '' }} Release workflow ${{ github.workflow }} for ${{ github.repository }} on ${{ runner.os }} (${{ matrix.os }}) failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Remove the git credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/edamame-gitconfig" "$RUNNER_TEMP/edamame-git-token"
+          # Remove the github.com rewrites with a user part from the account's
+          # global config. Read and written with shell builtins.
+          g="$HOME/.gitconfig"
+          # A link (a dotfiles checkout) is followed to the file it names: the
+          # rename below replaces that file, and the link stays.
+          n=0
+          while [ -L "$g" ] && [ "$n" -lt 20 ]; do
+            l=$(readlink "$g")
+            case $l in /*) g=$l ;; *) g=$(dirname "$g")/$l ;; esac
+            n=$((n + 1))
+          done
+          if [ -f "$g" ] && grep -q '^\[url "https://[^@/"]*@github\.com/"\]' "$g"; then
+            # The new content goes to a file of this run's own, renamed over
+            # ~/.gitconfig in one step: a cleanup running at the same time (another
+            # runner of this account) never reads or leaves a half-written file.
+            t=$(mktemp "$g.XXXXXX")
+            # A write that fails never reaches the rename (bash 3.2 goes on after a
+            # failed redirection): the file stays as it was, and the step fails. The
+            # loop runs in a subshell: what bash 3.2 still holds of a line it could not
+            # write ends with it, and never reaches the job's log.
+            if ! (
+              skip=0
+              while IFS= read -r line || [ -n "$line" ]; do
+                case ${line%$'\r'} in
+                  '[url "https://'*'@github.com/"]') skip=1; continue ;;
+                  '['*) skip=0 ;;
+                esac
+                [ "$skip" = 1 ] || printf '%s\n' "$line" || exit 1
+              done
+            ) < "$g" > "$t"; then
+              rm -f "$t"
+              echo "::error::could not write the new copy of ~/.gitconfig"
+              exit 1
+            fi
+            # mktemp made the file 0600: once written, it takes the mode of the file
+            # it replaces, a read-only one included (GNU stat, git-bash's included,
+            # else BSD stat).
+            m=$(stat -L -c %a "$g" 2>/dev/null || stat -L -f %Lp "$g" 2>/dev/null) || m=
+            case $m in [0-7][0-7][0-7] | [0-7][0-7][0-7][0-7]) chmod "$m" "$t" ;; esac
+            mv -f "$t" "$g"
+          fi

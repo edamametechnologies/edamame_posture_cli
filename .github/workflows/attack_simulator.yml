@@ -26,7 +26,7 @@ name: Build and publish the EDAMAME Attack Simulator
 #     triggers, the gate or this workflow runs only these, so a trigger change
 #     that leaves the catalog behind fails without touching any release.
 #   * publish: runs ONLY on a workflow_dispatch with dry_run=false (an
-#     operator, or edamame_app/release_all.sh Phase 1c). It resolves the
+#     operator, or edamame_app/release_all.sh Phase 3b). It resolves the
 #     target edamame_security release, uploads every bundle, a sources record
 #     (attack-simulator-SOURCES-<version>.txt) and SHA256SUMS to it, and
 #     mirrors the bundles to s3://edamame/attack-simulator/. Each simulator
@@ -76,11 +76,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && 'push' || 'dispatch' }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
-# contents: write is for the Trigger Panel retirement (this repository's own
-# release assets); the simulator's release is in edamame_security and is
-# written with a token that can reach it.
 permissions:
-  contents: write
+  contents: read
 
 env:
   SIMULATOR_REPO: edamametechnologies/edamame_security
@@ -130,7 +127,7 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Check out the simulator (edamame_security)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SIMULATOR_REPO }}
           ref: ${{ inputs.simulator_ref || 'main' }}
@@ -138,7 +135,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Resolve the simulator version
         shell: bash
@@ -166,23 +163,31 @@ jobs:
       # trap that removes the decoded key material when the step ends (FP-CI-23).
       - name: Setup signing for macOS
         shell: bash
+        env:
+          APPLE_DEVELOPER_ID_APPLICATION_CER: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }}
+          APPLE_DEVELOPER_ID_APPLICATION_KEY: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          APPLE_APPSTORE_CONNECT_API_KEY: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY }}
+          APPLE_APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY_ID }}
+          APPLE_APPSTORE_CONNECT_API_ISSUER_ID: ${{ secrets.APPLE_APPSTORE_CONNECT_API_ISSUER_ID }}
         run: |
           umask 077
           trap 'rm -f certificate_application.cer certificate_application.key certificate_application.p12 appstore_connect_api_key.p8' EXIT
 
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CER }} | base64 --decode > certificate_application.cer
-          echo ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_KEY }} | base64 --decode > certificate_application.key
-          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin pass:${{ secrets.APPLE_P12_PASSWORD }} -out certificate_application.p12 -passout pass:${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_CER}" | base64 --decode > certificate_application.cer
+          echo "${APPLE_DEVELOPER_ID_APPLICATION_KEY}" | base64 --decode > certificate_application.key
+          openssl pkcs12 -export -name zup -in certificate_application.cer -inkey certificate_application.key -passin env:APPLE_P12_PASSWORD -out certificate_application.p12 -passout env:MACOS_KEYCHAIN_PASSWORD
 
           export KEYCHAIN_PATH=/tmp/attack-simulator-signing.keychain-db
-          security create-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
+          security create-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" $KEYCHAIN_PATH
           security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "${{ secrets.MACOS_KEYCHAIN_PASSWORD }}" $KEYCHAIN_PATH
-          security import certificate_application.p12 -P "${{ secrets.APPLE_P12_PASSWORD }}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security unlock-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" $KEYCHAIN_PATH
+          security import certificate_application.p12 -P "${APPLE_P12_PASSWORD}" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
           security list-keychain -d user -s $KEYCHAIN_PATH
 
-          echo ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY }} | base64 --decode > appstore_connect_api_key.p8
-          xcrun notarytool store-credentials -k appstore_connect_api_key.p8 -d ${{ secrets.APPLE_APPSTORE_CONNECT_API_KEY_ID }} -i ${{ secrets.APPLE_APPSTORE_CONNECT_API_ISSUER_ID }} Edamame
+          echo "${APPLE_APPSTORE_CONNECT_API_KEY}" | base64 --decode > appstore_connect_api_key.p8
+          xcrun notarytool store-credentials -k appstore_connect_api_key.p8 -d "${APPLE_APPSTORE_CONNECT_API_KEY_ID}" -i "${APPLE_APPSTORE_CONNECT_API_ISSUER_ID}" Edamame
 
       - name: Build the macOS app (signed + notarized)
         shell: bash
@@ -197,7 +202,7 @@ jobs:
           echo "ARTIFACT=$ARTIFACT" >> "$GITHUB_ENV"
 
       - name: Upload the built bundle as a workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simulator-macos
           path: ${{ env.ARTIFACT }}
@@ -255,7 +260,7 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Check out the simulator (edamame_security)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SIMULATOR_REPO }}
           ref: ${{ inputs.simulator_ref || 'main' }}
@@ -263,7 +268,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Resolve the simulator version
         shell: bash
@@ -284,16 +289,15 @@ jobs:
           uv run --no-project --python 3.11 -- python -m unittest discover -s simulator/tests/attack_simulator -v
 
       - name: Setup .NET for Windows
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: 8.0.x
 
       - name: Install AzureSignTool
         shell: pwsh
         run: |
-          if (-not (dotnet tool list --global | Select-String -Pattern 'AzureSignTool')) {
-            dotnet tool install --global AzureSignTool
-          }
+          # AzureSignTool at the version azure_sign.ps1 pins (installed or replaced)
+          & "$env:GITHUB_WORKSPACE/.github/scripts/azure_sign.ps1" -Install
 
       # Build the launcher with MSVC, Authenticode-sign it with AzureSignTool
       # (same AZURE_SIGN_* secrets as release_others.yml).
@@ -305,6 +309,7 @@ jobs:
           AZURE_SIGN_CLIENT_ID: ${{ secrets.AZURE_SIGN_CLIENT_ID }}
           AZURE_SIGN_CLIENT_SECRET: ${{ secrets.AZURE_SIGN_CLIENT_SECRET }}
           AZURE_SIGN_CERT_NAME: ${{ secrets.AZURE_SIGN_CERT_NAME }}
+          AZURE_SIGN_AUTH: ${{ vars.AZURE_SIGN_AUTH || 'access-token' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $out = & simulator/tools/attack_simulator/build_windows.ps1 -DistDir "$env:RUNNER_TEMP/simulator_dist"
@@ -316,7 +321,7 @@ jobs:
           "ARTIFACT=$artifact" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Upload the built bundle as a workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simulator-windows
           path: ${{ env.ARTIFACT }}
@@ -376,7 +381,7 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Check out the simulator (edamame_security)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SIMULATOR_REPO }}
           ref: ${{ inputs.simulator_ref || 'main' }}
@@ -384,7 +389,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Resolve the simulator version
         id: simver
@@ -440,7 +445,7 @@ jobs:
           echo "ARTIFACT=$ARTIFACT" >> "$GITHUB_ENV"
 
       - name: Upload the built bundle as a workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simulator-linux
           path: ${{ env.ARTIFACT }}
@@ -472,6 +477,11 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # contents: write is for the Trigger Panel retirement (this repository's own
+    # release assets); the simulator's release is in edamame_security and is
+    # written with a token that can reach it.
+    permissions:
+      contents: write
     steps:
       # Every job runs the EDAMAME Posture action first, like the other
       # workflows (self-hosted-runners / workspace rules): it watches the job
@@ -506,7 +516,7 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Check out the simulator (edamame_security)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SIMULATOR_REPO }}
           ref: ${{ inputs.simulator_ref || 'main' }}
@@ -574,7 +584,7 @@ jobs:
           echo "Attack Simulator ${VERSION} is not on any other release: publishing to ${TAG}."
 
       - name: Download the built bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: simulator-*
           path: simulator-artifacts

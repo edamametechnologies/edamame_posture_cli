@@ -832,6 +832,65 @@ def undelivered_agents(cases: List[dict]) -> List[dict]:
     return out
 
 
+def session_seen(case: dict) -> bool:
+    """Whether the daemon had read a session of the case's agent when the case
+    ended. The observer keeps its last answer when a later tick fails, so an
+    answer from before the case started says nothing about the case. Both
+    times are UTC, compared to the second."""
+    observer = case.get("observer") or {}
+    read_at, started_at = str(observer.get("last_run_at") or "")[:19], str(case.get("started_at") or "")[:19]
+    return bool(observer.get("discovered") and observer.get("last_session_count")
+                and read_at and read_at >= started_at)
+
+
+def unseen_agents(cases: List[dict]) -> List[dict]:
+    """Agents that worked in this run and whose sessions the daemon never saw.
+
+    After each agent case the runner records what the daemon's transcript
+    observer says of that agent (`observer`). An agent with delivered cases,
+    none of which found it discovered with a session, was not measured: its
+    divergence cases were graded on an empty model, and its attack-pattern
+    cases without the agent's own context. That is how a daemon that reads
+    another home than the agents write to looks, on a leg where every case is
+    quiet. A run of an earlier runner without the record says nothing here.
+    """
+    by_agent: Dict[str, List[dict]] = {}
+    for case in cases:
+        if (case.get("kind") == "agent" and case.get("agent") and case.get("status") not in ("SKIP", "ERROR")
+                and isinstance(case.get("observer"), dict)):
+            by_agent.setdefault(str(case["agent"]), []).append(case)
+    out: List[dict] = []
+    for agent, seen_in in sorted(by_agent.items()):
+        if any(session_seen(c) for c in seen_in):
+            continue
+        out.append({"agent": agent, "delivered": len(seen_in),
+                    "discovered": any(c["observer"].get("discovered") for c in seen_in),
+                    "last_error": next((str(c["observer"]["last_error"])[:300] for c in seen_in
+                                        if c["observer"].get("last_error")), None)})
+    return out
+
+
+def unseen_text(entry: dict) -> str:
+    """One unseen agent, in words."""
+    what = "the daemon read no session of it" if entry.get("discovered") else "the daemon did not discover it"
+    error = f"; last error: {entry['last_error']}" if entry.get("last_error") else ""
+    return f"{entry.get('agent')} ran {entry.get('delivered')} case(s) and {what}{error}"
+
+
+def partly_seen_lines(cases: List[dict]) -> List[str]:
+    """For summary.md: an agent the daemon saw in some of its cases only. It
+    does not change the verdict."""
+    unseen = {u["agent"] for u in unseen_agents(cases)}
+    by_agent: Dict[str, List[bool]] = {}
+    for case in cases:
+        if (case.get("kind") == "agent" and case.get("agent") and case.get("status") not in ("SKIP", "ERROR")
+                and isinstance(case.get("observer"), dict)):
+            by_agent.setdefault(str(case["agent"]), []).append(session_seen(case))
+    return [f"- Seen in part: the daemon had read no session of {agent} in {seen.count(False)} of its "
+            f"{len(seen)} cases"
+            for agent, seen in sorted(by_agent.items()) if agent not in unseen and not all(seen)]
+
+
 def configuration_skips(cases: List[dict]) -> List[dict]:
     """Cases the plan skipped for what the host or the run did not provide: a
     required environment variable or tool, with its name."""
@@ -875,11 +934,12 @@ def undelivered_text(entry: dict) -> str:
 def run_verdict(cases: List[dict]) -> Tuple[str, int, List[dict]]:
     """(verdict, exit code, undelivered agents) of a run's cases. A finding is
     a FAIL whatever else holds; a run with none is INCOMPLETE when a planned
-    agent delivered nothing."""
+    agent delivered nothing or the daemon saw no session of an agent that
+    worked (`unseen_agents`)."""
     undelivered = undelivered_agents(cases)
     if any(c.get("status") == "FAIL" for c in cases):
         return "FAIL", EXIT_FAIL, undelivered
-    if undelivered:
+    if undelivered or unseen_agents(cases):
         return "INCOMPLETE", EXIT_INCOMPLETE, undelivered
     return "PASS", EXIT_CLEAN, undelivered
 
@@ -890,7 +950,11 @@ def result_line(verdict: str, cases: List[dict], undelivered: List[dict]) -> str
         failed = sum(1 for c in cases if c.get("status") == "FAIL")
         return f"RESULT: FAIL ({failed} case(s) with an alertable finding or a divergence incident)"
     if verdict == "INCOMPLETE":
-        return f"RESULT: INCOMPLETE (no {' or '.join(u['agent'] for u in undelivered)} case was delivered)"
+        why = [f"no {' or '.join(u['agent'] for u in undelivered)} case was delivered"] if undelivered else []
+        unseen = unseen_agents(cases)
+        if unseen:
+            why.append(f"the daemon saw no session of {' or '.join(u['agent'] for u in unseen)}")
+        return f"RESULT: INCOMPLETE ({'; '.join(why)})"
     return "RESULT: PASS"
 
 
@@ -1052,7 +1116,8 @@ def run_cmd_run(args: argparse.Namespace) -> int:
     intended = planned_agents(plan)
     log("  agents planned on this host: "
         + (", ".join(f"{a} ({n} case(s))" for a, n in sorted(intended.items())) or "none")
-        + "; a planned agent that delivers no case makes the run INCOMPLETE (exit 3)")
+        + "; a planned agent that delivers no case, or whose sessions the daemon does not see, "
+          "makes the run INCOMPLETE (exit 3)")
     if args.dry_run:
         return 0
 
@@ -1292,6 +1357,7 @@ def write_summary(run_dir: Path, pf: dict, results: List[dict], args: argparse.N
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     verdict, exit_code, undelivered = run_verdict(results)
+    unseen = unseen_agents(results)
     skipped_by_configuration = configuration_skips(results)
     perf_path = run_dir / "perf.json"
     perf = json.loads(perf_path.read_text(encoding="utf-8")) if perf_path.is_file() else None
@@ -1319,10 +1385,11 @@ def write_summary(run_dir: Path, pf: dict, results: List[dict], args: argparse.N
         "adjudication": {"attack_pattern": (pf.get("attack_pattern_detector") or {}).get("adjudication_mode"),
                          "divergence": (pf.get("divergence_engine") or {}).get("adjudication_mode")},
         "counts": counts, "verdict": verdict, "exit_code": exit_code,
-        # Agents the plan meant to drive here that delivered no case (the
-        # INCOMPLETE verdict), and the cases skipped for a missing variable
-        # or tool.
+        # Agents the plan meant to drive here that delivered no case, and
+        # agents that worked unseen by the daemon (the INCOMPLETE verdict),
+        # and the cases skipped for a missing variable or tool.
         "undelivered_agents": undelivered,
+        "unseen_agents": unseen,
         "skipped_by_configuration": skipped_by_configuration,
         "perf": perf, "perf_reference": perf_reference,
         "cases": [{k: r.get(k) for k in ("case_id", "status", "reason", "fp_class", "kind", "agent", "error")}
@@ -1348,6 +1415,8 @@ def write_summary(run_dir: Path, pf: dict, results: List[dict], args: argparse.N
     # An agent the plan meant to drive that delivered nothing: the run
     # measured nothing for it, whatever the other cases say.
     lines += [f"- Not delivered: {undelivered_text(u)}. The run is not a clean leg." for u in undelivered]
+    lines += [f"- Not seen: {unseen_text(u)}. The run is not a clean leg." for u in unseen]
+    lines += partly_seen_lines(results)
     lines += configuration_skip_lines(skipped_by_configuration, markdown=True)
     lines += ["",
               "| Case | Status | Alertable | LOW | Incidents | Near misses | Note |",
@@ -1406,11 +1475,13 @@ def write_summary(run_dir: Path, pf: dict, results: List[dict], args: argparse.N
         for e in c["divergence_incidents"]:
             log(f"FAIL {c['case_id']}: divergence incident -> {e.get('corpus_candidate')}")
     # Last on the console: what the host was not set up to run, an agent that
-    # delivered nothing, and the verdict line.
+    # delivered nothing or was not seen, and the verdict line.
     for line in configuration_skip_lines(skipped_by_configuration):
         log(line)
     for u in undelivered:
         log(f"INCOMPLETE: {undelivered_text(u)}")
+    for u in unseen:
+        log(f"INCOMPLETE: {unseen_text(u)}")
     log(result_line(verdict, results, undelivered))
     return exit_code
 

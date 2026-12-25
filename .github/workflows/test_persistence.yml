@@ -15,8 +15,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Write permissions are required to upload the release asset.
-permissions: write-all
+# Nothing here uses the token beyond reading the repository.
+permissions:
+  contents: read
     
 jobs:
   test-native:
@@ -54,16 +55,19 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Check if the daemon is running
@@ -88,6 +92,7 @@ jobs:
           
           echo "Found binary at: $BINARY"
           $BINARY status
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Use the local universal install script - step 2
@@ -96,16 +101,19 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Check if the daemon is running
@@ -130,26 +138,57 @@ jobs:
           
           echo "Found binary at: $BINARY"
           $BINARY status
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Dump the logs (Non-Windows)
         if: always() && runner.os != 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" . /var/log/edamame
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
           fi
           echo "--- Native Log Dump Complete ---"
   
       - name: Dump the logs (Windows)
         if: always() && runner.os == 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found in default directory"
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" .
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
+          fi
           echo "--- Native Log Dump Complete ---"
 
       - name: Fail job if tests failed
@@ -197,16 +236,19 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Check if the daemon is running
@@ -231,6 +273,7 @@ jobs:
           
           echo "Found binary at: $BINARY"
           $BINARY status
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Use the local universal install script - step 2
@@ -239,16 +282,19 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Check if the daemon is running
@@ -273,27 +319,58 @@ jobs:
           
           echo "Found binary at: $BINARY"
           $BINARY status
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
       
       - name: Dump the logs (Non-Windows)
         if: always() && runner.os != 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" . /var/log/edamame
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
           fi
           echo "--- Native Log Dump Complete ---"
   
       - name: Dump the logs (Windows)
         if: always() && runner.os == 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found in default directory"
-          echo "--- Native Log Dump Complete ---"        
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" .
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
+          fi
+          echo "--- Native Log Dump Complete ---"
 
       - name: Fail job if tests failed
         if: |
@@ -402,16 +479,19 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Check if the daemon is running
@@ -436,6 +516,7 @@ jobs:
           
           echo "Found binary at: $BINARY"
           $BINARY status
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Use the local universal install script - step 2
@@ -444,16 +525,19 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Check if the daemon is running
@@ -478,26 +562,57 @@ jobs:
           
           echo "Found binary at: $BINARY"
           $BINARY status
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Dump the logs (Non-Windows)
         if: always() && runner.os != 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" . /var/log/edamame
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
           fi
           echo "--- Native Log Dump Complete ---"
 
       - name: Dump the logs (Windows)
         if: always() && runner.os == 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found in default directory"
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" .
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
+          fi
           echo "--- Native Log Dump Complete ---"
         
       - name: Fail job if tests failed
@@ -555,14 +670,16 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
 
@@ -591,14 +708,16 @@ jobs:
         env:
           # The PIN travels in the environment, never on the installer's argv.
           EDAMAME_PIN: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          VARS_EDAMAME_POSTURE_USER: ${{ vars.EDAMAME_POSTURE_USER }}
+          VARS_EDAMAME_POSTURE_DOMAIN: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
         run: |
           INSTALLER="${RUNNER_TEMP:-/tmp}/edamame_install.sh"
           curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh -o "$INSTALLER"
           # An installer from before 2.0.2 does not read EDAMAME_PIN: --pin for it.
           if grep -q EDAMAME_PIN "$INSTALLER"; then set --; else set -- --pin "$EDAMAME_PIN"; fi
           sh "$INSTALLER" \
-          --user ${{ vars.EDAMAME_POSTURE_USER }} \
-          --domain ${{ vars.EDAMAME_POSTURE_DOMAIN }} \
+          --user "${VARS_EDAMAME_POSTURE_USER}" \
+          --domain "${VARS_EDAMAME_POSTURE_DOMAIN}" \
           "$@"
           rm -f "$INSTALLER"
 
@@ -625,21 +744,51 @@ jobs:
       - name: Dump the logs (Non-Windows)
         if: always() && runner.os != 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
-          if [ -d /var/log/edamame ]; then
-            echo "--- Dumping /var/log/edamame/ ---"
-            find /var/log/edamame -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in /var/log/edamame"
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" . /var/log/edamame
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
           fi
           echo "--- Native Log Dump Complete ---"
 
       - name: Dump the logs (Windows)
         if: always() && runner.os == 'Windows'
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.arch }}) --- "
-          find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found in default directory"
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_ARCH}) --- "
+          # Through the sanitizer of this commit (the job has no checkout);
+          # not printed when it cannot be fetched.
+          TOOLS="${RUNNER_TEMP:-/tmp}/edamame_log_tools"
+          mkdir -p "$TOOLS"
+          fetched=1
+          for f in python3.sh sanitize_logs.py dump_logs.sh; do
+            curl --proto '=https' --tlsv1.2 -sSf \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tests/common/$f" \
+              -o "$TOOLS/$f" || fetched=0
+          done
+          if [ "$fetched" = 1 ]; then
+            bash "$TOOLS/dump_logs.sh" .
+          else
+            echo "::warning::the log sanitizer could not be fetched; the logs are not printed"
+          fi
           echo "--- Native Log Dump Complete ---"
 
       - name: Cleanup Alpine daemon
@@ -662,7 +811,7 @@ jobs:
     name: Slack alert
     needs: [test-native, test-native-binary-only, test-container, test-alpine]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:
