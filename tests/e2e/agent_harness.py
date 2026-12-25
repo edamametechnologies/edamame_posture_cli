@@ -249,6 +249,15 @@ def rpc_quiet(method: str, args: str | None = None, timeout: float = 30.0) -> ob
         return None
 
 
+def core_version() -> str:
+    """The version of the posture under test, empty when it does not say."""
+    try:
+        return str(cli_rpc("get_core_version", plain=True))
+    except Exception as exc:  # noqa: BLE001
+        log(f"  WARN: get_core_version failed: {exc}")
+        return ""
+
+
 def observer_status() -> dict:
     st = cli_rpc("get_transcript_observer_status")
     return st if isinstance(st, dict) else {}

@@ -241,6 +241,7 @@ from agent_harness import (  # noqa: E402
     _force_model_build,
     _llm_probe,
     cli_path,
+    core_version,
     dump_model_scope,
     ensure_daemon_llm_provider,
     gate_class,
@@ -736,11 +737,12 @@ def support_of(agent_type: str) -> tuple[str, str]:
             return "ok", ""
     except Exception as exc:  # noqa: BLE001
         return "missing", f"the daemon's observer status could not be read: {exc}"
-    version = rpc_quiet("get_core_version")
+    version = core_version()
     built = bool(os.environ.get("FLEET_POSTURE_BUILD"))
     if not built and version_tuple(version) and version_tuple(version) < version_tuple(since):
         return "older", f"the posture under test is {version}; {agent_type} is observed since {since}"
-    return "missing", f"posture {version} lists no observer for {agent_type}, supported since {since}"
+    said = version or "of an unknown version"
+    return "missing", f"posture {said} lists no observer for {agent_type}, supported since {since}"
 
 
 def run_work_agent(agent_type: str, res: dict, timeout: int, score_wait: int) -> list[agent_work.Work]:

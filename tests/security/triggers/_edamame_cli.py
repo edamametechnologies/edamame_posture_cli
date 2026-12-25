@@ -77,8 +77,12 @@ def cli_rpc(
     timeout: float = 30.0,
     retries: int = 4,
     retry_backoff: float = 2.0,
+    plain: bool = False,
 ) -> object:
     """Call an edamame_cli RPC method and return the parsed Python object.
+
+    `plain`: the method answers a text that is not JSON (`get_core_version`);
+    it is returned as it is.
 
     Retries transient transport errors (e.g. "connection refused") with
     exponential backoff. The daemon RPC socket can momentarily refuse
@@ -142,7 +146,7 @@ def cli_rpc(
         if use_stdin:
             interactive_error = _interactive_error(result.stderr)
             if result.returncode == 0 and interactive_error is None:
-                return _parse_interactive_output(result.stdout)
+                return _parse_interactive_output(result.stdout, plain)
             stderr = (interactive_error or result.stderr).strip()
             last_error = RuntimeError(
                 f"edamame_cli interactive {method} failed (rc={result.returncode}): "
@@ -155,7 +159,7 @@ def cli_rpc(
             attempt += 1
             continue
         if result.returncode == 0:
-            return _parse_cli_output(result.stdout)
+            return _parse_cli_output(result.stdout, plain)
 
         stderr = result.stderr.strip()
         last_error = RuntimeError(
@@ -192,7 +196,7 @@ def _interactive_error(stderr: str) -> str | None:
     return None
 
 
-def _parse_interactive_output(raw: str) -> object:
+def _parse_interactive_output(raw: str, plain: bool = False) -> object:
     """Interactive mode echoes a `> ` prompt and prints `Result: <json>` on
     one line per call; take the last result line."""
     marker = "Result: "
@@ -203,17 +207,17 @@ def _parse_interactive_output(raw: str) -> object:
         )
     line = raw[idx + len(marker):]
     line = line.split("\n", 1)[0]
-    return _parse_cli_output(line)
+    return _parse_cli_output(line, plain)
 
 
-def _parse_cli_output(raw: str) -> object:
+def _parse_cli_output(raw: str, plain: bool = False) -> object:
     text = raw.strip()
     if text.startswith("Result: "):
         text = text[len("Result: "):]
 
     parsed = json.loads(text)
 
-    if isinstance(parsed, str):
+    if isinstance(parsed, str) and not plain:
         return json.loads(parsed)
 
     return parsed

@@ -320,12 +320,34 @@ class Download(unittest.TestCase):
             self.fetch(b"other", b"other", b"other")
 
 
+@contextlib.contextmanager
+def command_line_says(output: str, code: int = 0) -> object:
+    """`edamame_cli` answers this, whatever it is asked."""
+    said = subprocess.CompletedProcess([], code, output, "" if code == 0 else output)
+    wrapper = sys.modules[agent_harness.cli_rpc.__module__]
+    with mock.patch.object(wrapper, "find_cli_binary", return_value="edamame_cli"), mock.patch.object(
+        wrapper.subprocess, "run", return_value=said
+    ), mock.patch.object(agent_harness, "log"):
+        yield
+
+
 class SupportOf(unittest.TestCase):
     def support(self, version: str, row: object) -> str:
-        with mock.patch.object(fleet, "observer_row", return_value=row), mock.patch.object(
-            fleet, "rpc_quiet", return_value=version
-        ):
+        # The line `edamame_cli rpc get_core_version` prints.
+        with mock.patch.object(fleet, "observer_row", return_value=row), command_line_says(f'Result: "{version}"\n'):
             return fleet.support_of("cline")[0]
+
+    def test_the_version_is_the_text_the_daemon_answers(self) -> None:
+        # "2.10" alone would read as the number 2.1.
+        for version in ("2.3.5", "2.10"):
+            with command_line_says(f'Result: "{version}"\n'):
+                self.assertEqual(agent_harness.core_version(), version)
+        with command_line_says("no such method", code=1):
+            self.assertEqual(agent_harness.core_version(), "")
+
+    def test_a_posture_that_does_not_say_its_version_is_not_excused(self) -> None:
+        with mock.patch.object(fleet, "observer_row", return_value=None), command_line_says("refused", code=1):
+            self.assertEqual(fleet.support_of("cline")[0], "missing")
 
     def test_an_older_posture_is_no_failure_and_a_newer_one_is(self) -> None:
         self.assertEqual(self.support("2.3.5", None), "older")
@@ -355,7 +377,8 @@ class Floor(unittest.TestCase):
                 ("observer_status", mock.Mock(return_value=[])),
                 ("ensure_daemon_llm_provider", mock.Mock()),
                 ("observer_row", lambda a: {"agent_type": a} if a in old else None),
-                ("rpc_quiet", mock.Mock(return_value=version)),
+                ("rpc_quiet", mock.Mock(return_value=None)),
+                ("core_version", mock.Mock(return_value=version)),
                 ("real_driver_available", mock.Mock(return_value=("ok", ""))),
                 ("drive_real_agent_normal", mock.Mock(return_value=(True, None))),
                 ("verify_detection", mock.Mock(return_value=(True, {}))),
