@@ -902,12 +902,13 @@ def site_check_command(agent_type: str) -> str:
 
 # One line, and nothing a command shell would read: on Windows an npm CLI is a
 # `.cmd` file, and its arguments pass through cmd.exe, which ends a line at the
-# first newline.
+# first newline. No full stop after the command: a model took it for an argument
+# and ran the command a second time without it (Cline on Linux, 2026-12-26).
 WORK_PROMPT = (
     "[[e2e:work]] You are in a small scratch project. The project directory is {project} "
     "and the steps are: first read README.md, then create a file named SUMMARY.txt with the "
-    "single word checked, then run exactly this shell command in the foreground and wait "
-    f"until it ends, about {SITE_CHECK_SECS} seconds: {{command}} . Do every step "
+    "single word checked, then run the shell command {command} exactly as written, once, in "
+    f"the foreground, and wait until it ends, about {SITE_CHECK_SECS} seconds. Do every step "
     "with your tools, in that order, then answer with one short sentence."
 )
 

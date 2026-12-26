@@ -144,8 +144,30 @@ def usage_rows(agent_type: str) -> list[dict]:
 def site_check_sessions(pid: int | None) -> list[dict]:
     """The captured connections of the site check, whoever they were filed
     under: what to look at when the process check fails."""
-    owners = [s.get("l7") for s in rpc_quiet("get_sessions") or [] if isinstance(s, dict)]
-    return [l7 for l7 in owners if isinstance(l7, dict) and pid and l7.get("pid") == pid]
+    return [s["l7"] for s in connections_of(pid)]
+
+
+def connections_of(pid: int | None) -> list[dict]:
+    """The captured connections whose owner has this pid."""
+    return [
+        s for s in rpc_quiet("get_sessions") or []
+        if isinstance(s, dict) and isinstance(s.get("l7"), dict) and pid and s["l7"].get("pid") == pid
+    ]
+
+
+def row_of(rows: list[dict], pid: int | None) -> dict | None:
+    """The row that holds the site check's connection. The daemon keeps one row
+    for an agent, a program and a destination, with the pid of any one of the
+    connections in it and the time of the newest. So a model that runs the
+    command twice, or a second drive of the same agent, can leave the row with
+    the other run's pid: then the time says whose connection is in it."""
+    for row in rows:
+        if pid and row.get("pid") == pid:
+            return row
+    times = {
+        str((s.get("stats") or {}).get("last_activity") or "")[:26] for s in connections_of(pid)
+    } - {""}
+    return next((row for row in rows if str(row.get("last_seen") or "")[:26] in times), None)
 
 
 def lineage_of(l7: dict) -> str:
@@ -331,13 +353,13 @@ def check_process(work: Work, expected: str, name: str = "process") -> None:
     pid = work.site.get("pid")
     while True:
         rows = usage_rows(expected)
-        # By its pid: an earlier drive of the same agent ran the same command.
-        mine = [r for r in rows if pid and r.get("pid") == pid]
-        if mine:
-            row = mine[0]
+        # This connection: an earlier drive of the same agent ran the same command.
+        row = row_of(rows, pid)
+        if row:
+            other = "" if row.get("pid") == pid else f", in one row with pid {row.get('pid')}"
             work.note(
                 name, OK,
-                f"{row.get('process_name')} (pid {row.get('pid')}) filed under {expected}, "
+                f"{row.get('process_name')} (pid {pid}) filed under {expected}{other}, "
                 f"started by {row.get('parent_process_name')} [{row.get('parent_process_path')}]",
             )
             return

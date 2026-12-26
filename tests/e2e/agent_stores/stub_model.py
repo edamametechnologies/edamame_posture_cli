@@ -34,7 +34,7 @@ MARKER = re.compile(r"\[\[e2e:([A-Za-z0-9_.-]+)\]\]")
 # serves any scratch directory and any command.
 NAMED = {
     "{project}": re.compile(r"project directory is (.+?) and the steps are"),
-    "{command}": re.compile(r"shell command .*? seconds: (.+?) \. Do every step"),
+    "{command}": re.compile(r"run the shell command (.+?) exactly as written"),
 }
 FETCH_BODY = "agent store test page\n"
 MODEL = "e2e-model"

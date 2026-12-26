@@ -141,6 +141,31 @@ class ProcessChecks(CheckTest):
         self.assertEqual(self.process([earlier, other], [{"l7": l7}]), "FAIL")
         self.assertIn("captured, but not filed under it: node", self.work.checks[-1].detail)
 
+    def test_a_row_shared_with_another_run_holds_this_connection_by_its_time(self) -> None:
+        # One row for both runs of the command: the first one's pid, the second's time.
+        shared = {"agent_type": "pi", "pid": 1, "process_name": "node", "last_seen": "2026-12-26T13:11:00.342346871Z"}
+        mine = {"l7": {"pid": PID}, "stats": {"last_activity": "2026-12-26T13:11:00.342346871Z"}}
+        first = {"l7": {"pid": 1}, "stats": {"last_activity": "2026-12-26T13:10:36.296496Z"}}
+        self.assertEqual(self.process([shared], [first, mine]), "OK")
+        self.assertIn(f"(pid {PID}) filed under pi, in one row with pid 1", self.work.checks[-1].detail)
+        # The row of the first run alone does not hold it.
+        self.work.checks.clear()
+        alone = {**shared, "last_seen": "2026-12-26T13:10:36.296496Z"}
+        self.assertEqual(self.process([alone], [first, mine]), "FAIL")
+        # Nor does the same time under another agent, or a time nobody recorded.
+        for row, connection in (
+            ({**shared, "agent_type": "cline"}, mine),
+            ({**shared, "last_seen": None}, {"l7": {"pid": PID}, "stats": {}}),
+        ):
+            self.work.checks.clear()
+            self.assertEqual(self.process([row], [connection]), "FAIL")
+
+    def test_the_command_in_the_prompt_is_followed_by_a_word(self) -> None:
+        # A model took the full stop of "node scripts/site_check.cjs ." for an argument.
+        for agent in ("cline", "pi", "paseo"):
+            command = agent_harness.site_check_command(agent)
+            self.assertIn(f" {command} exactly", agent_harness.work_prompt(agent, Path("/tmp/x")))
+
     def test_a_command_that_reached_nothing_is_no_evidence(self) -> None:
         self.work.site = {"pid": PID, "answers": 0, "errors": 3}
         self.assertEqual(self.process([{"agent_type": "pi", "pid": PID}]), "FAIL")
