@@ -484,10 +484,12 @@ release_fifo() {
     fi
 }
 # Everything under the scratch root: names, inodes, modes, owners, and for
-# what is not a directory sizes, dates, link targets and contents. Two equal
-# snapshots: nothing was written, replaced, removed or changed. A directory's
-# own date and size are left out: a temporary file created and removed in it
-# changes them and leaves the host as it was.
+# what is not a directory sizes, link targets and contents. Two equal
+# snapshots: nothing was replaced, removed or changed. A directory's own size
+# is left out: a temporary file created and removed in it changes it and
+# leaves the host as it was. No dates: ls shows them to the minute, so they
+# told two writes apart only when the minute changed between them, and a write
+# that is put back then failed the case.
 snapshot() {
     find "$ROOT" | sort | while IFS= read -r _path; do
         if [ -d "$_path" ] && [ ! -L "$_path" ]; then
@@ -495,7 +497,9 @@ snapshot() {
             printf '%s %s\n' "$(ls -ldi "$_path" | awk '{ print $1, $2, $4, $5 }')" "$_path"
             continue
         fi
-        ls -ldi "$_path"
+        # shellcheck disable=SC2012 # the fields of ls are what is compared
+        printf '%s %s %s\n' "$(ls -ldi "$_path" | awk '{ print $1, $2, $3, $4, $5, $6 }')" "$_path" \
+            "$(readlink "$_path")"
         if [ -f "$_path" ] && [ -r "$_path" ]; then
             sum_of "$_path"
         fi

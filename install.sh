@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC3043  # `local` is not POSIX, but every sh this installer runs under has it: dash, bash (macOS /bin/sh) and busybox ash
 # EDAMAME Posture Installer
 # Usage: curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh | sh -s -- [OPTIONS]
 #
@@ -64,6 +65,15 @@
 #                                  usable raw binary)
 #   --debug-build                  Download debug binaries (implies --force-binary;
 #                                  macOS: the debug PKG)
+#   --version VERSION              Install this release (X.Y.Z), by its tag, even
+#                                  one not published yet (a prerelease): the APT or
+#                                  APK package of that version, else its binary;
+#                                  macOS its PKG, Windows its binary (never Homebrew
+#                                  or Chocolatey, which serve their own version).
+#                                  An installed copy of another version is
+#                                  replaced, and the installed version is checked.
+#                                  Without it: the latest published release
+#                                  (never a draft or a prerelease).
 #
 # Examples:
 #
@@ -680,6 +690,10 @@ log_core_info_for_binary() {
 }
 
 REPO_BASE_URL="https://github.com/edamametechnologies/edamame_posture_cli"
+# --version: the release to install (X.Y.Z), empty for the latest published
+# one. Set by the argument parsing below; a test sets it after loading the
+# functions.
+CONFIG_VERSION=""
 # There is no fallback version. When the latest release cannot be determined,
 # or neither its binary nor the previous release's can be downloaded, a binary
 # install stops and says why; it used to install a hardcoded 1.3.18 behind a
@@ -1284,12 +1298,67 @@ latest_release_lookup_failure() {
     printf ', and the GitHub API (api.github.com) returned no release'
 }
 
-# How to get a posture anyway: this installer cannot pin a version.
+# How to get a posture anyway. With --version there is no other release to
+# fall back to; without it, the installer follows the latest published one.
 no_version_fallback_hint() {
-    printf 'This installer has no option to pin a version and does not fall back to an older release: run it again later, or install a release by hand from %s/releases.' "$REPO_BASE_URL"
+    if [ -n "$CONFIG_VERSION" ]; then
+        printf 'Asked for %s (--version): no other release is installed in its place. Check that release v%s exists at %s/releases and carries this platform'"'"'s assets.' "$CONFIG_VERSION" "$CONFIG_VERSION" "$REPO_BASE_URL"
+        return 0
+    fi
+    printf 'This installer does not fall back to an older release: run it again later, pin a release with --version X.Y.Z, or install one by hand from %s/releases.' "$REPO_BASE_URL"
+}
+
+# requested_version_valid VERSION: a release version as --version takes it,
+# X.Y.Z, the whole value: grep would test each line of a value with a
+# newline in it, so a second line could ride along with a valid first one.
+requested_version_valid() {
+    case "$1" in
+        ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+        *.*.*.*) return 1 ;;
+        *.*.*) return 0 ;;
+    esac
+    return 1
+}
+
+# posture_binary_version BINARY: the X.Y.Z an edamame_posture binary reports
+# (`--version`), empty when it does not run.
+posture_binary_version() {
+    "$1" --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1
+}
+
+# wget with the GitHub token. GNU Wget 1.x reads the header from a startup file
+# (WGETRC: owner-only, removed after the request). WGETRC replaces the user's
+# own startup file for that request, so the user's settings (a proxy, a CA) are
+# copied into it first; the user's file is only read. The subshell's traps
+# remove the file however the request ends (an interrupt too) and leave the
+# script's own traps alone. Another wget (BusyBox on Alpine, wget2) takes the
+# header as an option.
+wget_with_github_token() {
+    if wget --version 2>/dev/null | grep -q '^GNU Wget 1\.'; then
+        (
+            _wgetrc=""
+            trap '[ -z "$_wgetrc" ] || rm -f "$_wgetrc"' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            _wgetrc=$(mktemp "${TMPDIR:-/tmp}/edamame-wgetrc.XXXXXX") || exit 1
+            _own_wgetrc="${WGETRC:-${HOME:-}/.wgetrc}"
+            if [ -f "$_own_wgetrc" ] && [ -r "$_own_wgetrc" ]; then
+                cat "$_own_wgetrc" > "$_wgetrc"
+                echo >> "$_wgetrc"
+            fi
+            printf 'header = Authorization: token %s\n' "$GITHUB_TOKEN" >> "$_wgetrc"
+            WGETRC="$_wgetrc" wget "$@"
+        )
+        return
+    fi
+    wget --header="Authorization: token $GITHUB_TOKEN" "$@"
 }
 
 fetch_latest_version() {
+    if [ -n "$CONFIG_VERSION" ]; then
+        printf '%s\n' "$CONFIG_VERSION"
+        return 0
+    fi
     # Try the redirect path first. It is the only reliable mechanism on github-
     # hosted runner pools (api.github.com is blocked by the org IP allow list).
     local redirect_tag
@@ -1304,13 +1373,15 @@ fetch_latest_version() {
     local json=""
     if command -v curl >/dev/null 2>&1; then
         if [ -n "$GITHUB_TOKEN" ]; then
-            json=$(curl --connect-timeout 10 --max-time 30 -fsSL -H "Authorization: token $GITHUB_TOKEN" "$api_url" 2>/dev/null) || json=""
+            # The header from stdin (--config -).
+            json=$(printf 'header = "Authorization: token %s"\n' "$GITHUB_TOKEN" \
+                | curl --config - --connect-timeout 10 --max-time 30 -fsSL "$api_url" 2>/dev/null) || json=""
         else
             json=$(curl --connect-timeout 10 --max-time 30 -fsSL "$api_url" 2>/dev/null) || json=""
         fi
     elif command -v wget >/dev/null 2>&1; then
         if [ -n "$GITHUB_TOKEN" ]; then
-            json=$(wget --timeout=30 -q -O - --header="Authorization: token $GITHUB_TOKEN" "$api_url" 2>/dev/null) || json=""
+            json=$(wget_with_github_token --timeout=30 -q -O - "$api_url" 2>/dev/null) || json=""
         else
             json=$(wget --timeout=30 -q -O - "$api_url" 2>/dev/null) || json=""
         fi
@@ -1353,17 +1424,25 @@ fetch_release_feed() {
     if [ -n "$GITHUB_RELEASES_RESPONSE" ]; then
         return 0
     fi
-    local api="https://api.github.com/repos/edamametechnologies/edamame_posture_cli/releases?per_page=2"
+    # The releases list holds drafts and prereleases too, newest first:
+    # published_release_tags reads past them. --version reads that release
+    # alone, by its tag (a prerelease included), for its asset digests.
+    local api="https://api.github.com/repos/edamametechnologies/edamame_posture_cli/releases?per_page=5"
+    if [ -n "$CONFIG_VERSION" ]; then
+        api="https://api.github.com/repos/edamametechnologies/edamame_posture_cli/releases/tags/v${CONFIG_VERSION}"
+    fi
     local response=""
     if command -v curl >/dev/null 2>&1; then
         if [ -n "$GITHUB_TOKEN" ]; then
-            response=$(curl --connect-timeout 10 --max-time 30 -fsSL -H "Authorization: token $GITHUB_TOKEN" "$api" 2>/dev/null) || response=""
+            # The header from stdin (--config -).
+            response=$(printf 'header = "Authorization: token %s"\n' "$GITHUB_TOKEN" \
+                | curl --config - --connect-timeout 10 --max-time 30 -fsSL "$api" 2>/dev/null) || response=""
         else
             response=$(curl --connect-timeout 10 --max-time 30 -fsSL "$api" 2>/dev/null) || response=""
         fi
     elif command -v wget >/dev/null 2>&1; then
         if [ -n "$GITHUB_TOKEN" ]; then
-            response=$(wget --timeout=30 -q -O - --header="Authorization: token $GITHUB_TOKEN" "$api" 2>/dev/null) || response=""
+            response=$(wget_with_github_token --timeout=30 -q -O - "$api" 2>/dev/null) || response=""
         else
             response=$(wget --timeout=30 -q -O - "$api" 2>/dev/null) || response=""
         fi
@@ -1375,15 +1454,79 @@ fetch_release_feed() {
     return 1
 }
 
+# published_release_tags JSON: the tags (without the v) of the releases of a
+# GitHub releases list that are published, neither a draft nor a prerelease,
+# in the list's order (newest first). The release pipeline assembles a
+# version as a prerelease and tests it before it publishes it: all that time
+# the list shows it first, so it is read past. A release whose draft or
+# prerelease field is missing is left out.
+# The JSON is read as JSON, one character at a time: strings (a release
+# body that quotes these fields, braces included) are skipped, and only the
+# keys of a release object itself count (an element of the top-level list,
+# or the top-level object of /releases/tags), whatever their order and
+# whatever nested object (author, assets) carries a key of the same name. A
+# release object that does not close (a cut answer) is left out. POSIX awk
+# only, as get_asset_digest_from_json: mawk, BusyBox awk, macOS awk, gawk;
+# pretty and compact JSON read the same.
+published_release_tags() {
+    printf '%s\n' "$1" | awk '
+        function take(v) {
+            if (key == "tag_name") { tag = v; sub(/^v/, "", tag) }
+            else if (key == "draft") draft = v
+            else if (key == "prerelease") pre = v
+            key = ""; want = 0
+        }
+        BEGIN { depth = 0; rd = 0; instr = 0; esc = 0; want = 0; key = ""; pending = ""; word = "" }
+        {
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                if (instr) {
+                    if (esc) { esc = 0; str = str c }
+                    else if (c == "\\") esc = 1
+                    else if (c == "\"") {
+                        instr = 0
+                        if (want && depth == rd) take(str)
+                        else if (depth == rd) pending = str
+                    } else str = str c
+                    continue
+                }
+                if (c ~ /[A-Za-z0-9.+-]/) { word = word c; continue }
+                if (word != "") { if (want && depth == rd) take(word); word = "" }
+                if (c == "\"") { instr = 1; str = ""; pending = "" }
+                else if (c == ":") {
+                    if (pending != "" && depth == rd) { key = pending; want = 1 }
+                    pending = ""
+                } else if (c == "{" || c == "[") {
+                    if (rd == 0) rd = (c == "[") ? 2 : 1
+                    if (depth == rd - 1 && c == "{") { tag = ""; draft = ""; pre = "" }
+                    depth++; want = 0; pending = ""
+                } else if (c == "}" || c == "]") {
+                    if (c == "}" && depth == rd && tag != "" && draft == "false" && pre == "false") print tag
+                    depth--; want = 0; pending = ""
+                } else if (c == ",") { want = 0; pending = "" }
+            }
+            if (word != "") { if (want && depth == rd) take(word); word = "" }
+        }'
+}
+
 fetch_latest_release_tag() {
     if [ -n "$LATEST_RELEASE_TAG_PRIMARY" ]; then
+        return 0
+    fi
+    if [ -n "$CONFIG_VERSION" ]; then
+        # --version: that release, and no other one to fall back to. Its
+        # feed is read for the asset digests only.
+        fetch_release_feed || true
+        LATEST_RELEASE_TAG_PRIMARY="$CONFIG_VERSION"
+        LATEST_RELEASE_TAG_SECONDARY=""
         return 0
     fi
     if fetch_release_feed; then
         local response="$GITHUB_RELEASES_RESPONSE"
         if [ -n "$response" ]; then
             local tags
-            tags=$(printf '%s\n' "$response" | awk -F\" '/"tag_name"/ {gsub(/^v/, "", $4); if($4!="") print $4}')
+            tags=$(published_release_tags "$response")
             LATEST_RELEASE_TAG_PRIMARY=$(printf '%s\n' "$tags" | sed -n '1p')
             LATEST_RELEASE_TAG_SECONDARY=$(printf '%s\n' "$tags" | sed -n '2p')
             if [ -n "$LATEST_RELEASE_TAG_PRIMARY" ]; then
@@ -1721,6 +1864,33 @@ binary_install_failed() {
 #   it stops the installer with the reason; with "fallback" it warns, sets
 #   BINARY_INSTALL_ERROR and returns 1 instead, for a caller that tries a
 #   package manager next. It never installs an older hardcoded release.
+# fetch_release_package <asset>: downloads a package asset of release
+# v$CONFIG_VERSION into a new directory and checks it against the checksum the
+# release publishes (verify_release_download). Sets RELEASE_PACKAGE_FILE and
+# RELEASE_PACKAGE_DIR (the caller removes the directory). Status 1 when it is
+# not downloaded or its checksum cannot be read; a checksum that does not
+# match stops the installer.
+RELEASE_PACKAGE_FILE=""
+RELEASE_PACKAGE_DIR=""
+fetch_release_package() {
+    local asset="$1"
+    RELEASE_PACKAGE_FILE=""
+    RELEASE_PACKAGE_DIR=$(mktemp -d) || return 1
+    # apt reads the file as its own unprivileged user.
+    chmod 755 "$RELEASE_PACKAGE_DIR" 2>/dev/null || true
+    if ! download_file "${REPO_BASE_URL}/releases/download/v${CONFIG_VERSION}/${asset}" "$RELEASE_PACKAGE_DIR/$asset"; then
+        warn "Could not download ${asset} from release v${CONFIG_VERSION}."
+        rm -rf "$RELEASE_PACKAGE_DIR"
+        return 1
+    fi
+    if ! verify_release_download "$CONFIG_VERSION" "$asset" "$RELEASE_PACKAGE_DIR/$asset" "package" fallback; then
+        rm -rf "$RELEASE_PACKAGE_DIR"
+        return 1
+    fi
+    chmod 644 "$RELEASE_PACKAGE_DIR/$asset" 2>/dev/null || true
+    RELEASE_PACKAGE_FILE="$RELEASE_PACKAGE_DIR/$asset"
+}
+
 install_binary_release() {
     local platform="$1"
     local libc_flavor="$2"
@@ -1919,8 +2089,33 @@ install_linux_via_apk() {
     info "Updating package list..."
     $SUDO apk update < /dev/null
 
-    info "Installing edamame-posture (upgrading if already installed)..."
-    $SUDO apk add --no-cache --upgrade edamame-posture < /dev/null
+    if [ -n "$CONFIG_VERSION" ]; then
+        # --version: that version's package (pkgrel 1, as release_apks.yml
+        # builds it). A version the repository does not hold fails here and
+        # the binary of the same version is installed instead.
+        info "Installing edamame-posture ${CONFIG_VERSION} (--version)..."
+        if ! $SUDO apk add --no-cache --upgrade "edamame-posture=${CONFIG_VERSION}-r1" < /dev/null; then
+            # Not in the repository (yet): the release pipeline tests a
+            # version before it is published, and the repository receives
+            # it only at the publication. The release's own package, checked
+            # against the checksum the release publishes; apk checks its
+            # signature against the repository key added above.
+            warn "The APK repository has no edamame-posture ${CONFIG_VERSION}; installing the package of release v${CONFIG_VERSION}..."
+            if ! fetch_release_package "edamame-posture-${CONFIG_VERSION}-r1-$(apk --print-arch).apk"; then
+                warn "No package of release v${CONFIG_VERSION} could be installed; falling back to its binary..."
+                return 1
+            fi
+            if ! $SUDO apk add --no-cache --upgrade "$RELEASE_PACKAGE_FILE" < /dev/null; then
+                rm -rf "$RELEASE_PACKAGE_DIR"
+                warn "The package of release v${CONFIG_VERSION} did not install; falling back to its binary..."
+                return 1
+            fi
+            rm -rf "$RELEASE_PACKAGE_DIR"
+        fi
+    else
+        info "Installing edamame-posture (upgrading if already installed)..."
+        $SUDO apk add --no-cache --upgrade edamame-posture < /dev/null
+    fi
 
     info "Installation complete!"
     BINARY_PATH=$(installed_binary_at "/usr/bin/edamame_posture")
@@ -1993,7 +2188,27 @@ rollback_broken_deb_package() {
 # failed upgrade falls back to a binary install next to the old package
 # (install_compat, 2.0.1 package upgraded right after its service started,
 # 2026-09-30). apt older than 1.9.11 ignores the option.
+# --version installs that version's package (revision 1, as release_debs.yml
+# builds it), a downgrade included.
+# A version the repository does not hold (yet: the release pipeline tests a
+# version before it is published, and the repository receives it only at the
+# publication) is installed from its release's .deb, checked against the
+# checksum the release publishes.
 apt_install_posture_package() {
+    if [ -n "$CONFIG_VERSION" ]; then
+        local package="edamame-posture=${CONFIG_VERSION}-1" rc=0
+        if ! apt-cache show "$package" >/dev/null 2>&1 < /dev/null; then
+            info "The APT repository has no ${package}; installing the package of release v${CONFIG_VERSION}..."
+            fetch_release_package "edamame-posture_${CONFIG_VERSION}-1_$(dpkg --print-architecture).deb" || return 1
+            package="$RELEASE_PACKAGE_FILE"
+        fi
+        $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y --allow-downgrades \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold \
+            "$package" < /dev/null || rc=$?
+        [ -n "$RELEASE_PACKAGE_DIR" ] && rm -rf "$RELEASE_PACKAGE_DIR"
+        return "$rc"
+    fi
     $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y \
         -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold \
@@ -3098,8 +3313,11 @@ install_linux_via_apt() {
         APT_UPDATE_NEEDED="true"
     fi
 
-    # Decide if we really need to refresh package lists
-    if ! dpkg -l edamame-posture 2>/dev/null | grep -q "^ii"; then
+    # Decide if we really need to refresh package lists (--version: always,
+    # the version asked for may be newer than the host's lists)
+    if [ -n "$CONFIG_VERSION" ]; then
+        APT_UPDATE_NEEDED="true"
+    elif ! dpkg -l edamame-posture 2>/dev/null | grep -q "^ii"; then
         APT_UPDATE_NEEDED="true"
     elif apt list --upgradable 2>/dev/null | grep -q "^edamame-posture/"; then
         APT_UPDATE_NEEDED="true"
@@ -3569,6 +3787,13 @@ while [ $# -gt 0 ]; do
             CONFIG_FORCE_BINARY="true"
             shift
             ;;
+        --version)
+            CONFIG_VERSION="${2#v}"
+            if ! requested_version_valid "$CONFIG_VERSION"; then
+                error "--version takes a release version, X.Y.Z (got '${2:-}')."
+            fi
+            shift 2
+            ;;
         --start-lanscan)
             CONFIG_START_LANSCAN="true"
             CONFIG_NETWORK_SET="true"
@@ -3910,7 +4135,18 @@ check_existing_installation() {
         info "Detected package installation (PKG $MACOS_PKG_VERSION)"
     fi
     
-    if [ "$IS_PACKAGE_INSTALL" = "true" ]; then
+    if [ -n "$CONFIG_VERSION" ]; then
+        # --version: the installed version against the one asked for, never
+        # against the latest release (a package manager's upgrade check would
+        # take a pinned host to a newer version, or keep another one).
+        EXISTING_VERSION=$(posture_binary_version "$EXISTING_BINARY")
+        if [ "$EXISTING_VERSION" != "$CONFIG_VERSION" ]; then
+            info "Installed version ${EXISTING_VERSION:-unknown} is not the requested ${CONFIG_VERSION} (--version), will install it"
+            return 1
+        fi
+        info "Installed version is the requested ${CONFIG_VERSION} (--version)"
+        VERSION_CHECK_PASSED="true"
+    elif [ "$IS_PACKAGE_INSTALL" = "true" ]; then
         # For package installations, check if update is available
         info "Checking if package is up to date..."
         NEEDS_UPGRADE="false"
@@ -4083,12 +4319,11 @@ check_existing_installation() {
     info "Checking if existing installation matches provided credentials..."
     
     # Try to get status (capture both stdout and stderr)
+    STATUS_EXIT_CODE=0
     if [ -n "$SUDO" ]; then
-        STATUS_OUTPUT=$($SUDO "$EXISTING_BINARY" status 2>&1)
-        STATUS_EXIT_CODE=$?
+        STATUS_OUTPUT=$($SUDO "$EXISTING_BINARY" status 2>&1) || STATUS_EXIT_CODE=$?
     else
-        STATUS_OUTPUT=$("$EXISTING_BINARY" status 2>&1)
-        STATUS_EXIT_CODE=$?
+        STATUS_OUTPUT=$("$EXISTING_BINARY" status 2>&1) || STATUS_EXIT_CODE=$?
     fi
     
     # Check if status command succeeded
@@ -4334,6 +4569,9 @@ if [ "$SKIP_INSTALLATION" = "false" ]; then
         elif [ "$CONFIG_FORCE_BINARY" = "true" ]; then
             info "--force-binary on macOS installs the PKG (macOS has no usable raw binary)"
             install_macos_via_pkg || macos_install_failed "the PKG (--force-binary)"
+        elif [ -n "$CONFIG_VERSION" ]; then
+            # The Homebrew cask serves its own version, not the one asked for.
+            install_macos_via_pkg || macos_install_failed "the PKG of ${CONFIG_VERSION} (--version)"
         elif install_macos_via_pkg; then
             :
         elif install_macos_via_brew; then
@@ -4347,8 +4585,11 @@ if [ "$SKIP_INSTALLATION" = "false" ]; then
         # direct binary download gives users the latest version immediately.
         info "Installing via direct binary download for Windows..."
         # Chocolatey does not need the release this installer resolves, so a
-        # failed lookup or download falls back to it instead of stopping.
-        if ! install_binary_release "windows" "" fallback; then
+        # failed lookup or download falls back to it instead of stopping;
+        # except with --version: Chocolatey serves its own version.
+        if [ -n "$CONFIG_VERSION" ]; then
+            install_binary_release "windows" ""
+        elif ! install_binary_release "windows" "" fallback; then
             warn "Direct binary download failed, falling back to Chocolatey..."
             if ! install_windows_via_choco; then
                 error "All Windows installation methods failed. Direct download: ${BINARY_INSTALL_ERROR:-failed} Chocolatey: not installed, or its install failed."
@@ -4518,9 +4759,10 @@ configure_service() {
             sleep 2
             
             # Get status output and parse credentials (capture both stdout and stderr)
-            local status_exit_code
-            STATUS_OUTPUT=$($SUDO edamame_posture status 2>&1)
-            status_exit_code=$?
+            # A service that is still starting answers with an error: read it
+            # here, or set -e ends the installation.
+            local status_exit_code=0
+            STATUS_OUTPUT=$($SUDO edamame_posture status 2>&1) || status_exit_code=$?
             
             if [ $status_exit_code -eq 0 ] && [ -n "$STATUS_OUTPUT" ]; then
                 # Extract user, domain, and device ID from status output
@@ -4712,7 +4954,8 @@ configure_service() {
         info "✓ Service already running with valid credentials"
     fi
         
-        # Show service status
+        # Show service status, without the journal (`-n 0`): the daemon's log
+        # lines belong to `background-logs`, not to the installer's output
         case "$ID" in
             "alpine")
                 if command -v rc-service >/dev/null 2>&1; then
@@ -4721,7 +4964,7 @@ configure_service() {
                 ;;
             "ubuntu"|"debian"|"raspbian"|"pop"|"linuxmint"|"elementary"|"zorin")
                 if command -v systemctl >/dev/null 2>&1 && systemd_available; then
-                    $SUDO systemctl status edamame_posture.service --no-pager || true
+                    $SUDO systemctl status edamame_posture.service --no-pager -n 0 || true
                 fi
                 ;;
         esac
@@ -4766,6 +5009,12 @@ if [ $VERSION_EXIT -ne 0 ]; then
     error "Installation verification failed. Unable to execute $RESOLVED_BINARY_PATH (exit code: $VERSION_EXIT)."
 fi
 VERSION="${VERSION_OUTPUT:-unknown}"
+if [ -n "$CONFIG_VERSION" ]; then
+    INSTALLED_VERSION=$(printf '%s\n' "$VERSION_OUTPUT" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    if [ "$INSTALLED_VERSION" != "$CONFIG_VERSION" ]; then
+        error "Installation verification failed. $RESOLVED_BINARY_PATH is version ${INSTALLED_VERSION:-unknown}, not the requested ${CONFIG_VERSION} (--version): $VERSION_OUTPUT"
+    fi
+fi
 info "✓ EDAMAME Posture installed successfully!"
 info "  Version: $VERSION"
 info "  Location: $RESOLVED_BINARY_PATH"

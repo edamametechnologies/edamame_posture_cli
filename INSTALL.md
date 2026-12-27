@@ -75,6 +75,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamamete
 | `--state-file <path>` | Writes installation metadata (used by GitHub Actions to track install state). |
 | `--force-binary` | Skip package managers, use direct binary download. On macOS: install the PKG (never Homebrew); macOS has no usable raw binary. |
 | `--debug-build` | Download debug artifacts instead of release builds (implies `--force-binary`). On macOS: the debug PKG (`edamame-posture-macos-<version>-debug.pkg`). |
+| `--version X.Y.Z` | Install this release, by its tag, even one not published yet (a prerelease: the release pipeline tests a version before it publishes it). Linux: the APT (`edamame-posture=X.Y.Z-1`) or APK (`edamame-posture=X.Y.Z-r1`) package; when the repository does not hold it yet (the repositories receive a version only once it is published), that release's own `.deb` or `.apk`, checked against its `SHA256SUMS` (apk also checks its signature); else that release's binary; macOS: its PKG; Windows: its binary (never Homebrew or Chocolatey, which serve their own version). An installed copy of another version is replaced, no other release stands in when that one cannot be installed, and the installed binary must report the version. Without it the installer takes the latest published release (on Linux, the version the APT or APK repository holds: since 2.4.0 a repository receives a version only once its release is published, so this is the latest published release, or the one before it while the repository catches up). |
 
 ---
 
@@ -301,6 +302,13 @@ macOS runs EDAMAME Posture only from its PKG: the binary carries the Endpoint Se
 > Direct binary download ensures users and CI pipelines get the latest version
 > immediately.
 
+> **When the package channels move.** A release is assembled and tested as a
+> GitHub prerelease, and only a published release reaches the APT `stable`
+> suite, the Alpine repository, the Homebrew cask and Chocolatey: the release
+> pipeline publishes the files it tested there once the release is published
+> (`publish_channels.yml`), never a rebuild. Until then `apt`, `apk`, `brew` and
+> `choco` keep serving the previous release.
+
 ---
 
 ### Binary Fallback Details
@@ -323,7 +331,8 @@ macOS runs EDAMAME Posture only from its PKG: the binary carries the Endpoint Se
   - If verification succeeds → compares with existing binary one more time
   - Only replaces existing binary if they differ
 
-- Version resolution: the GitHub releases API (which also names the previous release), then the `releases/latest` redirect of github.com. There is no pinned fallback version, and `install.sh` has no option to pin one: when neither answers, a binary install stops and names what did not answer; run it again later, or install a release by hand from the releases page. Package-manager installs (APT, APK, Homebrew, Chocolatey) do not need the version and proceed.
+- Version resolution: the GitHub releases API (which also names the previous release), then the `releases/latest` redirect of github.com. Only published releases count: the API lists drafts and prereleases too, newest first (a version stays a prerelease while the release pipeline tests it), and the installer reads past them. There is no fallback version: when neither answers, a binary install stops and names what did not answer; run it again later, pin a release with `--version X.Y.Z`, or install one by hand from the releases page. Package-manager installs (APT, APK, Homebrew, Chocolatey) do not need the version and proceed.
+- `--version X.Y.Z` reads that release alone (`/releases/tags/vX.Y.Z`), a prerelease included, and installs its assets with the same verification; it never looks up the latest release and has no previous release to fall back to.
 - Download resolution order (non-debug builds): the latest release's binary → the previous release's (when the API named it, e.g. while the latest release is still uploading its assets). If neither downloads, the install stops with the URLs it tried; Windows first retries through Chocolatey.
 - An existing binary is kept, its version check skipped, when the latest release cannot be determined.
 

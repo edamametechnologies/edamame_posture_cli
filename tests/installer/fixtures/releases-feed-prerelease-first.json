@@ -1,0 +1,138 @@
+[
+  {
+    "url": "https://api.github.com/repos/edamametechnologies/edamame_posture_cli/releases/7",
+    "html_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/tag/v2.3.7",
+    "id": 7,
+    "author": {
+      "login": "github-actions[bot]",
+      "id": 41898282,
+      "type": "Bot",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDOFixture7",
+    "tag_name": "v2.3.7",
+    "target_commitish": "main",
+    "name": "Release v2.3.7",
+    "draft": true,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-12-18T10:00:00Z",
+    "published_at": null,
+    "assets": [
+      {
+        "name": "edamame_posture-2.3.7-x86_64-unknown-linux-gnu",
+        "uploader": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        },
+        "state": "uploaded",
+        "size": 42,
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000007",
+        "browser_download_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.3.7/edamame_posture-2.3.7-x86_64-unknown-linux-gnu"
+      }
+    ],
+    "body": "Draft notes."
+  },
+  {
+    "url": "https://api.github.com/repos/edamametechnologies/edamame_posture_cli/releases/6",
+    "html_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/tag/v2.3.6",
+    "id": 6,
+    "author": {
+      "login": "github-actions[bot]",
+      "id": 41898282,
+      "type": "Bot",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDOFixture6",
+    "tag_name": "v2.3.6",
+    "target_commitish": "main",
+    "name": "Release v2.3.6",
+    "draft": false,
+    "immutable": false,
+    "prerelease": true,
+    "created_at": "2026-12-18T10:00:00Z",
+    "published_at": "2026-12-18T11:00:00Z",
+    "assets": [
+      {
+        "name": "edamame_posture-2.3.6-x86_64-unknown-linux-gnu",
+        "uploader": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        },
+        "state": "uploaded",
+        "size": 42,
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000006",
+        "browser_download_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.3.6/edamame_posture-2.3.6-x86_64-unknown-linux-gnu"
+      }
+    ],
+    "body": "Being tested. A quoted field: {\"prerelease\": false, \"draft\": false, \"tag_name\": \"v2.3.6\"}"
+  },
+  {
+    "url": "https://api.github.com/repos/edamametechnologies/edamame_posture_cli/releases/5",
+    "html_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/tag/v2.3.5",
+    "id": 5,
+    "author": {
+      "login": "github-actions[bot]",
+      "id": 41898282,
+      "type": "Bot",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDOFixture5",
+    "tag_name": "v2.3.5",
+    "target_commitish": "main",
+    "name": "Release v2.3.5",
+    "draft": false,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-12-18T10:00:00Z",
+    "published_at": "2026-12-18T11:00:00Z",
+    "assets": [
+      {
+        "name": "edamame_posture-2.3.5-x86_64-unknown-linux-gnu",
+        "uploader": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        },
+        "state": "uploaded",
+        "size": 42,
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000005",
+        "browser_download_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.3.5/edamame_posture-2.3.5-x86_64-unknown-linux-gnu"
+      }
+    ],
+    "body": "Notes that quote \"tag_name\": \"v9.9.9\" and \"prerelease\": true."
+  },
+  {
+    "url": "https://api.github.com/repos/edamametechnologies/edamame_posture_cli/releases/4",
+    "html_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/tag/v2.3.4",
+    "id": 4,
+    "author": {
+      "login": "github-actions[bot]",
+      "id": 41898282,
+      "type": "Bot",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDOFixture4",
+    "tag_name": "v2.3.4",
+    "target_commitish": "main",
+    "name": "Release v2.3.4",
+    "draft": false,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-12-18T10:00:00Z",
+    "published_at": "2026-12-18T11:00:00Z",
+    "assets": [
+      {
+        "name": "edamame_posture-2.3.4-x86_64-unknown-linux-gnu",
+        "uploader": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        },
+        "state": "uploaded",
+        "size": 42,
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+        "browser_download_url": "https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.3.4/edamame_posture-2.3.4-x86_64-unknown-linux-gnu"
+      }
+    ],
+    "body": "Notes."
+  }
+]

@@ -4,7 +4,7 @@
   "severity": "warning",
   "shellcheck_version": "0.11.0",
   "actionlint_version": "1.7.12",
-  "shellcheck_total": 395,
+  "shellcheck_total": 291,
   "shellcheck": {
     ".github/scripts/allow_list_retry.sh": {
       "SC2148": 1
@@ -19,8 +19,7 @@
       "SC2163": 2
     },
     "install.sh": {
-      "SC2034": 1,
-      "SC3043": 104
+      "SC2034": 1
     },
     "macos/sign.sh": {
       "SC2034": 1
