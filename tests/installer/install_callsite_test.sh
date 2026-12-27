@@ -393,6 +393,32 @@ assert_eq "set -e, the APK repair called bare fails: one warning, the next line 
 # script's own lines.
 as_main 'check_existing_installation' ''
 assert_eq "set -e: a call the main flow does not make is refused by the helper" "$RC" "not a line of the main flow"
+# --- a daemon that does not answer `status` -----------------------------------
+# configure_service asks a service that is already up which account it runs
+# with. One that is still starting answers with an error, and the installer
+# goes on to restart it. The lines are the script's own, run under `set -e`.
+{
+    printf 'ask_running_service() {\n'
+    awk '/^configure_service\(\) \{$/ { f = 1 } f && /^}$/ { exit }
+         f && /verifying credentials\.\.\."$/ { on = 1 }
+         on && /^ *if \[ \$status_exit_code -eq 0 \]/ { exit }
+         on { print }' "$INSTALL_SH"
+    printf 'printf "status exit code %%s, said %%s\\n" "$status_exit_code" "$STATUS_OUTPUT"\n}\n'
+} > "$WORK/ask_running_service.sh"
+# shellcheck disable=SC1091
+. "$WORK/ask_running_service.sh"
+printf '#!/bin/sh\necho "$STATUS_ANSWER"\nexit "$STATUS_RC"\n' > "$MOCK_BIN/edamame_posture"
+export STATUS_ANSWER STATUS_RC
+STATUS_ANSWER="not ready"
+STATUS_RC=2
+bare ask_running_service
+assert_eq "set -e, the running service does not answer yet: its error is read, the installer goes on" \
+    "$RC:$(grep -c -x 'status exit code 2, said not ready' "$OUT"):$(went_on)" "0:1:1"
+STATUS_ANSWER="Is connected: true"
+STATUS_RC=0
+bare ask_running_service
+assert_eq "set -e, the running service answers: its answer is read" \
+    "$RC:$(grep -c -x 'status exit code 0, said Is connected: true' "$OUT"):$(went_on)" "0:1:1"
 assert_eq "the exit trap writes the state file only" "$(grep -c -x -F "trap 'write_state_file' EXIT" "$INSTALL_SH"):$(grep -c '^trap ' "$INSTALL_SH")" "1:1"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

@@ -566,6 +566,95 @@ case "$(cat "$APT_ARGS_LOG")" in
     *) not_ok "the package install keeps a locally modified conf without prompting (got: $(cat "$APT_ARGS_LOG"))" ;;
 esac
 
+# --version of a version the APT repository does not hold yet: the release
+# pipeline tests a version before it is published, and the repository gets
+# it only at the publication (2.3.6). The release's own .deb is installed.
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nprintf "apt-cache %%s\\n" "$*" >> "$APT_ARGS_LOG"\nexit "${APT_CACHE_RC:-0}"\n' > "$MOCK_BIN/apt-cache"
+chmod +x "$MOCK_BIN/apt-cache"
+: > "$APT_ARGS_LOG"
+(
+    CONFIG_VERSION=9.9.9
+    APT_CACHE_RC=100
+    export APT_CACHE_RC
+    fetch_release_package() {
+        printf 'fetch %s\n' "$1" >> "$APT_ARGS_LOG"
+        RELEASE_PACKAGE_DIR="$WORK/relpkg"
+        mkdir -p "$RELEASE_PACKAGE_DIR"
+        RELEASE_PACKAGE_FILE="$RELEASE_PACKAGE_DIR/$1"
+        : > "$RELEASE_PACKAGE_FILE"
+    }
+    apt_install_posture_package > /dev/null 2>&1
+)
+case "$(cat "$APT_ARGS_LOG")" in
+    *"apt-cache show edamame-posture=9.9.9-1"*"fetch edamame-posture_9.9.9-1_"*".deb"*"install -y --allow-downgrades"*"$WORK/relpkg/edamame-posture_9.9.9-1_"*)
+        ok "--version, not in the repository: the release's .deb is installed" ;;
+    *) not_ok "--version, not in the repository: the release's .deb is installed (got: $(cat "$APT_ARGS_LOG"))" ;;
+esac
+if [ -e "$WORK/relpkg" ]; then not_ok "the downloaded .deb is removed after the install"; else ok "the downloaded .deb is removed after the install"; fi
+: > "$APT_ARGS_LOG"
+(
+    CONFIG_VERSION=9.9.9
+    APT_CACHE_RC=0
+    export APT_CACHE_RC
+    fetch_release_package() { printf 'fetch %s\n' "$1" >> "$APT_ARGS_LOG"; }
+    apt_install_posture_package > /dev/null 2>&1
+)
+case "$(cat "$APT_ARGS_LOG")" in
+    *fetch*) not_ok "--version, in the repository: the repository's package (got: $(cat "$APT_ARGS_LOG"))" ;;
+    *"--force-confold edamame-posture=9.9.9-1"*) ok "--version, in the repository: the repository's package" ;;
+    *) not_ok "--version, in the repository: the repository's package (got: $(cat "$APT_ARGS_LOG"))" ;;
+esac
+: > "$APT_ARGS_LOG"
+rc=0
+(
+    CONFIG_VERSION=9.9.9
+    APT_CACHE_RC=100
+    export APT_CACHE_RC
+    fetch_release_package() { return 1; }
+    apt_install_posture_package > /dev/null 2>&1
+) || rc=$?
+case "$rc:$(cat "$APT_ARGS_LOG")" in
+    0:*|*" install "*) not_ok "--version, no package to fetch: nothing installed, the caller falls back (rc $rc: $(cat "$APT_ARGS_LOG"))" ;;
+    *) ok "--version, no package to fetch: nothing installed, the caller falls back" ;;
+esac
+
+# fetch_release_package: the download is checked against the release's
+# checksums (SHA256SUMS and GitHub's digest), offline here.
+PKG_BYTES="$WORK/pkg_bytes"
+printf 'a package\n' > "$PKG_BYTES"
+PKG_SHA=$(compute_sha256 "$PKG_BYTES")
+fetch_case() {
+    (
+        CONFIG_VERSION=9.9.9
+        download_file() { cp "$PKG_BYTES" "$2"; }
+        RELEASE_SUMS_VERSION=9.9.9
+        RELEASE_SUMS_STATE=found
+        RELEASE_SUMS="$1  edamame-posture_9.9.9-1_amd64.deb"
+        GITHUB_RELEASES_RESPONSE="{\"assets\":[{\"name\":\"edamame-posture_9.9.9-1_amd64.deb\",\"digest\":\"sha256:$2\"}]}"
+        if fetch_release_package edamame-posture_9.9.9-1_amd64.deb; then
+            printf 'file=%s\n' "$RELEASE_PACKAGE_FILE"
+            [ -s "$RELEASE_PACKAGE_FILE" ] && printf 'present\n'
+            rm -rf "$RELEASE_PACKAGE_DIR"
+        fi
+    ) 2>&1
+}
+case "$(fetch_case "$PKG_SHA" "$PKG_SHA")" in
+    *"present"*) ok "fetch_release_package: a download that matches its release's checksums" ;;
+    *) not_ok "fetch_release_package: a download that matches its release's checksums" ;;
+esac
+OTHER_SHA=$(printf '%064d' 7)
+case "$(fetch_case "$OTHER_SHA" "$OTHER_SHA")" in
+    *present*) not_ok "fetch_release_package: a download that does not match is refused" ;;
+    *"Checksum verification failed"*) ok "fetch_release_package: a download that does not match is refused" ;;
+    *) not_ok "fetch_release_package: a download that does not match is refused (no message)" ;;
+esac
+case "$(fetch_case "$PKG_SHA" "$OTHER_SHA")" in
+    *present*) not_ok "fetch_release_package: SHA256SUMS and GitHub's digest that disagree are refused" ;;
+    *) ok "fetch_release_package: SHA256SUMS and GitHub's digest that disagree are refused" ;;
+esac
+rm -f "$MOCK_BIN/apt-cache"
+
 SERVICE_CONF_PATH="$WORK/rollback.conf"
 printf 'edamame_user: "runner"\nedamame_pin: "1234567"\n' > "$SERVICE_CONF_PATH"
 chmod 600 "$SERVICE_CONF_PATH"
@@ -765,9 +854,9 @@ assets() {
 }
 listed() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
 # One release object laid out like GitHub's (an uploader without a name
-# between an asset's name and its digest).
+# between an asset's name and its digest). $3: its prerelease field.
 release_json() {
-    printf '  {\n    "tag_name": "v%s",\n    "name": "Release v%s",\n    "assets": [\n' "$1" "$1"
+    printf '  {\n    "tag_name": "v%s",\n    "name": "Release v%s",\n    "draft": false,\n    "prerelease": %s,\n    "assets": [\n' "$1" "$1" "${3:-false}"
     first=true
     for a in $(assets "$1"); do
         $first || printf ',\n'
@@ -795,9 +884,25 @@ case "$url" in
                 mode=ok
                 [ "$MOCK_API" = nodigest ] && mode=none
                 [ "$MOCK_API" = wrongdigest ] && mode=wrong
+                # MOCK_PRERELEASE: a version being tested, a prerelease the
+                # releases list shows first; /releases/tags/v<version> reads
+                # one release (404 for the versions in MOCK_MISSING).
                 case "$url" in
                     */releases/latest) body="$(release_json 2.0.3 "$mode")" ;;
-                    *) body="$(printf '[\n%s,\n%s\n]' "$(release_json 2.0.3 "$mode")" "$(release_json 2.0.2 "$mode")")" ;;
+                    */releases/tags/v*)
+                        version="${url##*/releases/tags/v}"
+                        if listed "$version" "$MOCK_MISSING"; then
+                            status=404
+                        elif [ "$version" = "${MOCK_PRERELEASE:-}" ]; then
+                            body="$(release_json "$version" "$mode" true)"
+                        else
+                            body="$(release_json "$version" "$mode")"
+                        fi ;;
+                    *)
+                        body="$(printf '[\n%s,\n%s\n]' "$(release_json 2.0.3 "$mode")" "$(release_json 2.0.2 "$mode")")"
+                        if [ -n "${MOCK_PRERELEASE:-}" ]; then
+                            body="$(printf '[\n%s,\n%s,\n%s\n]' "$(release_json "$MOCK_PRERELEASE" "$mode" true)" "$(release_json 2.0.3 "$mode")" "$(release_json 2.0.2 "$mode")")"
+                        fi ;;
                 esac ;;
             *) status="$MOCK_API" ;;
         esac ;;
@@ -840,7 +945,8 @@ exit 0
 STUB
 chmod +x "$NET_BIN/curl"
 MOCK_SUMS=ok; MOCK_NO_SUMS=""; MOCK_TAMPER=""
-export MOCK_LOG MOCK_REDIRECT MOCK_API MOCK_MISSING MOCK_SUMS MOCK_NO_SUMS MOCK_TAMPER
+MOCK_PRERELEASE=""
+export MOCK_LOG MOCK_REDIRECT MOCK_API MOCK_MISSING MOCK_SUMS MOCK_NO_SUMS MOCK_TAMPER MOCK_PRERELEASE
 NET_SAVED_PATH="$PATH"
 PATH="$NET_BIN:$PATH"
 
@@ -854,7 +960,7 @@ net_run() {
         INSTALL_DIR="$WORK/net_inst"; PLATFORM=linux; LINUX_ARCH_NORMALIZED=x86_64
         CONFIG_DEBUG_BUILD=false; SUDO=""; INSTALL_METHOD=""; GITHUB_TOKEN=""
         LATEST_RELEASE_TAG_PRIMARY=""; LATEST_RELEASE_TAG_SECONDARY=""; GITHUB_RELEASES_RESPONSE=""
-        RELEASE_SUMS_VERSION=""
+        RELEASE_SUMS_VERSION=""; CONFIG_VERSION="${NET_VERSION:-}"
         "$@"
         rc=$?
         printf 'RC=%s BINARY_INSTALL_ERROR=%s MACOS_PKG_ERROR=%s\n' "$rc" "${BINARY_INSTALL_ERROR:-}" "${MACOS_PKG_ERROR:-}"
@@ -884,7 +990,7 @@ for case_spec in "404:404:answered HTTP 404" "403:403:answered HTTP 403" "000:00
     net_run install_binary_release linux gnu
     assert_eq "lookup $MOCK_REDIRECT: the install stops" "$NET_RC" "1"
     case "$NET_OUT" in
-        *"[ERROR]"*"Could not determine the latest EDAMAME Posture release: https://github.com/edamametechnologies/edamame_posture_cli/releases/latest ${want}, and the GitHub API (api.github.com) returned no release."*"no option to pin a version"*"/releases."*)
+        *"[ERROR]"*"Could not determine the latest EDAMAME Posture release: https://github.com/edamametechnologies/edamame_posture_cli/releases/latest ${want}, and the GitHub API (api.github.com) returned no release."*"pin a release with --version X.Y.Z"*"/releases."*)
             ok "lookup $MOCK_REDIRECT: the message names what did not answer" ;;
         *) not_ok "lookup $MOCK_REDIRECT: the message names what did not answer: $NET_OUT" ;;
     esac
@@ -962,6 +1068,82 @@ case "$NET_RC:$(downloads):$NET_OUT" in
     *) not_ok "macOS PKG: only the latest release's PKG is tried when no previous one is known (rc=$NET_RC): $(cat "$MOCK_LOG") $NET_OUT" ;;
 esac
 
+# --- Prereleases and --version (2.3.6) ---------------------------------------
+# The release pipeline assembles a version as a prerelease and tests it
+# before it publishes it; the releases list shows it first all that time. The
+# latest release is the newest published one; --version installs the release
+# it names, a prerelease included, and nothing else.
+MOCK_REDIRECT="302:v2.0.3"; MOCK_API=ok; MOCK_MISSING=""; MOCK_PRERELEASE="2.0.4"
+net_run install_binary_release linux gnu
+assert_eq "a prerelease listed first: the latest published release is installed" "$(installed_version)" "edamame_posture 2.0.3"
+if grep -q '2\.0\.4' "$MOCK_LOG"; then not_ok "a prerelease listed first: never downloaded"; else ok "a prerelease listed first: never downloaded"; fi
+
+MOCK_REDIRECT="000"
+net_run install_binary_release linux gnu
+assert_eq "a prerelease listed first, the API alone answers: the latest published release" "$(installed_version)" "edamame_posture 2.0.3"
+
+MOCK_REDIRECT="302:v2.0.3"; MOCK_MISSING="2.0.3"
+net_run install_binary_release linux gnu
+assert_eq "a prerelease listed first, the latest binary missing: the previous published release, not the prerelease" "$(installed_version)" "edamame_posture 2.0.2"
+
+MOCK_REDIRECT="302:v2.0.3"; MOCK_MISSING=""; NET_VERSION="2.0.4"
+net_run install_binary_release linux gnu
+assert_eq "--version 2.0.4 (a prerelease): installs it" "$(installed_version)" "edamame_posture 2.0.4"
+case "$(cat "$MOCK_LOG")" in
+    *"releases/latest"*) not_ok "--version: the latest release is not looked up" ;;
+    *) ok "--version: the latest release is not looked up" ;;
+esac
+case "$NET_OUT" in
+    *"GitHub reports its digest"*) ok "--version: the download is verified with the release's own digest" ;;
+    *) not_ok "--version: the download is verified with the release's own digest: $NET_OUT" ;;
+esac
+if grep -q 'api.github.com/repos/edamametechnologies/edamame_posture_cli/releases/tags/v2.0.4' "$MOCK_LOG"; then
+    ok "--version: the release is read by its tag"
+else
+    not_ok "--version: the release is read by its tag: $(cat "$MOCK_LOG")"
+fi
+
+NET_VERSION="2.0.2"
+net_run install_binary_release linux gnu
+assert_eq "--version 2.0.2 (an older published release): installs it" "$(installed_version)" "edamame_posture 2.0.2"
+
+NET_VERSION="2.0.4"; MOCK_MISSING="2.0.4"
+net_run install_binary_release linux gnu
+case "$NET_RC:$NET_OUT" in
+    1:*"Failed to download EDAMAME Posture 2.0.4 from https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.0.4/"*"Asked for 2.0.4 (--version): no other release is installed in its place."*)
+        ok "--version of a release without the binary: stops and says why" ;;
+    *) not_ok "--version of a release without the binary: stops and says why (rc=$NET_RC): $NET_OUT" ;;
+esac
+assert_eq "--version of a release without the binary: no other release downloaded" "$(downloads)" "1"
+assert_eq "--version of a release without the binary: nothing installed" "$(installed_version)" ""
+
+NET_VERSION="2.0.4"; MOCK_MISSING=""
+net_run install_macos_via_pkg
+case "$NET_RC:$(cat "$MOCK_LOG")" in
+    0:*"releases/download/v2.0.4/edamame-posture-macos-2.0.4.pkg"*)
+        case "$(cat "$MOCK_LOG")" in
+            *"macos-2.0.3.pkg"*|*"releases/latest"*) not_ok "--version on macOS: that PKG only: $(cat "$MOCK_LOG")" ;;
+            *) ok "--version on macOS: that PKG only" ;;
+        esac ;;
+    *) not_ok "--version on macOS: that PKG only (rc=$NET_RC): $(cat "$MOCK_LOG") $NET_OUT" ;;
+esac
+NET_VERSION=""; MOCK_PRERELEASE=""
+
+# fetch_latest_version and the fallback hint follow --version.
+assert_eq "fetch_latest_version follows --version" "$(CONFIG_VERSION=2.0.4; fetch_latest_version)" "2.0.4"
+case "$(CONFIG_VERSION=""; no_version_fallback_hint)" in
+    *"--version X.Y.Z"*) ok "the hint names --version" ;;
+    *) not_ok "the hint names --version" ;;
+esac
+for good in 2.3.6 10.0.12; do
+    if requested_version_valid "$good"; then ok "--version $good is a version"; else not_ok "--version $good is a version"; fi
+done
+NL='
+'
+for bad in "" 2.3 v2.3.6 2.3.6-rc1 "2.3.6 --pin" latest 2.3.6.1 .2.3 2.3. 2..3 "2.3.6${NL}" "2.3.6${NL}9.9.9" "${NL}2.3.6" "2.3.6${NL}--pin"; do
+    if requested_version_valid "$bad"; then not_ok "--version '$bad' is refused"; else ok "--version '$bad' is refused"; fi
+done
+
 # --- Downloads are verified, and fail closed (2.0.3) -------------------------
 # A download is checked against the release's SHA256SUMS (a public asset
 # since 2.0.2) and GitHub's asset digest; it installs only when it matches,
@@ -971,6 +1153,8 @@ esac
 FIXTURES="$REPO_ROOT/tests/installer/fixtures"
 REAL_JSON="$(cat "$FIXTURES/release-v2.0.2-excerpt.json")"
 COMPACT_JSON="$(printf '%s' "$REAL_JSON" | tr -d '\n' | sed 's/:  */:/g; s/,  */,/g; s/{  */{/g; s/\[  */[/g; s/  *}/}/g; s/  *]/]/g')"
+FEED_JSON="$(cat "$FIXTURES/releases-feed-prerelease-first.json")"
+FEED_COMPACT="$(printf '%s' "$FEED_JSON" | tr -d '\n' | sed 's/:  */:/g; s/,  */,/g; s/{  */{/g; s/\[  */[/g; s/  *}/}/g; s/  *]/]/g')"
 AWK_SHIMS="$WORK/awk_shims"
 AWK_SAVED_PATH="$PATH"
 awk_count=0
@@ -1014,6 +1198,27 @@ for impl in awk gawk mawk "busybox awk" original-awk nawk; do
     assert_eq "$impl, SHA256SUMS: a binary-mode line, lowercased" "$(release_sums_digest edamame_posture-x)" \
         "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
     assert_eq "$impl, SHA256SUMS: an unlisted asset" "$(release_sums_digest edamame_posture-y)" ""
+    for json_label in pretty compact; do
+        json="$FEED_JSON"; [ "$json_label" = compact ] && json="$FEED_COMPACT"
+        assert_eq "$impl, $json_label feed (a draft and a prerelease first, quoted fields in bodies): the published tags" \
+            "$(published_release_tags "$json" | tr '\n' ' ')" "2.3.5 2.3.4 "
+    done
+    assert_eq "$impl: a release without its prerelease field is left out" \
+        "$(published_release_tags '[{"tag_name": "v1.0.1", "draft": false}, {"tag_name": "v1.0.0", "draft": false, "prerelease": false}]' | tr '\n' ' ')" "1.0.0 "
+    assert_eq "$impl: the single release /releases/tags reads" \
+        "$(published_release_tags '{"tag_name":"v2.0.0","draft":false,"prerelease":false}')" "2.0.0"
+    # The fields in any order, pretty or compact (GitHub's order put tag_name
+    # first, which the earlier reader relied on).
+    assert_eq "$impl: prerelease and draft before tag_name" \
+        "$(published_release_tags '[{"prerelease":true,"draft":false,"tag_name":"v3.0.0"},{"draft":false,"prerelease":false,"tag_name":"v2.9.0"}]' | tr '\n' ' ')" "2.9.0 "
+    assert_eq "$impl: prerelease and draft before tag_name, pretty" \
+        "$(published_release_tags "$(printf '[\n  {\n    "prerelease": true,\n    "draft": false,\n    "tag_name": "v3.0.0"\n  },\n  {\n    "draft": false,\n    "prerelease": false,\n    "tag_name": "v2.9.0"\n  }\n]\n')" | tr '\n' ' ')" "2.9.0 "
+    assert_eq "$impl: the fields of a nested object are not the release's" \
+        "$(published_release_tags '[{"author":{"tag_name":"v9.9.9","draft":false,"prerelease":false},"tag_name":"v3.0.0","draft":false,"prerelease":true,"assets":[{"name":"a","draft":false}]},{"assets":[],"tag_name":"v2.9.0","prerelease":false,"draft":false}]' | tr '\n' ' ')" "2.9.0 "
+    assert_eq "$impl: braces, escaped quotes and the field names inside a body" \
+        "$(published_release_tags '[{"body":"x {\"tag_name\": \"v9.9.9\", \"draft\": false} \\\" }","tag_name":"v3.0.0","prerelease":true,"draft":false},{"tag_name":"v2.9.0","body":"} ] {","draft":false,"prerelease":false}]' | tr '\n' ' ')" "2.9.0 "
+    assert_eq "$impl: a release object that does not close is left out" \
+        "$(published_release_tags '[{"tag_name":"v2.9.0","draft":false,"prerelease":false},{"tag_name":"v3.0.0","draft":false,"prerelease":false' | tr '\n' ' ')" "2.9.0 "
 done
 PATH="$AWK_SAVED_PATH"
 RELEASE_SUMS=""
@@ -1126,9 +1331,19 @@ hash -r 2>/dev/null || true
 
 # The state file is sourced by the action: a Windows path must survive that
 # (Chocolatey's install dir comes as C:\ProgramData\chocolatey on the runners).
-mkdir -p "$WORK/state/emptybin"
+# PATH holds only the programs write_state_file runs: its fallback to the
+# edamame_posture found on PATH must find none, even on a host that has one
+# installed (/usr/bin/edamame_posture on a runner).
+mkdir -p "$WORK/state/bin"
 STATE_SAVED_PATH="$PATH"
-PATH="$WORK/state/emptybin:/usr/bin:/bin"
+for tool in cat dirname mkdir tr; do
+    tool_path=$(command -v "$tool")
+    case $tool_path in
+        /*) ln -s "$tool_path" "$WORK/state/bin/$tool" ;;
+        *) not_ok "state file: $tool is a program on PATH (got [$tool_path])" ;;
+    esac
+done
+PATH="$WORK/state/bin"
 hash -r 2>/dev/null || true
 STATE_FILE="$WORK/state/install_state"; STATE_FILE_WRITTEN=""
 BINARY_PATH='C:\ProgramData\chocolatey/bin/edamame_posture.exe'
