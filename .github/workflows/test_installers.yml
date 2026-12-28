@@ -383,7 +383,9 @@ jobs:
           run_apt update -qq
           if [[ "$REQUESTED_VERSION" != latest ]]; then
             VERSION="${STEPS_VERSION_OUTPUTS_VERSION}"
-            if apt-cache show "edamame-posture=${VERSION}-1" >/dev/null 2>&1; then
+            # `apt-cache show pkg=version` exits 0 for a version no repository
+            # has, once the package has another one: read the listed versions.
+            if apt-cache madison edamame-posture | awk -F'|' -v want="${VERSION}-1" '{ gsub(/[[:space:]]/, "", $2) } $2 == want { found = 1 } END { exit !found }'; then
               # That version's package (revision 1, as release_debs.yml builds it).
               run_apt install -y --allow-downgrades "edamame-posture=${VERSION}-1"
             else

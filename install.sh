@@ -2171,6 +2171,17 @@ rollback_broken_deb_package() {
     fi
 }
 
+# Whether a configured APT repository holds version $2 of package $1.
+# `apt-cache show pkg=version` cannot answer: it exits 0 for a version no
+# repository has as soon as the package has any other version (apt 2.8 and
+# 3.2). `apt-cache madison` lists the versions the repositories hold.
+apt_repository_has_version() {
+    apt-cache madison "$1" 2>/dev/null < /dev/null | awk -F'|' -v want="$2" '
+        { gsub(/[[:space:]]/, "", $2) }
+        $2 == want { found = 1 }
+        END { exit !found }'
+}
+
 # Install or upgrade the edamame-posture package without a terminal.
 # --force-confdef/--force-confold: up to 2.0.2 the package ships
 # /etc/edamame_posture.conf as a dpkg conffile; when the packaged one changed
@@ -2197,7 +2208,7 @@ rollback_broken_deb_package() {
 apt_install_posture_package() {
     if [ -n "$CONFIG_VERSION" ]; then
         local package="edamame-posture=${CONFIG_VERSION}-1" rc=0
-        if ! apt-cache show "$package" >/dev/null 2>&1 < /dev/null; then
+        if ! apt_repository_has_version edamame-posture "${CONFIG_VERSION}-1"; then
             info "The APT repository has no ${package}; installing the package of release v${CONFIG_VERSION}..."
             fetch_release_package "edamame-posture_${CONFIG_VERSION}-1_$(dpkg --print-architecture).deb" || return 1
             package="$RELEASE_PACKAGE_FILE"

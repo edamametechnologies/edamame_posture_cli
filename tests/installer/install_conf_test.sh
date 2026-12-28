@@ -569,14 +569,16 @@ esac
 # --version of a version the APT repository does not hold yet: the release
 # pipeline tests a version before it is published, and the repository gets
 # it only at the publication (2.3.6). The release's own .deb is installed.
+# The mock answers as apt does (2.8 and 3.2): `show pkg=version` exits 0 even
+# for a version no repository has, `madison pkg` lists the versions they hold.
 # shellcheck disable=SC2016
-printf '#!/bin/sh\nprintf "apt-cache %%s\\n" "$*" >> "$APT_ARGS_LOG"\nexit "${APT_CACHE_RC:-0}"\n' > "$MOCK_BIN/apt-cache"
+printf '#!/bin/sh\nprintf "apt-cache %%s\\n" "$*" >> "$APT_ARGS_LOG"\nif [ "$1" = madison ]; then for v in $APT_REPO_VERSIONS; do printf "%%s | %%s | https://repo.example stable/main amd64 Packages\\n" "$2" "$v"; done; fi\nexit 0\n' > "$MOCK_BIN/apt-cache"
 chmod +x "$MOCK_BIN/apt-cache"
 : > "$APT_ARGS_LOG"
 (
     CONFIG_VERSION=9.9.9
-    APT_CACHE_RC=100
-    export APT_CACHE_RC
+    APT_REPO_VERSIONS="2.3.5-1"
+    export APT_REPO_VERSIONS
     fetch_release_package() {
         printf 'fetch %s\n' "$1" >> "$APT_ARGS_LOG"
         RELEASE_PACKAGE_DIR="$WORK/relpkg"
@@ -587,7 +589,7 @@ chmod +x "$MOCK_BIN/apt-cache"
     apt_install_posture_package > /dev/null 2>&1
 )
 case "$(cat "$APT_ARGS_LOG")" in
-    *"apt-cache show edamame-posture=9.9.9-1"*"fetch edamame-posture_9.9.9-1_"*".deb"*"install -y --allow-downgrades"*"$WORK/relpkg/edamame-posture_9.9.9-1_"*)
+    *"apt-cache madison edamame-posture"*"fetch edamame-posture_9.9.9-1_"*".deb"*"install -y --allow-downgrades"*"$WORK/relpkg/edamame-posture_9.9.9-1_"*)
         ok "--version, not in the repository: the release's .deb is installed" ;;
     *) not_ok "--version, not in the repository: the release's .deb is installed (got: $(cat "$APT_ARGS_LOG"))" ;;
 esac
@@ -595,8 +597,8 @@ if [ -e "$WORK/relpkg" ]; then not_ok "the downloaded .deb is removed after the 
 : > "$APT_ARGS_LOG"
 (
     CONFIG_VERSION=9.9.9
-    APT_CACHE_RC=0
-    export APT_CACHE_RC
+    APT_REPO_VERSIONS="9.9.9-1 2.3.5-1"
+    export APT_REPO_VERSIONS
     fetch_release_package() { printf 'fetch %s\n' "$1" >> "$APT_ARGS_LOG"; }
     apt_install_posture_package > /dev/null 2>&1
 )
@@ -609,8 +611,8 @@ esac
 rc=0
 (
     CONFIG_VERSION=9.9.9
-    APT_CACHE_RC=100
-    export APT_CACHE_RC
+    APT_REPO_VERSIONS="2.3.5-1"
+    export APT_REPO_VERSIONS
     fetch_release_package() { return 1; }
     apt_install_posture_package > /dev/null 2>&1
 ) || rc=$?
