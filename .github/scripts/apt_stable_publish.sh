@@ -266,7 +266,9 @@ if [ "${#UPLOADS[@]}" -gt 0 ]; then
 fi
 for deb in ${UPLOADS[@]+"${UPLOADS[@]}"}; do
   echo "Uploading to apt stable: ${deb} (sha256 $(sha256_of "$deb"))" >&2
-  if ! deb-s3 upload --bucket edamame --prefix repo \
+  # --s3-region: deb-s3 assumes us-east-1 (it does not read AWS_REGION), and the
+  # HEAD request --lock starts with is not redirected: it fails as BadRequest.
+  if ! deb-s3 upload --bucket edamame --prefix repo --s3-region eu-west-1 \
       "$deb" \
       --lock \
       --sign="$GPG_KEY_ID" \

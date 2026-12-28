@@ -140,6 +140,7 @@ expect "apt: an older version and an architecture not there yet are uploaded" 0 
 expect "apt: the suite is read back whole after the upload" 0 "apt-stable=whole"
 if [ "$(grep -c 'deb-s3 upload' "$UPLOAD_LOG")" = 2 ] && grep -q -- '--suite stable' "$UPLOAD_LOG"; then ok "apt: two uploads to the stable suite"; else not_ok "apt: two uploads to the stable suite ($(cat "$UPLOAD_LOG"))"; fi
 if [ "$(grep -c -- '--lock' "$UPLOAD_LOG")" = 2 ]; then ok "apt: every upload takes deb-s3's lock on the suite"; else not_ok "apt: every upload takes deb-s3's lock on the suite ($(cat "$UPLOAD_LOG"))"; fi
+if [ "$(grep -c -- '--s3-region eu-west-1' "$UPLOAD_LOG")" = 2 ]; then ok "apt: every upload names the bucket's region (the lock's first request needs it)"; else not_ok "apt: every upload names the bucket's region ($(cat "$UPLOAD_LOG"))"; fi
 if grep -q '^Package: edamame-cli$' "$APT_REPO_URL/dists/stable/main/binary-amd64/Packages"; then ok "apt: the other package's entry stays"; else not_ok "apt: the other package's entry stays"; fi
 
 apt_run "$WORK/amd64.deb"
