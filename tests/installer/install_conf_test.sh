@@ -58,6 +58,7 @@ reset_run() {
     CONFIG_START_LANSCAN="false"; CONFIG_START_CAPTURE="false"; CONFIG_WHITELIST=""
     CONFIG_FAIL_ON_WHITELIST="false"; CONFIG_FAIL_ON_BLACKLIST="false"; CONFIG_FAIL_ON_FINDINGS="false"
     CONFIG_CANCEL_ON_VIOLATION="false"; CONFIG_INCLUDE_LOCAL_TRAFFIC="false"
+    CONFIG_AGENT_KILL_SWITCH_POLICY=""; CONFIG_AGENT_KILL_SWITCH_ATTACKS=""
 }
 
 # One configure pass: merge over $1, write it back 0600.
@@ -497,6 +498,200 @@ esac
 printf 'abc\n' > "$PIN_FILE"
 if read_pin_file "$PIN_FILE" >/dev/null 2>&1; then not_ok "non-digit pin file rejected"; else ok "non-digit pin file rejected"; fi
 if read_pin_file "$WORK/missing" >/dev/null 2>&1; then not_ok "missing pin file rejected"; else ok "missing pin file rejected"; fi
+
+# --- 2.4.1: the agent kill switch modes -------------------------------------
+# One key per trigger (off, warn, enforce). A mode a run does not give keeps
+# its value; an empty or absent key passes no flag, so the stored setting
+# stays; a wrong mode is refused before the binary runs; the live gate's keys
+# are read as before.
+KS_STUB="$WORK/edamame_posture_ks_stub"
+cat > "$KS_STUB" <<'STUB'
+#!/bin/sh
+printf 'ARGS:%s\n' "$*"
+STUB
+chmod +x "$KS_STUB"
+ks_wrapper() {
+    env -u EDAMAME_PIN -u EDAMAME_LLM_API_KEY EDAMAME_POSTURE_CONF="$1" EDAMAME_POSTURE_BIN="$KS_STUB" sh "$WRAPPER" 2>&1
+}
+ks_args() {
+    ks_wrapper "$1" | grep '^ARGS:'
+}
+
+for mode in off warn enforce; do
+    if agent_kill_switch_mode_valid "$mode"; then ok "kill switch: $mode is a mode"; else not_ok "kill switch: $mode is a mode"; fi
+done
+for mode in "" on true Enforce "warn enforce"; do
+    if agent_kill_switch_mode_valid "$mode"; then not_ok "kill switch: [$mode] is not a mode"; else ok "kill switch: [$mode] is not a mode"; fi
+done
+
+KS_CONF="$WORK/kill_switch.conf"
+cp "$PACKAGED_CONF" "$KS_CONF"
+assert_eq "kill switch: the packaged conf sets no policy mode" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_policy)" ""
+assert_eq "kill switch: the packaged conf sets no attacks mode" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_attacks)" ""
+case "$(ks_args "$KS_CONF")" in
+    *agent-kill-switch*) not_ok "kill switch: the packaged conf passes no flag: $(ks_args "$KS_CONF")" ;;
+    ARGS:*) ok "kill switch: the packaged conf passes no flag" ;;
+    *) not_ok "kill switch: the wrapper starts the binary with the packaged conf: $(ks_wrapper "$KS_CONF")" ;;
+esac
+
+# The policy mode alone.
+reset_run
+if agent_kill_switch_requested; then not_ok "kill switch: a run without the options asks nothing"; else ok "kill switch: a run without the options asks nothing"; fi
+CONFIG_AGENT_KILL_SWITCH_POLICY="enforce"
+if agent_kill_switch_requested; then ok "kill switch: one option is a request"; else not_ok "kill switch: one option is a request"; fi
+if service_conf_requested; then ok "kill switch: a mode counts as configuration"; else not_ok "kill switch: a mode counts as configuration"; fi
+run_configure "$KS_CONF"
+assert_eq "kill switch: policy mode written" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_policy)" "enforce"
+assert_eq "kill switch: attacks mode left unset" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_attacks)" ""
+assert_eq "kill switch: a new mode restarts the service" "$SVC_AGENTIC_CHANGED" "true"
+assert_eq "kill switch: single policy entry" "$(grep -c '^agent_kill_switch_policy:' "$KS_CONF")" "1"
+assert_eq "kill switch: single attacks entry" "$(grep -c '^agent_kill_switch_attacks:' "$KS_CONF")" "1"
+assert_eq "kill switch: the agentic mode is not touched" "$(conf_yaml_value "$KS_CONF" agentic_mode)" "disabled"
+assert_eq "kill switch: the live gate is not touched" "$(conf_yaml_value "$KS_CONF" cancel_on_violation)" "false"
+case "$(ks_args "$KS_CONF")" in
+    *"--agent-kill-switch-attacks"*) not_ok "kill switch: only the policy flag is passed: $(ks_args "$KS_CONF")" ;;
+    *"--agent-kill-switch-policy enforce"*) ok "kill switch: only the policy flag is passed" ;;
+    *) not_ok "kill switch: only the policy flag is passed: $(ks_wrapper "$KS_CONF")" ;;
+esac
+
+# A run without the options keeps the mode and restarts nothing.
+reset_run
+run_configure "$KS_CONF"
+assert_eq "kill switch: a run without the options keeps the policy mode" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_policy)" "enforce"
+assert_eq "kill switch: a run without the options changes nothing" "$SVC_AGENTIC_CHANGED" "false"
+assert_eq "kill switch: a run without the options leaves the conf untouched" "$CONF_CHANGED" "false"
+
+# The attacks mode alone: the policy mode stays; the live gate's options
+# combine with both.
+reset_run
+CONFIG_AGENT_KILL_SWITCH_ATTACKS="warn"
+CONFIG_NETWORK_SET="true"; CONFIG_CANCEL_ON_VIOLATION="true"; CONFIG_FAIL_ON_FINDINGS="true"
+run_configure "$KS_CONF"
+assert_eq "kill switch: attacks mode written" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_attacks)" "warn"
+assert_eq "kill switch: policy mode kept" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_policy)" "enforce"
+KS_ARGS="$(ks_args "$KS_CONF")"
+case "$KS_ARGS" in
+    *"--agent-kill-switch-policy enforce --agent-kill-switch-attacks warn"*) ok "kill switch: both flags are passed" ;;
+    *) not_ok "kill switch: both flags are passed: $KS_ARGS" ;;
+esac
+case "$KS_ARGS" in
+    *"--fail-on-findings --cancel-on-violation"*) ok "kill switch: the live gate's flags are passed beside it" ;;
+    *) not_ok "kill switch: the live gate's flags are passed beside it: $KS_ARGS" ;;
+esac
+
+# off is a mode like the others: written and passed.
+reset_run
+CONFIG_AGENT_KILL_SWITCH_POLICY="off"
+run_configure "$KS_CONF"
+assert_eq "kill switch: off is written" "$(conf_yaml_value "$KS_CONF" agent_kill_switch_policy)" "off"
+assert_eq "kill switch: off is a change" "$SVC_AGENTIC_CHANGED" "true"
+case "$(ks_args "$KS_CONF")" in
+    *"--agent-kill-switch-policy off --agent-kill-switch-attacks warn"*) ok "kill switch: off is passed" ;;
+    *) not_ok "kill switch: off is passed: $(ks_args "$KS_CONF")" ;;
+esac
+
+# A conf written before the keys existed: nothing is passed, nothing changes.
+KS_OLD_CONF="$WORK/kill_switch_old.conf"
+printf '%s\n' 'start_capture: "true"' 'cancel_on_violation: "true"' 'agentic_mode: "disabled"' > "$KS_OLD_CONF"
+KS_ARGS="$(ks_args "$KS_OLD_CONF")"
+case "$KS_ARGS" in
+    *agent-kill-switch*) not_ok "kill switch: a conf without the keys passes no flag: $KS_ARGS" ;;
+    *"--packet-capture --cancel-on-violation"*) ok "kill switch: a conf without the keys passes no flag" ;;
+    *) not_ok "kill switch: a conf without the keys starts as before: $(ks_wrapper "$KS_OLD_CONF")" ;;
+esac
+reset_run
+resolve_service_conf "$KS_OLD_CONF"
+assert_eq "kill switch: a conf without the keys resolves no policy mode" "$SVC_AGENT_KILL_SWITCH_POLICY" ""
+assert_eq "kill switch: a conf without the keys resolves no attacks mode" "$SVC_AGENT_KILL_SWITCH_ATTACKS" ""
+assert_eq "kill switch: a conf without the keys is no change" "$SVC_AGENTIC_CHANGED" "false"
+
+# A run that never asks for the kill switch writes none of its keys: the conf
+# stays what the installer wrote before they existed, so a re-run on such a
+# host rewrites nothing and the conf's modification time does not move.
+KS_PLAIN_CONF="$WORK/kill_switch_plain.conf"
+cp "$KS_OLD_CONF" "$KS_PLAIN_CONF"
+reset_run
+CONFIG_NETWORK_SET="true"; CONFIG_START_CAPTURE="true"; CONFIG_CANCEL_ON_VIOLATION="true"
+run_configure "$KS_PLAIN_CONF"
+assert_eq "kill switch: a run without a mode writes no kill switch line" "$(grep -ci 'kill.switch' "$KS_PLAIN_CONF")" "0"
+cp "$KS_PLAIN_CONF" "$WORK/kill_switch_plain.before"
+touch -t 202001010000 "$KS_PLAIN_CONF"
+KS_PLAIN_MTIME="$(file_mtime "$KS_PLAIN_CONF")"
+run_configure "$KS_PLAIN_CONF"
+assert_eq "kill switch: the same run again leaves the conf untouched" "$CONF_CHANGED" "false"
+assert_eq "kill switch: the same run again does not move the conf's time" "$(file_mtime "$KS_PLAIN_CONF")" "$KS_PLAIN_MTIME"
+# Keys left empty in the conf (the packaged template) are not a mode either.
+cp "$PACKAGED_CONF" "$WORK/kill_switch_template.conf"
+run_configure "$WORK/kill_switch_template.conf"
+assert_eq "kill switch: empty keys in the conf are not written back" "$(grep -c '^agent_kill_switch_' "$WORK/kill_switch_template.conf")" "0"
+if cmp -s "$WORK/kill_switch_template.conf" "$WORK/kill_switch_plain.before"; then
+    ok "kill switch: with or without empty keys before, the conf written is the same"
+else
+    not_ok "kill switch: with or without empty keys before, the conf written is the same"
+fi
+# Once a mode is set the two keys are written, once each, and a later run
+# without the options keeps them.
+CONFIG_AGENT_KILL_SWITCH_ATTACKS="warn"
+run_configure "$KS_PLAIN_CONF"
+assert_eq "kill switch: a mode writes the two keys" "$(grep -c '^agent_kill_switch_' "$KS_PLAIN_CONF")" "2"
+assert_eq "kill switch: the mode is written" "$(conf_yaml_value "$KS_PLAIN_CONF" agent_kill_switch_attacks)" "warn"
+CONFIG_AGENT_KILL_SWITCH_ATTACKS=""
+run_configure "$KS_PLAIN_CONF"
+assert_eq "kill switch: a later run without the option keeps the mode" "$(conf_yaml_value "$KS_PLAIN_CONF" agent_kill_switch_attacks)" "warn"
+assert_eq "kill switch: a later run without the option leaves the conf untouched" "$CONF_CHANGED" "false"
+# Everything but the kill switch block is the same with and without a mode.
+if diff "$WORK/kill_switch_plain.before" "$KS_PLAIN_CONF" | grep '^[<>]' | grep -v '^> #' | grep -v '^> agent_kill_switch_' | grep -qv '^> $'; then
+    not_ok "kill switch: a mode adds its block and changes no other line"
+else
+    ok "kill switch: a mode adds its block and changes no other line"
+fi
+
+# Letter case and blanks in a hand-written conf do not count; a wrong mode
+# is refused before the binary runs.
+KS_HAND_CONF="$WORK/kill_switch_hand.conf"
+printf '%s\n' 'agent_kill_switch_policy: " Enforce "' 'agent_kill_switch_attacks: WARN # report only' > "$KS_HAND_CONF"
+case "$(ks_args "$KS_HAND_CONF")" in
+    *"--agent-kill-switch-policy enforce --agent-kill-switch-attacks warn"*) ok "kill switch: a hand-written mode is read without its case and blanks" ;;
+    *) not_ok "kill switch: a hand-written mode is read without its case and blanks: $(ks_wrapper "$KS_HAND_CONF")" ;;
+esac
+for wrong in 'agent_kill_switch_policy: "true"' 'agent_kill_switch_attacks: "block"'; do
+    printf '%s\n' "$wrong" > "$KS_HAND_CONF"
+    KS_OUT="$(ks_wrapper "$KS_HAND_CONF")"; KS_RC=$?
+    assert_eq "kill switch: [$wrong] stops the wrapper" "$KS_RC" "1"
+    case "$KS_OUT" in
+        *ARGS:*) not_ok "kill switch: [$wrong] never reaches the binary: $KS_OUT" ;;
+        *"is not one of off, warn, enforce"*) ok "kill switch: [$wrong] is refused with the three modes" ;;
+        *) not_ok "kill switch: [$wrong] is refused with the three modes: $KS_OUT" ;;
+    esac
+done
+
+# A binary without the flags is told apart, so the installer never starts
+# one in the background with a flag it refuses.
+cat > "$WORK/posture_no_kill_switch" <<'STUB'
+#!/bin/sh
+printf '%s\n' "Usage: edamame_posture background-start-disconnected [OPTIONS]" "      --cancel-on-violation"
+STUB
+cat > "$WORK/posture_kill_switch" <<'STUB'
+#!/bin/sh
+printf '%s\n' "Usage: edamame_posture background-start-disconnected [OPTIONS]" "      --cancel-on-violation" "      --agent-kill-switch-policy <MODE>" "      --agent-kill-switch-attacks <MODE>"
+STUB
+chmod +x "$WORK/posture_no_kill_switch" "$WORK/posture_kill_switch"
+if binary_has_agent_kill_switch "$WORK/posture_no_kill_switch"; then
+    not_ok "kill switch: a binary without the flags is told apart"
+else
+    ok "kill switch: a binary without the flags is told apart"
+fi
+if binary_has_agent_kill_switch "$WORK/posture_kill_switch"; then
+    ok "kill switch: a binary with the flags is recognized"
+else
+    not_ok "kill switch: a binary with the flags is recognized"
+fi
+# The flags reach a command line only in the direct start, and that start
+# checks the binary first.
+KS_DIRECT="$(grep -cE 'set -- "\$@" --agent-kill-switch-(policy|attacks) "\$CONFIG_AGENT_KILL_SWITCH_' "$INSTALL_SH")"
+assert_eq "kill switch: the installer passes each flag to the daemon it starts" "$KS_DIRECT" "2"
+KS_GUARD="$(grep -cE '^[[:space:]]+if ! binary_has_agent_kill_switch "\$RESOLVED_BINARY_PATH"; then' "$INSTALL_SH")"
+assert_eq "kill switch: the direct start checks the binary first" "$KS_GUARD" "1"
 
 # --- 11. the installer never prints the key or the PIN --------------------
 # Every place install.sh logs a credential-bearing variable would show up as

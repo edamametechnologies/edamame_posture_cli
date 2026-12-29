@@ -1,0 +1,9 @@
+{
+  "scan": [
+    "linux/*.conf"
+  ],
+  "own": {
+    "linux/edamame_posture.conf": "the template of the service's configuration, written by us"
+  },
+  "components": []
+}

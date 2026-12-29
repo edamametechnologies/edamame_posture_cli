@@ -1,4 +1,5 @@
-"""Unit tests for the sampler-integrity guard in check_regression.py.
+"""Unit tests of the performance gate, check_regression.py: its sampler
+integrity guard, and the statistic it reads for CPU peaks.
 
 The gate compares per-scenario summary.json values; a summary whose sample
 count contradicts its own duration/interval came from a bursting or stalled
@@ -23,7 +24,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "check_regression.py")
 
 
-def _write_summary(root: str, platform: str, scenario: str, **overrides) -> None:
+def _write_summary(root: str, platform: str, scenario: str, cpu=(40.0,) * 290 + (100.0,) * 10, **overrides) -> None:
+    """A result directory; `cpu`: the one-second samples (None: no file)."""
     summary = {
         "duration_s": 300.0,
         "samples": 300,
@@ -40,6 +42,9 @@ def _write_summary(root: str, platform: str, scenario: str, **overrides) -> None
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "summary.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh)
+    if cpu is not None:
+        with open(os.path.join(d, "samples.jsonl"), "w", encoding="utf-8") as fh:
+            fh.writelines(json.dumps({"cpu_percent": value}) + "\n" for value in cpu)
 
 
 def _run_gate(current: str, baseline: str) -> tuple[int, str]:
@@ -108,15 +113,16 @@ class SamplerIntegrityTests(unittest.TestCase):
 
     def test_median_of_several_baselines_ignores_a_lucky_outlier(self) -> None:
         # Run 34066664217: the macos lanscan window missed the LAN-scan burst
-        # (CPU max 20.8) while every other green run read ~155. As the sole
-        # baseline it failed healthy runs; as one of three it is outvoted.
-        _write_summary(self.cur, "macos-arm64", "lanscan", cpu_percent_max=150.7)
+        # while every other green run had it. As the sole baseline it failed
+        # healthy runs; as one of three it is outvoted.
+        burst = (5.0,) * 290 + (150.0,) * 10
+        _write_summary(self.cur, "macos-arm64", "lanscan", cpu=burst)
         b1 = os.path.join(self.tmp.name, "b1")
         b2 = os.path.join(self.tmp.name, "b2")
         b3 = os.path.join(self.tmp.name, "b3")
-        _write_summary(b1, "macos-arm64", "lanscan", cpu_percent_max=20.8)
-        _write_summary(b2, "macos-arm64", "lanscan", cpu_percent_max=159.7)
-        _write_summary(b3, "macos-arm64", "lanscan", cpu_percent_max=153.9)
+        _write_summary(b1, "macos-arm64", "lanscan", cpu=(5.0,) * 290 + (20.8,) * 10)
+        _write_summary(b2, "macos-arm64", "lanscan", cpu=burst)
+        _write_summary(b3, "macos-arm64", "lanscan", cpu=burst)
         rc_single, out_single = _run_gate(self.cur, b1)
         self.assertEqual(rc_single, 1, out_single)
         proc = subprocess.run(
@@ -137,6 +143,74 @@ class SamplerIntegrityTests(unittest.TestCase):
         rc, out = _run_gate(self.cur, self.base)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("sampler", out)
+
+
+class SustainedCpuTests(unittest.TestCase):
+    """The peak the gate compares is the fifth highest one-second sample."""
+
+    # The Windows lanscan scenario of the green runs: a few percent, with one
+    # sample of 15.
+    QUIET = (2.0,) * 290 + (8.0,) * 9 + (15.6,)
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cur = os.path.join(self.tmp.name, "current")
+        self.base = os.path.join(self.tmp.name, "baseline")
+        _write_summary(self.base, "windows-x64", "lanscan", cpu=self.QUIET, cpu_percent_avg=2.2, cpu_percent_max=15.6)
+
+    def gate(self, cpu, scenario="lanscan", **summary) -> tuple[int, str]:
+        _write_summary(self.cur, "windows-x64", scenario, cpu=cpu, cpu_percent_avg=2.6, **summary)
+        return _run_gate(self.cur, self.base)
+
+    def test_one_second_of_a_child_process_is_no_regression(self) -> None:
+        # Run 42111835801: the same binary read 116.9, 14.1 and 9.4.
+        rc, out = self.gate(self.QUIET[1:] + (116.9,), cpu_percent_max=116.9)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS", out)
+
+    def test_five_busy_seconds_are_one(self) -> None:
+        rc, out = self.gate(self.QUIET[5:] + (100.0,) * 5, cpu_percent_max=100.0)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("| windows-x64 | lanscan | CPU sustained % | 8.00 | 100.00 |", out)
+
+    def test_a_result_without_its_samples_fails(self) -> None:
+        rc, out = self.gate(None)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the sustained CPU is unknown", out)
+
+    def test_a_baseline_without_its_samples_still_compares_the_rest(self) -> None:
+        os.remove(os.path.join(self.base, "windows-x64", "lanscan", "samples.jsonl"))
+        rc, out = self.gate((2.0,) * 200 + (100.0,) * 100)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("compared 3 metric(s)", out)
+
+
+class BaselineUnderTheFloorTests(unittest.TestCase):
+    """An idle daemon reads 0.4 % of a core: under the floor, and compared
+    all the same."""
+
+    IDLE = (0.0,) * 280 + (1.6,) * 20
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cur = os.path.join(self.tmp.name, "current")
+        self.base = os.path.join(self.tmp.name, "baseline")
+        _write_summary(self.base, "ubuntu-x64", "idle", cpu=self.IDLE, cpu_percent_avg=0.4)
+
+    def test_noise_is_no_regression(self) -> None:
+        _write_summary(self.cur, "ubuntu-x64", "idle", cpu=(0.0,) * 280 + (14.0,) * 20, cpu_percent_avg=1.9)
+        rc, out = _run_gate(self.cur, self.base)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("compared 4 metric(s)", out)
+
+    def test_an_idle_daemon_that_works_is_one(self) -> None:
+        _write_summary(self.cur, "ubuntu-x64", "idle", cpu=(25.0,) * 300, cpu_percent_avg=25.0)
+        rc, out = _run_gate(self.cur, self.base)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("| ubuntu-x64 | idle | CPU avg % | 0.40 | 25.00 | +2400.0% | +100% | 1 |", out)
+        self.assertIn("| ubuntu-x64 | idle | CPU sustained % |", out)
 
 
 if __name__ == "__main__":

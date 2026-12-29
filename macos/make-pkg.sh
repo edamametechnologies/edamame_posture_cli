@@ -58,6 +58,19 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
+# The third-party notices of the binary, in the bundle (its signature covers
+# them). A release fails without them; a local or CI test package only says so.
+NOTICES="./target/notices/third-party-notices.txt"
+if [ -s "$NOTICES" ]; then
+  mkdir -p "$CONTENTS_DIR/Resources"
+  install -m 0644 "$NOTICES" "$CONTENTS_DIR/Resources/third-party-notices.txt"
+elif [ "${REQUIRE_NOTICES:-}" = "true" ]; then
+  echo "ERROR: no $NOTICES (.github/scripts/third_party_notices.sh generate writes it)" >&2
+  exit 1
+else
+  echo "No $NOTICES -- the package will not carry the third-party notices"
+fi
+
 # Restricted entitlements like Endpoint Security must be authorized by an
 # embedded provisioning profile inside an app-like bundle. A loose Mach-O in
 # /usr/local/bin will still be killed by AMFI even when installed from a pkg.

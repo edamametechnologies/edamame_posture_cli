@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -37,6 +38,8 @@ TRANSIENT_ERROR_MARKERS = (
     "target machine actively refused",
     "transport error",
 )
+
+INSTALL_DIRECTORIES = () if os.name == "nt" else ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 
 
 def _is_transient_error(stderr: str) -> bool:
@@ -60,11 +63,14 @@ def find_cli_binary() -> str:
             if p.is_file() and os.access(str(p), os.X_OK):
                 return str(p)
 
-    for name in ("edamame_cli", "edamame-cli"):
-        for d in os.environ.get("PATH", "").split(os.pathsep):
-            p = Path(d) / name
-            if p.is_file() and os.access(str(p), os.X_OK):
-                return str(p)
+    # An app started from the desktop (the attack simulator) has a PATH without
+    # the directories Homebrew and the packages install into. On Windows,
+    # which() adds the .exe.
+    for path in (None, os.pathsep.join(INSTALL_DIRECTORIES)):
+        for name in ("edamame_cli", "edamame-cli"):
+            found = shutil.which(name, path=path)
+            if found:
+                return found
 
     raise FileNotFoundError(
         "edamame_cli not found. Set EDAMAME_CLI_BIN or ensure it is on PATH."

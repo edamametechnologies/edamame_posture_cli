@@ -217,6 +217,16 @@ run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template.rb" Formula/y.rb 1.2
 expect "homebrew: 1.2.9 after 1.2.10 is refused (numeric order)" 1 "never moves backwards"
 run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template.rb" Casks/x.rb 1.2.4 nothex
 expect "homebrew: a sha256 that is not one is refused" 1 "not a sha256"
+# A second file of the release: its url and sha256 are its own.
+printf 'class Z < Formula\n  url "x"\n  sha256 "%064d"\n  version "0.0.0"\n\n  resource "notices" do\n    url "x"\n    sha256 "%064d"\n  end\n\n  resource "other" do\n    url "kept"\n    sha256 "kept"\n  end\nend\n' 0 0 > "$WORK/template-z.rb"
+run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template-z.rb" Formula/z.rb 1.2.3 "$SHA1" "https://example/z-1.2.3" --resource notices "https://example/n-1.2.3.txt" "$SHA2"
+expect "homebrew: a formula with a resource" 0 "homebrew=written"
+want=$(printf 'class Z < Formula\n  url "https://example/z-1.2.3"\n  sha256 "%s"\n  version "1.2.3"\n\n  resource "notices" do\n    url "https://example/n-1.2.3.txt"\n    sha256 "%s"\n  end\n\n  resource "other" do\n    url "kept"\n    sha256 "kept"\n  end\nend' "$SHA1" "$SHA2")
+if [ "$(tap_file Formula/z.rb)" = "$want" ]; then ok "homebrew: the resource keeps its own url and sha256"; else not_ok "homebrew: the resource keeps its own url and sha256 ($(tap_file Formula/z.rb))"; fi
+run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template-z.rb" Formula/z.rb 1.2.4 "$SHA1" "https://example/z-1.2.4" --resource absent "https://example/n-1.2.4.txt" "$SHA2"
+expect "homebrew: a resource the formula lacks is refused" 1 "has no resource"
+run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template-z.rb" Formula/z.rb 1.2.4 "$SHA1" "https://example/z-1.2.4" --resource notices "https://example/n-1.2.4.txt" nothex
+expect "homebrew: a resource without a sha256 is refused" 1 "not a url and a sha256"
 unset TAP_REPO
 
 # --- stable_channels_gate.sh -------------------------------------------------

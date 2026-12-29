@@ -134,9 +134,9 @@ jobs:
           else
             echo "gitlab unreachable; falling back to dl-cdn apk-tools-static"
             BASE="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/${ARCH}"
-            PKG=$(curl -fsSL --max-time 60 "$BASE/" | grep -oE 'apk-tools-static-[0-9.]+-r[0-9]+\.apk' | sort -V | tail -1)
+            PKG=$(curl -fsSL --retry 5 --retry-delay 5 --max-time 60 "$BASE/" | grep -oE 'apk-tools-static-[0-9.]+-r[0-9]+\.apk' | sort -V | tail -1)
             [[ -n "$PKG" ]] || { echo "no apk-tools-static package found on dl-cdn for $ARCH"; exit 1; }
-            curl -fsSL --max-time 180 -o "$RUNNER_TEMP/apk-tools-static.apk" "$BASE/$PKG"
+            curl -fsSL --retry 5 --retry-delay 5 --max-time 180 -o "$RUNNER_TEMP/apk-tools-static.apk" "$BASE/$PKG"
             ( cd "$RUNNER_TEMP" && (tar -xzf apk-tools-static.apk sbin/apk.static 2>/dev/null || true) )
             [[ -s "$RUNNER_TEMP/sbin/apk.static" ]] || { echo "failed to extract sbin/apk.static from $PKG"; exit 1; }
             mv "$RUNNER_TEMP/sbin/apk.static" "$OUT"
@@ -157,9 +157,12 @@ jobs:
         env:
           MATRIX_ARCH: ${{ matrix.arch }}
         run: |
+          # bash and python3: the third-party notices
           apk --wait 300 add --no-cache \
             build-base \
             protobuf-dev \
+            bash \
+            python3 \
             git \
             curl \
             pkgconf \
@@ -177,6 +180,7 @@ jobs:
             echo "Building libpcap from source with -fPIC for aarch64..."
             cd /tmp
             wget https://www.tcpdump.org/release/libpcap-1.10.5.tar.gz
+            echo "37ced90a19a302a7f32e458224a00c365c117905c2cd35ac544b6880a81488f0  libpcap-1.10.5.tar.gz" | sha256sum -c -
             tar xzf libpcap-1.10.5.tar.gz
             cd libpcap-1.10.5
             CFLAGS="-fPIC" ./configure --prefix=/usr --disable-shared --enable-static --disable-dbus
@@ -192,7 +196,7 @@ jobs:
         run: |
           # rustup only: the next step installs the toolchain
           # rust-toolchain.toml pins, so no stable is downloaded first.
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           source $HOME/.cargo/env
           rustup --version
         shell: alpine.sh {0}
@@ -225,6 +229,22 @@ jobs:
           echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
         shell: alpine.sh {0}
 
+      # The third-party notices and the SBOM of the binary this job builds,
+      # from the same lock file, target and features. Before the build: a
+      # component without a licence text stops the job in seconds. The binary
+      # is static: libpcap is part of it (Alpine's package, or the one built
+      # above), at the version pkg-config reports.
+      - name: Third-party notices and SBOM
+        shell: alpine.sh {0}
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version =' ./Cargo.toml | awk '{print $3}' | tr -d '"')
+          LIBPCAP_VERSION=$(pkg-config --modversion libpcap)
+          bash .github/scripts/third_party_notices.sh generate edamame_posture "$VERSION" "$MATRIX_TARGET" \
+            --product "EDAMAME Posture" --target "$MATRIX_TARGET" --with "libpcap=$LIBPCAP_VERSION"
+
       ############################################################################################
       # Build
       ############################################################################################
@@ -237,7 +257,6 @@ jobs:
         env:
           VERGEN_GIT_BRANCH: ${{ github.ref_name }}
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
           EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
@@ -273,7 +292,6 @@ jobs:
         env:
           VERGEN_GIT_BRANCH: ${{ github.ref_name }}
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}
-          PWNED_API_KEY: ${{ secrets.PWNED_API_KEY }}
           EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
           EDAMAME_CORE_TARGET: ${{ secrets.EDAMAME_CORE_TARGET }}
           EDAMAME_CORE_SERVER: ${{ secrets.EDAMAME_CORE_SERVER }}
@@ -311,7 +329,7 @@ jobs:
           pkgdesc="EDAMAME Posture - Security and privacy tool"
           url="https://github.com/edamametechnologies/edamame_posture"
           arch="ARCH_PLACEHOLDER"
-          license="Proprietary"
+          license="Apache-2.0 AND LicenseRef-EDAMAME"
           options="!check"
           install="$pkgname.post-install"
           
@@ -320,6 +338,7 @@ jobs:
               install -Dm755 "$startdir/edamame_posture_daemon.sh" "$pkgdir/usr/bin/edamame_posture_daemon.sh"
               install -Dm755 "$startdir/edamame_posture.init" "$pkgdir/etc/init.d/edamame_posture"
               install -Dm600 "$startdir/edamame_posture.conf" "$pkgdir/etc/edamame_posture.conf"
+              install -Dm644 "$startdir/third-party-notices.txt" "$pkgdir/usr/share/licenses/$pkgname/third-party-notices.txt"
           }
           EOF
           
@@ -343,6 +362,7 @@ jobs:
           cp "$WORKSPACE_PATH/linux/edamame_posture_daemon.sh" ./edamame_posture_daemon.sh
           cp "$WORKSPACE_PATH/alpine/edamame_posture.init" ./edamame_posture.init
           cp "$WORKSPACE_PATH/linux/edamame_posture.conf" ./edamame_posture.conf
+          cp "$WORKSPACE_PATH/target/notices/third-party-notices.txt" ./third-party-notices.txt
           
           # Setup abuild key
           mkdir -p "$HOME/.abuild"
@@ -406,6 +426,7 @@ jobs:
             target/${{ matrix.target }}/release/edamame_posture
             target/${{ matrix.target }}/debug/edamame_posture
             target/${{ matrix.target }}/apk/edamame-posture-*-r1.apk
+            target/notices/release/*
 
       # exists=false only on a definite HTTP 404: any other lookup failure (the
       # org IP allow list, a token, a 5xx) fails the job instead of being read
@@ -554,6 +575,16 @@ jobs:
           overwrite: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # On the host: gh is not in the Alpine chroot. The debug binary has the
+      # same components as the release binary.
+      - name: Upload the third-party notices and the SBOM to the release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_release.outputs.tag }}
+        run: bash .github/scripts/third_party_notices.sh upload "$GITHUB_REPOSITORY" "$TAG"
 
       # The apk repository serves the bytes the release serves. When the
       # release already carried this .apk (a re-run), the package built by this

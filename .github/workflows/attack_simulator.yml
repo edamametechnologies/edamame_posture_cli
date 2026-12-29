@@ -18,7 +18,8 @@ name: Build and publish the EDAMAME Attack Simulator
 # list admits the runner) and ends with the `Dump EDAMAME Posture sessions`
 # vulnerability gate.
 #   * build-macos / build-windows / build-linux: test, build, sign, and upload
-#     the bundle as an Actions artifact. The version is the simulator's own
+#     the bundle, its third-party notices and its SBOM (CycloneDX) as an
+#     Actions artifact. The version is the simulator's own
 #     (tools/attack_simulator/VERSION in edamame_security). The scenario texts
 #     come from tests/security/triggers/catalog.json, the source of truth of
 #     what each trigger does; the Linux leg checks it against the triggers and
@@ -27,8 +28,9 @@ name: Build and publish the EDAMAME Attack Simulator
 #     that leaves the catalog behind fails without touching any release.
 #   * publish: runs ONLY on a workflow_dispatch with dry_run=false (an
 #     operator, or edamame_app/release_all.sh Phase 3b). It resolves the
-#     target edamame_security release, uploads every bundle, a sources record
-#     (attack-simulator-SOURCES-<version>.txt) and SHA256SUMS to it, and
+#     target edamame_security release, uploads every bundle with its notices
+#     and its SBOM, a sources record (attack-simulator-SOURCES-<version>.txt)
+#     and SHA256SUMS to it, and
 #     mirrors the bundles to s3://edamame/attack-simulator/. Each simulator
 #     version is published once: a version already on another release is
 #     refused, so new content needs a new tools/attack_simulator/VERSION.
@@ -66,6 +68,7 @@ on:
       - 'tests/security/run_divergence_detection.sh'
       - 'tests/security/check_gate.py'
       - 'tests/security/test_trigger_catalog.py'
+      - 'tests/security/test_blacklist_targets.py'
       - '.github/workflows/attack_simulator.yml'
 
 # A push (CI validation) may cancel an earlier push on the same ref, but a
@@ -132,6 +135,29 @@ jobs:
           repository: ${{ env.SIMULATOR_REPO }}
           ref: ${{ inputs.simulator_ref || 'main' }}
           path: simulator
+          persist-credentials: false
+
+      # The bundle carries the notices and the SBOM of what is in it. Their
+      # generator is the one of the edamame_foundation in this repository's lock
+      # file, as in the release workflows.
+      - name: Find the notices generator
+        id: notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV="$(tr -d '\r' < Cargo.lock \
+            | sed -n 's|^source = "git+https://github.com/edamametechnologies/edamame_foundation?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' \
+            | head -n 1)"
+          [ -n "$REV" ] || { echo "::error::Cargo.lock names no revision of edamame_foundation"; exit 1; }
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+          echo "EDAMAME_NOTICES_GENERATOR=$GITHUB_WORKSPACE/foundation/tools/notices/notices.py" >> "$GITHUB_ENV"
+
+      - name: Check out the notices generator (edamame_foundation)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: edamametechnologies/edamame_foundation
+          ref: ${{ steps.notices.outputs.rev }}
+          path: foundation
           persist-credentials: false
 
       - name: Install uv
@@ -205,7 +231,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simulator-macos
-          path: ${{ env.ARTIFACT }}
+          path: |
+            ${{ env.ARTIFACT }}
+            ${{ runner.temp }}/simulator_dist/third-party-notices-attack-simulator-*.txt
+            ${{ runner.temp }}/simulator_dist/sbom-attack-simulator-*.cdx.json
           if-no-files-found: error
 
       - name: Check job status before posture dump
@@ -267,6 +296,29 @@ jobs:
           path: simulator
           persist-credentials: false
 
+      # The bundle carries the notices and the SBOM of what is in it. Their
+      # generator is the one of the edamame_foundation in this repository's lock
+      # file, as in the release workflows.
+      - name: Find the notices generator
+        id: notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV="$(tr -d '\r' < Cargo.lock \
+            | sed -n 's|^source = "git+https://github.com/edamametechnologies/edamame_foundation?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' \
+            | head -n 1)"
+          [ -n "$REV" ] || { echo "::error::Cargo.lock names no revision of edamame_foundation"; exit 1; }
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+          echo "EDAMAME_NOTICES_GENERATOR=$GITHUB_WORKSPACE/foundation/tools/notices/notices.py" >> "$GITHUB_ENV"
+
+      - name: Check out the notices generator (edamame_foundation)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: edamametechnologies/edamame_foundation
+          ref: ${{ steps.notices.outputs.rev }}
+          path: foundation
+          persist-credentials: false
+
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
@@ -324,7 +376,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simulator-windows
-          path: ${{ env.ARTIFACT }}
+          path: |
+            ${{ env.ARTIFACT }}
+            ${{ runner.temp }}/simulator_dist/third-party-notices-attack-simulator-*.txt
+            ${{ runner.temp }}/simulator_dist/sbom-attack-simulator-*.cdx.json
           if-no-files-found: error
 
       - name: Check job status before posture dump
@@ -388,6 +443,29 @@ jobs:
           path: simulator
           persist-credentials: false
 
+      # The bundle carries the notices and the SBOM of what is in it. Their
+      # generator is the one of the edamame_foundation in this repository's lock
+      # file, as in the release workflows.
+      - name: Find the notices generator
+        id: notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV="$(tr -d '\r' < Cargo.lock \
+            | sed -n 's|^source = "git+https://github.com/edamametechnologies/edamame_foundation?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' \
+            | head -n 1)"
+          [ -n "$REV" ] || { echo "::error::Cargo.lock names no revision of edamame_foundation"; exit 1; }
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+          echo "EDAMAME_NOTICES_GENERATOR=$GITHUB_WORKSPACE/foundation/tools/notices/notices.py" >> "$GITHUB_ENV"
+
+      - name: Check out the notices generator (edamame_foundation)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: edamametechnologies/edamame_foundation
+          ref: ${{ steps.notices.outputs.rev }}
+          path: foundation
+          persist-credentials: false
+
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
@@ -423,6 +501,13 @@ jobs:
           set -euo pipefail
           uv run --no-project --python 3.11 -- python -m unittest discover -s tests/security -p 'test_trigger_catalog.py' -v
 
+      # No connection is made: the choice of the addresses only.
+      - name: Check how the blocklist trigger chooses its addresses
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-project --python 3.11 -- python -m unittest discover -s tests/security -p 'test_blacklist_targets.py' -v
+
       - name: Build the Linux bundle (no signing)
         shell: bash
         run: |
@@ -448,7 +533,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simulator-linux
-          path: ${{ env.ARTIFACT }}
+          path: |
+            ${{ env.ARTIFACT }}
+            ${{ runner.temp }}/simulator_dist/third-party-notices-attack-simulator-*.txt
+            ${{ runner.temp }}/simulator_dist/sbom-attack-simulator-*.cdx.json
           if-no-files-found: error
 
       - name: Check job status before posture dump

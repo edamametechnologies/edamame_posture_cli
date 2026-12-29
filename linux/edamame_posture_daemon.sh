@@ -82,6 +82,22 @@ fail_on_findings="$(get_config_value "fail_on_findings")"
 cancel_on_violation="$(get_config_value "cancel_on_violation")"
 include_local_traffic="$(get_config_value "include_local_traffic")"
 
+# Agent kill switch: off, warn or enforce for each trigger. Empty or absent
+# (a conf written by an earlier version): the flag is not passed and the
+# stored setting stays as it is.
+agent_kill_switch_policy="$(get_config_value "agent_kill_switch_policy" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+agent_kill_switch_attacks="$(get_config_value "agent_kill_switch_attacks" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+for kill_switch_setting in "agent_kill_switch_policy:$agent_kill_switch_policy" "agent_kill_switch_attacks:$agent_kill_switch_attacks"; do
+  case "${kill_switch_setting#*:}" in
+    ""|off|warn|enforce)
+      ;;
+    *)
+      echo "${kill_switch_setting%%:*} '${kill_switch_setting#*:}' in $CONF is not one of off, warn, enforce"
+      exit 1
+      ;;
+  esac
+done
+
 # Agentic configuration
 agentic_mode="$(get_config_value "agentic_mode")"
 agentic_interval="$(get_config_value "agentic_interval")"
@@ -405,6 +421,18 @@ fi
 if [ "$include_local_traffic" = "true" ]; then
   set -- "$@" --include-local-traffic
   echo "Include local traffic: enabled"
+fi
+
+# Agent kill switch: stops an agent's own processes, the daemon goes on
+# (cancel_on_violation cancels the pipeline instead; both can be set).
+if [ -n "$agent_kill_switch_policy" ]; then
+  set -- "$@" --agent-kill-switch-policy "$agent_kill_switch_policy"
+  echo "Agent kill switch, AI policy: $agent_kill_switch_policy"
+fi
+
+if [ -n "$agent_kill_switch_attacks" ]; then
+  set -- "$@" --agent-kill-switch-attacks "$agent_kill_switch_attacks"
+  echo "Agent kill switch, attack patterns: $agent_kill_switch_attacks"
 fi
 
 echo "Starting edamame_posture service..."

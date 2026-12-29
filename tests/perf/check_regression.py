@@ -14,9 +14,19 @@ variance profile of each metric is fundamentally different:
   capture-heavy windows can still exceed +/-100% across same-code consecutive
   runs when shared-runner CPU steal, packet-capture startup, and CloudModel
   refresh work land inside the same 5-minute sample.
-- ``cpu_percent_max`` is a 1-second peak sample on a 4-core box and
-  routinely swings between +50% and +200% across same-code runs because
-  background scheduler steal hits unpredictably.
+- The highest single 1-second CPU sample (``cpu_percent_max``) swings
+  between +50% and +600% across same-code runs: scheduler steal hits
+  unpredictably, and the sampler counts a child process only when it sees it
+  in two samples in a row. The gate does not read it. It reads
+  ``cpu_percent_sustained``, the fifth highest sample of the window: what
+  the daemon and its children reached in at least five of its seconds.
+  Over the 117 runs of tests.yml on main from 2026-09-30 to 2026-12-28 that
+  had a baseline, the highest sample alone failed 13 runs and the fifth
+  highest none; the one regression of that time (Windows ``all``, average
+  7.2% -> 40.1%) fails either way. A whole core busy for five seconds, added
+  to the samples of the green runs, fails in 67% of the scenarios (14%
+  before the change of statistic and of the floors); one busy for less than
+  five seconds is not seen.
 - ``rss_mb_max`` is a peak resident-set sample. It is less noisy than
   CPU peak, but it can still catch one-off child-process / first-touch
   startup spikes when the sampler walks the daemon and descendants. The
@@ -25,8 +35,9 @@ variance profile of each metric is fundamentally different:
   the much wider emergency threshold.
 
 The thresholds below mirror this physics: avg metrics gate at +100%
-(genuine regressions worth blocking double the steady-state load), peak
-CPU at +200% (can spike on cross-tenant noise without any code change),
+(genuine regressions worth blocking double the steady-state load),
+sustained CPU at +200% (can spike on cross-tenant noise without any code
+change),
 and peak RSS at +100% (memory peak should not double on a no-op release
 candidate).
 
@@ -37,22 +48,25 @@ Input layout for both ``--current`` and ``--baseline``::
         calibration.json
         <scenario>/
           summary.json
+          samples.jsonl
 
-We only compare per-scenario ``summary.json`` values. Metrics not present in
-either side are silently skipped; platform/scenario combinations that do not
-appear on both sides are skipped too (with a warning).
+We compare the per-scenario ``summary.json`` values, and the sustained CPU
+computed here from ``samples.jsonl``, for the baselines too. Metrics that a
+side does not carry are skipped; platform/scenario combinations that do not
+appear on both sides are skipped too. A current result without its samples
+fails: its sustained CPU could not be compared.
 
-Metrics compared (from ``summary.json``):
+Metrics compared:
 
 - ``cpu_percent_avg``
-- ``cpu_percent_max``
+- ``cpu_percent_sustained`` (from ``samples.jsonl``)
 - ``rss_mb_avg``
 - ``rss_mb_max``
 
-The tool also applies a small absolute floor to the baseline value to avoid
-flagging huge relative increases on metrics that are effectively noise (e.g. an
-idle-CPU baseline of 0.03% -> 1.2% is nominally +3,900%, but both values are
-noise).
+A baseline under the metric's absolute floor counts as the floor, so that a
+huge relative increase between two values that are noise is not flagged (an
+idle-CPU baseline of 0.03% -> 1.2% is nominally +3,900%), while an increase out
+of the noise is: idle CPU of 0.4% fails above 2%, twice its floor of 1%.
 
 Exit codes:
 
@@ -80,36 +94,17 @@ from typing import Dict, List, Optional, Tuple
 # headroom for a metric known to be noisy).
 METRICS: List[Tuple[str, str, float, float]] = [
     ("cpu_percent_avg", "CPU avg %", 1.0, 1.0),
-    # cpu_percent_max is a 1-second peak sample dominated by neighbour
-    # CPU steal on Azure-hosted shared runners; double the headroom.
-    ("cpu_percent_max", "CPU max %", 5.0, 2.0),
+    # Computed by _sustained_cpu. Neighbour CPU steal on Azure-hosted shared
+    # runners still moves it more than the average; double the headroom.
+    ("cpu_percent_sustained", "CPU sustained %", 5.0, 2.0),
     ("rss_mb_avg", "RSS avg MB", 10.0, 1.0),
     ("rss_mb_max", "RSS max MB", 10.0, 1.0),
 ]
 
-# Per-scenario per-metric overrides. When a scenario's tracked metric is
-# structurally noisy for that workload shape, we evaluate a different
-# summary key instead. The label and threshold multiplier are taken from
-# the original METRICS entry; only the underlying summary.json key is
-# remapped.
-#
-# - hub_idle: replaces cpu_percent_max with cpu_percent_p95. hub_idle is
-#   an idle daemon whose only CPU activity is sub-second PowerShell
-#   threat-metric checks fired by compute_score_task every 300s. The
-#   1Hz sampler aliases those bursts as 100-180% spikes; whether a given
-#   run catches one, two, or zero of them inside the sampling window is
-#   pure phase noise. cpu_percent_p95 cuts off the top 5% of samples,
-#   which neutralises the burst-aliasing artifact while still catching
-#   any genuine sustained CPU regression. (run_scenario.sh also bumps
-#   hub_idle's duration to 360s so the window is no longer a multiple
-#   of the 300s score-task period.)
-SCENARIO_METRIC_OVERRIDES: Dict[str, Dict[str, str]] = {
-    "hub_idle": {"cpu_percent_max": "cpu_percent_p95"},
-}
 """List of (summary.json key, human label, absolute floor, threshold multiplier).
 
-Metrics whose baseline value is strictly below the floor are not compared;
-this avoids false positives on very small values (e.g. idle CPU percent).
+A baseline value below the floor is replaced by the floor; this avoids false
+positives on very small values (e.g. idle CPU percent).
 
 The threshold multiplier scales the global ``--threshold`` for that metric:
   effective_threshold = global_threshold * metric_multiplier * scenario_multiplier
@@ -239,6 +234,27 @@ def _sampler_integrity(summary: dict) -> Optional[str]:
     return None
 
 
+# How many of the one-second samples must reach the sustained CPU.
+SUSTAINED_SAMPLES = 5
+
+
+def _sustained_cpu(path: str) -> Optional[float]:
+    """The SUSTAINED_SAMPLES-th highest CPU sample of a samples.jsonl, or
+    None when the file holds fewer."""
+    values: List[float] = []
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    values.append(float(json.loads(line)["cpu_percent"]))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"[gate] WARN: could not read {path}: {exc}", file=sys.stderr)
+        return None
+    if len(values) < SUSTAINED_SAMPLES:
+        return None
+    return sorted(values)[-SUSTAINED_SAMPLES]
+
+
 def _load_summary(path: str) -> Optional[dict]:
     if not os.path.isfile(path):
         return None
@@ -290,6 +306,9 @@ def _discover(root: str) -> Dict[str, Dict[str, dict]]:
             summary = _load_summary(os.path.join(scen_dir, "summary.json"))
             if summary is None:
                 continue
+            sustained = _sustained_cpu(os.path.join(scen_dir, "samples.jsonl"))
+            if sustained is not None:
+                summary["cpu_percent_sustained"] = sustained
             out[plat][scen] = summary
     return out
 
@@ -378,6 +397,8 @@ def main() -> int:
     for plat, scen_map in sorted(cur.items()):
         for scen, cur_summary in sorted(scen_map.items()):
             cur_defect = _sampler_integrity(cur_summary)
+            if not cur_defect and "cpu_percent_sustained" not in cur_summary:
+                cur_defect = "no readable samples.jsonl: the sustained CPU is unknown"
             if cur_defect:
                 integrity_failures.append((plat, scen, cur_defect))
                 continue
@@ -401,27 +422,17 @@ def main() -> int:
             try:
                 rss_avg_current = float(cur_summary.get("rss_mb_avg"))
                 rss_avg_baseline = float(base_summary.get("rss_mb_avg"))
-                if rss_avg_baseline >= 10.0:
-                    scen_mult_for_rss = SCENARIO_MULTIPLIERS.get(scen, 1.0)
-                    rss_avg_ratio = (rss_avg_current - rss_avg_baseline) / rss_avg_baseline
-                    rss_avg_threshold = args.threshold * scen_mult_for_rss
+                rss_avg_baseline = max(rss_avg_baseline, 10.0)
+                scen_mult_for_rss = SCENARIO_MULTIPLIERS.get(scen, 1.0)
+                rss_avg_ratio = (rss_avg_current - rss_avg_baseline) / rss_avg_baseline
+                rss_avg_threshold = args.threshold * scen_mult_for_rss
             except Exception:
                 rss_avg_ratio = None
                 rss_avg_threshold = None
 
             for key, label, floor, mult in METRICS:
-                # Per-scenario metric remap: e.g. hub_idle gates on
-                # cpu_percent_p95 instead of cpu_percent_max because its CPU
-                # profile is "steady-state idle plus periodic sub-second
-                # bursts" that the 1Hz sampler aliases unpredictably.
-                effective_key = SCENARIO_METRIC_OVERRIDES.get(scen, {}).get(key, key)
-                effective_label = label
-                if effective_key != key:
-                    # Annotate the label so the gate's output makes the
-                    # remap obvious to anyone reading the report.
-                    effective_label = f"{label} (via {effective_key})"
-                cv = cur_summary.get(effective_key)
-                bv = base_summary.get(effective_key)
+                cv = cur_summary.get(key)
+                bv = base_summary.get(key)
                 if cv is None or bv is None:
                     continue
                 try:
@@ -429,15 +440,11 @@ def main() -> int:
                     bv = float(bv)
                 except Exception:
                     continue
-                if bv < floor:
-                    continue
                 comparisons += 1
-                ratio = (cv - bv) / bv
+                reference = max(bv, floor)
+                ratio = (cv - reference) / reference
                 scen_mult = SCENARIO_MULTIPLIERS.get(scen, 1.0)
                 effective_threshold = args.threshold * mult * scen_mult
-                # Use the local effective_label going forward so the report
-                # reflects the remapped metric.
-                label = effective_label
                 if key == "rss_mb_max" and ratio > effective_threshold:
                     avg_also_regressed = (
                         rss_avg_ratio is not None
@@ -503,6 +510,8 @@ def main() -> int:
             f" {bv:,.2f} | {cv:,.2f} | {ratio * 100:+.1f}% |"
             f" +{eff * 100:.0f}% | {floor:g} |"
         )
+    print()
+    print("A baseline below its absolute floor counts as the floor.")
     print()
     print(
         "This gate is enforced by the `perf` job in `.github/workflows/tests.yml`. Any regression"

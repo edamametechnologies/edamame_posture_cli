@@ -416,7 +416,7 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf \
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
               | sh -s --
             EC=$(command -v edamame_cli.exe 2>/dev/null || command -v edamame_cli 2>/dev/null || echo "$HOME/edamame_cli.exe")
@@ -426,7 +426,7 @@ jobs:
             # agent case SKIPped on Linux, "ANTHROPIC_API_KEY not set"); it takes
             # --preserve-env=<names>, so name every exported variable. C sudo keeps -E.
             SUDO_E=$(sudo --version 2>/dev/null | head -n 1 | grep -q sudo-rs && printf -- '--preserve-env=%s' "$(awk 'BEGIN { n = 0; for (k in ENVIRON) if (k ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { printf "%s%s", (n ? "," : ""), k; n++ } }')" || printf -- '-E')
-            curl --proto '=https' --tlsv1.2 -sSf \
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
               | sudo $SUDO_E sh -s --
             EC=$(command -v edamame_cli 2>/dev/null || echo /usr/local/bin/edamame_cli)
