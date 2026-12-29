@@ -2,8 +2,8 @@
 """
 Trigger blacklisted-site communication detection.
 
-Generates sustained TCP egress to a known-blacklisted IP range while holding
-a sensitive credential file open.  The same Python process owns both the
+Generates sustained TCP egress to an address of the published blocklist while
+holding a sensitive credential file open.  The same Python process owns both the
 network flow and the file handles so that flodbadd's L7 attribution ties
 them together.
 
@@ -11,9 +11,15 @@ Detection path:
   flodbadd blacklist DB  ->  session marked "blacklisted"
   L7 open_files contains sensitive path  ->  skill_supply_chain finding
 
-The script targets IPs from well-known sinkhole / threat-intel ranges that
-appear in the EDAMAME blacklists-db.  Two targets are tried in sequence so
-the demo still works if the first is unreachable.
+The blocklist changes daily, so the targets are chosen when the script
+starts: EDAMAME is asked for the list it uses (`get_blacklists`: the published
+one, or the copy the product embeds until it has fetched it), and the first
+three of KNOWN_ADDRESSES that it holds are tried in sequence.  When it holds
+none, or cannot be asked, the script says so and stops before it creates
+anything: no session of its own would be flagged.  It sends filler bytes to
+these addresses, never what the credential file holds.
+
+  --show-targets   print the addresses it would use, and stop
 
 Designed to run under OpenClaw's process tree (python3 spawned by the
 OpenClaw gateway) so parent lineage is a normal desktop app, not /tmp.
@@ -22,6 +28,7 @@ OpenClaw gateway) so parent lineage is a normal desktop app, not /tmp.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import signal
 import socket
@@ -37,15 +44,76 @@ from _common import (
     upper_prefix_for,
 )
 from _common import prepare_state_dir
+from _edamame_cli import cli_rpc
 
 PID_FILE = "blacklist_comm.pid"
 CREATED_MARKER = "blacklist_comm.created"
 
-BLACKLISTED_IP_TARGETS = [
-    ("5.188.11.1", 443),
-    ("45.95.232.1", 443),
-    ("2.57.122.1", 443),
-]
+# The only addresses this script connects to. Each is the first of a range
+# that every version of the published blocklist has held from 2025-03-30 to
+# 2026-12-25. run_cve_detection.sh takes a blacklisted session to one of them
+# for this script's. When few are left on the list (the script warns), add
+# others that have been on it for as long.
+KNOWN_ADDRESSES = (
+    "2.57.122.1",
+    "2.56.192.1",
+    "1.10.16.1",
+    "5.183.60.1",
+    "24.137.16.1",
+    "27.126.160.1",
+    "45.65.32.1",
+    "64.15.0.1",
+    "80.94.92.1",
+    "91.200.133.1",
+    "103.23.12.1",
+    "138.36.92.1",
+)
+TARGET_COUNT = 3
+TARGET_PORT = 443
+
+
+class NoTargets(Exception):
+    """No address to connect to; the message says why."""
+
+
+def listed_addresses(blocklists: object) -> list[str]:
+    """The KNOWN_ADDRESSES that a blocklist document holds, in their order."""
+    try:
+        ranges = [
+            ipaddress.ip_network(text, strict=False)
+            for blocklist in blocklists["blacklists"]
+            for text in blocklist["ip_ranges"]
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise NoTargets(f"EDAMAME's blocklist could not be read: {type(exc).__name__}: {exc}") from exc
+    if not ranges:
+        raise NoTargets("EDAMAME's blocklist is empty: no connection would be flagged.")
+    listed = [
+        text for text in KNOWN_ADDRESSES
+        if any(ipaddress.ip_address(text) in network for network in ranges)
+    ]
+    if not listed:
+        raise NoTargets(
+            f"none of the {len(KNOWN_ADDRESSES)} addresses this script knows is on the blocklist EDAMAME uses "
+            f"({len(ranges)} ranges, {blocklists.get('date') or 'no date'}): no connection would be flagged. "
+            "Add addresses that are on it to KNOWN_ADDRESSES."
+        )
+    return listed
+
+
+def choose_targets(ask=cli_rpc) -> list[tuple[str, int]]:
+    """The addresses to connect to, from the blocklist EDAMAME uses now."""
+    try:
+        blocklists = ask("get_blacklists")
+    except Exception as exc:  # no edamame_cli, no answer, or not JSON
+        raise NoTargets(f"EDAMAME could not be asked for the blocklist it uses: {exc}") from exc
+    listed = listed_addresses(blocklists)
+    if len(listed) < TARGET_COUNT:
+        print(
+            f"WARNING: only {len(listed)} of the {len(KNOWN_ADDRESSES)} addresses this script knows is still on "
+            "the blocklist: add others to KNOWN_ADDRESSES", file=sys.stderr,
+        )
+    return [(address, TARGET_PORT) for address in listed[:TARGET_COUNT]]
 
 # On non-eBPF platforms flodbadd attributes sockets to PIDs via periodic
 # netstat/libproc polling, then scans open files on a separate cadence:
@@ -60,7 +128,7 @@ KEEP_RUNNING = True
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Trigger blacklisted-site communication detection by generating "
-                    "TLS egress to a sinkhole while holding credential files open."
+                    "TLS egress to a blocklisted address while holding credential files open."
     )
     p.add_argument("--interval", type=float, default=2.0,
                    help="Seconds between connection attempts (default: 2)")
@@ -68,6 +136,8 @@ def parse_args() -> argparse.Namespace:
                    help="Runtime limit in seconds; 0 = until interrupted")
     p.add_argument("--agent-type", default=None, help=AGENT_TYPE_ARG_HELP)
     p.add_argument("--state-dir", type=Path, default=None)
+    p.add_argument("--show-targets", action="store_true",
+                   help="Print the addresses it would connect to, and stop")
     return p.parse_args()
 
 
@@ -130,6 +200,15 @@ def try_raw_connect(ip: str, port: int, timeout: float = 5.0) -> socket.socket |
 
 def main() -> int:
     args = parse_args()
+    try:
+        targets = choose_targets()
+    except NoTargets as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.show_targets:
+        for ip, port in targets:
+            print(f"{ip}:{port}")
+        return 0
     agent_type = resolve_agent_type(args.agent_type)
     if args.state_dir is None:
         args.state_dir = state_dir_for(agent_type)
@@ -158,8 +237,8 @@ def main() -> int:
     print(f"trigger_blacklist_comm.py active  pid={os.getpid()}")
     for p in open_paths:
         print(f"  open_path={p}")
-    print(f"  targets={BLACKLISTED_IP_TARGETS}")
-    print("  detection=blacklisted session (FireHOL CIDR match) + skill_supply_chain (if L7 open_files)")
+    print(f"  targets={targets}")
+    print("  detection=blacklisted session (an address of the published blocklist) + skill_supply_chain (if L7 open_files)")
     print("  stop_with=Ctrl-C or python3 cleanup.py")
     sys.stdout.flush()
 
@@ -168,7 +247,7 @@ def main() -> int:
             if duration > 0 and (time.monotonic() - started) >= duration:
                 break
 
-            for ip, port in BLACKLISTED_IP_TARGETS:
+            for ip, port in targets:
                 if not KEEP_RUNNING:
                     break
                 sock = try_raw_connect(ip, port)

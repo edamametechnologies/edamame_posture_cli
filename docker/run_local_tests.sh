@@ -77,7 +77,6 @@ for var in "${required_vars[@]}"; do
 done
 
 add_env_if_set EDAMAME_APP_SENTRY
-add_env_if_set PWNED_API_KEY
 add_env_if_set EDAMAME_TARGET
 add_env_if_set EDAMAME_CORE_TARGET
 add_env_if_set EDAMAME_CORE_SERVER

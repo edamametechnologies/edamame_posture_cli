@@ -54,6 +54,9 @@ param(
   # Promote (optional with Publish): the sha256 the downloaded Windows
   # binary must have.
   [string] $ExpectedSha256,
+  # Promote (optional with Publish): the third-party notices of that binary,
+  # already verified. Without it they are downloaded from the release.
+  [string] $NoticesFile,
   # Publish: the Chocolatey version to push first (X.Y.Z or X.Y.Z.N).
   [string] $ChocoVersion,
   # Publish: push -ChocoVersion as-is and tolerate a 409.
@@ -75,6 +78,7 @@ $ErrorActionPreference = 'Stop'
 $PackageId = 'edamame-posture'
 $Nuspec = 'chocolatey/edamame-posture.nuspec'
 $InstallScript = 'chocolatey/tools/chocolateyInstall.ps1'
+$PackageNotices = 'chocolatey/tools/third-party-notices.txt'
 $ReleaseRepo = 'edamametechnologies/edamame_posture_cli'
 $ReleaseWorkflow = 'release_others.yml'
 $PromoteWorkflow = 'publish_channels.yml'
@@ -91,6 +95,37 @@ function Get-ReleaseAssetNames([string] $v) {
 
 function Get-AssetUrl([string] $v, [string] $name) {
   "https://github.com/$ReleaseRepo/releases/download/v$v/$name"
+}
+
+# The third-party notices of the binary, in the package: the binary is
+# installed as it is, without an installer that would carry them. A release
+# made before the notices were published has none (HTTP 404): its package is
+# made without them. Any other failure stops the publication.
+function Set-PackageNotices([string] $v) {
+  Remove-Item -Force $PackageNotices -ErrorAction SilentlyContinue
+  if ($NoticesFile) {
+    Copy-Item -LiteralPath $NoticesFile -Destination $PackageNotices
+    Write-Host "Third-party notices: $NoticesFile"
+    return
+  }
+  $url = Get-AssetUrl $v "third-party-notices-edamame_posture-$v-x86_64-pc-windows-msvc.txt"
+  $attempts = 5
+  for ($i = 1; $i -le $attempts; $i++) {
+    try {
+      Invoke-WebRequest -Uri $url -OutFile $PackageNotices -UseBasicParsing
+      Write-Host "Third-party notices: $url"
+      return
+    } catch {
+      $status = 0
+      if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+      if ($status -eq 404) {
+        Write-Host "::warning::v$v publishes no third-party notices: the package is made without them."
+        return
+      }
+      if ($i -eq $attempts) { throw "reading $url failed: $($_.Exception.Message)" }
+      Start-Sleep -Seconds 10
+    }
+  }
 }
 
 # Stamps everything but the version: the URL and SHA256 of the live asset.
@@ -135,6 +170,7 @@ function Set-PackageContent([string] $v) {
   (Get-Content $InstallScript) -replace '\$url64 = .*', "`$url64 = '$url'" | Set-Content $InstallScript
   (Get-Content $InstallScript) -replace '\$checksum64 = ''.*''', "`$checksum64 = '$sha'" | Set-Content $InstallScript
   $script:PackageSha = $sha
+  Set-PackageNotices $v
 }
 
 function Set-PackageVersion([string] $cv) {

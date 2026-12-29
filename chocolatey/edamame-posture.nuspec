@@ -13,8 +13,10 @@
     <bugTrackerUrl>https://github.com/edamametechnologies/edamame_posture_cli/issues</bugTrackerUrl>
     <tags>edamame security posture cli</tags>
     <summary>EDAMAME Security posture analysis and remediation</summary>
-    <description>EDAMAME Posture is a lightweight, developer-friendly security posture assessment and remediation tool.</description>
-    <licenseUrl>https://github.com/edamametechnologies/edamame_posture_cli/blob/main/LICENSE</licenseUrl>
+    <description>EDAMAME Posture is a lightweight, developer-friendly security posture assessment and remediation tool.
+
+The source code of EDAMAME Posture is licensed under the Apache License 2.0. The distributed binaries also contain the EDAMAME core, which is distributed under EDAMAME's terms: https://www.edamame.tech/terms-of-service/terms-of-service</description>
+    <licenseUrl>https://github.com/edamametechnologies/edamame_posture_cli/blob/main/README.md#license</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <releaseNotes>https://github.com/edamametechnologies/edamame_posture_cli/releases</releaseNotes>
   </metadata>

@@ -231,11 +231,8 @@ def _summarize(samples: List[dict], duration_s: float) -> dict:
         "samples": len(samples),
         "cpu_percent_avg": _avg("cpu_percent"),
         "cpu_percent_max": _max("cpu_percent"),
-        # cpu_percent_p95 is more stable than cpu_percent_max for scenarios
-        # whose CPU profile is "steady-state idle plus periodic sub-second
-        # bursts" (e.g. hub_idle's compute_score_task PowerShell checks).
-        # Used as the gate metric for those scenarios in
-        # tests/perf/check_regression.py.
+        # For the reader. The gate computes its own statistic from the
+        # samples (_sustained_cpu in tests/perf/check_regression.py).
         "cpu_percent_p95": _p95("cpu_percent"),
         "cpu_cores_used_avg": _avg("cpu_percent") / 100.0,
         "cpu_cores_used_max": _max("cpu_percent") / 100.0,

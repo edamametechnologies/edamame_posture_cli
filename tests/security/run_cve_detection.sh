@@ -1047,8 +1047,9 @@ count_blacklisted_sessions() {
 import os, sys
 sys.path.insert(0, os.environ["TRIGGERS_DIR_ENV"])
 from _edamame_cli import cli_rpc
+from trigger_blacklist_comm import KNOWN_ADDRESSES
 
-target_ips = {"5.188.11.1", "45.95.232.1", "2.57.122.1"}
+target_ips = set(KNOWN_ADDRESSES)
 try:
     sessions = cli_rpc("get_blacklisted_sessions")
 except Exception:
@@ -1571,6 +1572,9 @@ run_one_scenario_attempt() {
     fi
     if [[ "$trigger_state" == "ended" ]] && (( attempt >= 3 )); then
       log "  trigger already ended and no detection after attempt $attempt; stopping poll"
+      # Why it ended, when it says so (its log is an artifact only).
+      grep -E '^(ERROR|WARNING): ' "$OUTPUT_DIR_ABS/${scenario}.trigger.log" 2>/dev/null \
+        | tail -n 3 | while IFS= read -r line; do log "  trigger: $line"; done || true
       break
     fi
     sleep "$POLL_INTERVAL"

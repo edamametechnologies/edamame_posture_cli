@@ -118,7 +118,8 @@ def _py_venv(where: Path) -> ActionResult:
     python = cli_path("python3", "python")
     if not python:
         return False, "python3 not found"
-    venv = where / ".venv-lab"
+    # The name most tutorials use, and a dependency-tree marker: another name hides that case.
+    venv = where / "venv"
     uv = cli_path("uv") or (str(Path.home() / ".local" / "bin" / "uv")
                             if (Path.home() / ".local" / "bin" / "uv").exists() else None)
     if run_cmd([python, "-c", "import ensurepip"], where, None, 60) == 0:

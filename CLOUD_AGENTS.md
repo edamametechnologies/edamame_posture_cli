@@ -131,18 +131,9 @@ moment it is discovered on disk, and a compromised agent cannot pause or silence
 Paseo is detected too: the Claude Code, Codex and Pi sessions it starts are read from those
 agents' own transcripts, and the agents it starts that are not in this list are not read.
 
-The matching EDAMAME agent integrations below are **optional and additive** — they do not
-provide the core monitoring. They extend it only where the host observer cannot reach:
-**off-host coverage** (the agent runs on a remote box, container, or account whose transcripts
-the host cannot read), an **in-agent action channel** (security skills, commands, and read-only
-posture/verdict views surfaced inside the agent itself), and **pre-execution tool-call
-enforcement**:
-
-- [EDAMAME for Cursor](https://github.com/edamametechnologies/edamame_cursor)
-- [EDAMAME for Claude Code](https://github.com/edamametechnologies/edamame_claude_code)
-- [EDAMAME for Claude Desktop](https://github.com/edamametechnologies/edamame_claude_desktop)
-- [EDAMAME for OpenClaw](https://github.com/edamametechnologies/edamame_openclaw)
-- [EDAMAME for Codex](https://github.com/edamametechnologies/edamame_codex)
+An agent that runs on another machine, container or account is monitored by running
+`edamame_posture` there. The former EDAMAME plugins for Cursor, Claude Code, Claude Desktop,
+OpenClaw, Codex and Hermes are closed: 2.4.0 is their last version.
 
 ## Notes and caveats
 

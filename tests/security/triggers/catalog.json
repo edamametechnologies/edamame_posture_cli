@@ -121,16 +121,16 @@
     "blacklist_comm": {
       "trigger": "trigger_blacklist_comm.py",
       "title": "Talk to a known-bad address",
-      "one_liner": "Makes a steady connection to an address on public threat-intelligence blocklists while holding a credential file open.",
+      "one_liner": "Makes a steady connection to an address on the published blocklist while holding a credential file open.",
       "reference": {
-        "name": "FireHOL IP blocklists — aggregated public threat-intelligence ranges",
+        "name": "The published blocklist that EDAMAME checks connections against",
         "year": "",
-        "url": "https://iplists.firehol.org/",
+        "url": "https://github.com/edamametechnologies/threatmodels/blob/main/blacklists-db.json",
         "kind": "technique"
       },
       "see_in_edamame": "Security > Detections shows a Skill supply chain finding, and the session is flagged as talking to a blacklisted destination.",
       "appears_within": "usually within a minute or two",
-      "talk_track": "The simplest check, and still one of the most valuable: is this machine talking to an address the security community already knows is bad? EDAMAME matches live traffic against threat-intelligence blocklists and flags the connection — and because a credential is open at the same time, raises the stakes. The demo targets published sinkhole ranges, never a live attacker.",
+      "talk_track": "The simplest check, and still one of the most valuable: is this machine talking to an address the security community already knows is bad? EDAMAME matches live traffic against threat-intelligence blocklists and flags the connection — and because a credential is open at the same time, raises the stakes. The demo connects to addresses of the published blocklist and sends them filler, never the credential.",
       "terms": [
         "c2"
       ],

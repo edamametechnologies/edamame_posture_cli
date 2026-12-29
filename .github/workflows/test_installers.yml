@@ -370,7 +370,7 @@ jobs:
           source /tmp/apt_helpers.sh
           # The repository signing key, as the README says: downloaded, its
           # fingerprint checked, then installed.
-          curl -fsSL -o "$RUNNER_TEMP/edamame.key" https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key
+          curl -fsSL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/edamame.key" https://edamame.s3.eu-west-1.amazonaws.com/repo/public.key
           fingerprint=$(gpg --show-keys --with-colons "$RUNNER_TEMP/edamame.key" | awk -F: '$1 == "fpr" { print $10; exit }')
           if [ "$fingerprint" != "D1C58B47675E486792DAFBAE42A2002B57F1A203" ]; then
             echo "::error::the repository key has the fingerprint '$fingerprint', not the documented one"
@@ -620,7 +620,7 @@ jobs:
           ASSET="edamame_posture-${VERSION}-x86_64-unknown-linux-gnu"
           URL="${REPO_BASE}/releases/download/v${VERSION}/${ASSET}"
           echo "Downloading ${URL}"
-          curl -fsSL "${URL}" -o edamame_posture
+          curl -fsSL --retry 5 --retry-delay 5 "${URL}" -o edamame_posture
           chmod +x edamame_posture
           ls -la edamame_posture
         env:
@@ -929,7 +929,7 @@ jobs:
             echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          REDIRECT="$(curl -sSI "https://github.com/edamametechnologies/edamame_posture_cli/releases/latest" \
+          REDIRECT="$(curl -sSI --retry 5 --retry-delay 5 "https://github.com/edamametechnologies/edamame_posture_cli/releases/latest" \
             | grep -i '^location:' | sed 's/location: *//i' | tr -d '\r')"
           TAG="$(printf '%s' "$REDIRECT" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
           if [[ -z "$TAG" ]]; then
@@ -951,7 +951,7 @@ jobs:
           URL="https://github.com/edamametechnologies/edamame_posture_cli/releases/download/${STEPS_REL_OUTPUTS_TAG}/$ASSET"
           echo "Downloading $URL"
           # -f so a 404 is an error rather than a saved error page.
-          curl -fsSL -o "$ASSET" "$URL"
+          curl -fsSL --retry 5 --retry-delay 5 -o "$ASSET" "$URL"
           test -s "$ASSET"
           # Presence is not evidence: a truncated or HTML body still saves to
           # disk. Require the binary to actually run.

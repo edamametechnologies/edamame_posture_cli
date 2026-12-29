@@ -27,6 +27,7 @@ name: install.sh x released binary
 #   manager. They need no release and no secret, so a pull request that
 #   touches install.sh or its suites gets their verdict before the change can
 #   go live.
+# - rehearsal: what publishes to the package repositories, against a local S3.
 
 on:
   push:
@@ -39,6 +40,12 @@ on:
       - 'chocolatey/**'
       - '.github/scripts/**'
       - '.github/workflows/install_compat.yml'
+      - '.github/workflows/publish_channels.yml'
+      - '.github/workflows/release_debs.yml'
+      - '.github/workflows/attack_simulator.yml'
+      - 'ci/rehearsal_common.sh'
+      - 'ci/s3_stand_in.py'
+      - 'ci/workflow_step.py'
   pull_request:
     paths:
       - 'install.sh'
@@ -48,6 +55,12 @@ on:
       - 'chocolatey/**'
       - '.github/scripts/**'
       - '.github/workflows/install_compat.yml'
+      - '.github/workflows/publish_channels.yml'
+      - '.github/workflows/release_debs.yml'
+      - '.github/workflows/attack_simulator.yml'
+      - 'ci/rehearsal_common.sh'
+      - 'ci/s3_stand_in.py'
+      - 'ci/workflow_step.py'
   schedule:
     - cron: '30 */6 * * *'
   workflow_dispatch:
@@ -129,6 +142,38 @@ jobs:
         run: |
           set -euo pipefail
           for suite in tests/release/*.sh; do
+            echo "::group::$suite"
+            bash "$suite"
+            echo "::endgroup::"
+          done
+
+  # The publishing scripts and steps with the real aws, deb-s3 and gpg, against
+  # a local S3 that answers as the real one does (ci/s3_stand_in.py): no
+  # secret, and nothing is published. On the image and with the deb-s3 of the
+  # jobs that publish.
+  rehearsal:
+    name: Publishing rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install deb-s3
+        run: sudo gem install deb-s3 -v 26.1.0 --no-document
+
+      - name: Unit tests of the local S3 and of the step runner
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s ci -p 'test_s3_stand_in.py'
+          python3 -m unittest discover -s ci -p 'test_workflow_step.py'
+
+      - name: Rehearse
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suite in tests/release/rehearsal/*.sh; do
             echo "::group::$suite"
             bash "$suite"
             echo "::endgroup::"
@@ -307,7 +352,7 @@ jobs:
         run: |
           set -euo pipefail
           script="$RUNNER_TEMP/install.sh"
-          code=$(curl --proto '=https' --tlsv1.2 -sSL -o "$script" -w '%{http_code}' \
+          code=$(curl --proto '=https' --tlsv1.2 -sSL --retry 5 --retry-delay 5 -o "$script" -w '%{http_code}' \
             https://github.com/edamametechnologies/edamame_posture_cli/releases/latest/download/install.sh) || code="000"
           case "$code" in
             200)
@@ -315,7 +360,7 @@ jobs:
               ;;
             404)
               echo "::warning::The latest release has no install.sh asset (HTTP 404): the action falls back to raw main"
-              curl --proto '=https' --tlsv1.2 -fsSL -o "$script" \
+              curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 5 -o "$script" \
                 https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh
               ;;
             *)
@@ -428,7 +473,7 @@ jobs:
           if [ "$LISTS" = "fresh" ]; then
             sudo apt-get update -qq
           fi
-          curl -fsSL -o "$RUNNER_TEMP/edamame-posture_${FROM}-1_amd64.deb" \
+          curl -fsSL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/edamame-posture_${FROM}-1_amd64.deb" \
             "https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v${FROM}/edamame-posture_${FROM}-1_amd64.deb"
           sudo apt-get install -y "$RUNNER_TEMP/edamame-posture_${FROM}-1_amd64.deb"
           echo '# written by an earlier install.sh run' | sudo tee -a /etc/edamame_posture.conf > /dev/null
@@ -451,7 +496,7 @@ jobs:
           FROM: ${{ matrix.from }}
         run: |
           set -euo pipefail
-          latest=$(curl -fsSI https://github.com/edamametechnologies/edamame_posture_cli/releases/latest \
+          latest=$(curl -fsSI --retry 5 --retry-delay 5 https://github.com/edamametechnologies/edamame_posture_cli/releases/latest \
             | tr -d '\r' | sed -n 's|^[Ll]ocation: .*/releases/tag/||p')
           [ -n "$latest" ] || { echo "::error::could not resolve the latest release"; exit 1; }
           installed=$(dpkg-query -W -f='${Version} ${db:Status-Abbrev}' edamame-posture)

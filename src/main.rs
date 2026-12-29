@@ -4,6 +4,7 @@ mod cancel_script;
 mod cli;
 mod daemon;
 mod gate_scope;
+mod kill_switch;
 mod service;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system_path;
@@ -899,6 +900,9 @@ fn run_base() {
             if sub_matches.get_flag("export_ai_failure_details") {
                 std::env::set_var("EDAMAME_EXPORT_AI_FAILURE_DETAILS", "force");
             }
+            // The agent kill switch modes reach the daemon through the
+            // environment; a flag that is not given leaves the stored mode.
+            kill_switch::StartRequest::from_matches(sub_matches).hand_over();
             // The Hub-managed configuration opt-in reaches the daemon (and
             // this process's core) through the environment.
             match sub_matches.get_one::<String>("accept_managed_config") {
@@ -958,6 +962,9 @@ fn run_base() {
             if sub_matches.get_flag("export_ai_failure_details") {
                 std::env::set_var("EDAMAME_EXPORT_AI_FAILURE_DETAILS", "force");
             }
+            // The agent kill switch modes reach the daemon through the
+            // environment; a flag that is not given leaves the stored mode.
+            kill_switch::StartRequest::from_matches(sub_matches).hand_over();
             // Never reports to a Hub: no managed configuration to opt in to.
             std::env::remove_var(crate::cli::ACCEPT_MANAGED_CONFIG_ENV);
 
@@ -1044,6 +1051,9 @@ fn run_base() {
             if sub_matches.get_flag("export_ai_failure_details") {
                 std::env::set_var("EDAMAME_EXPORT_AI_FAILURE_DETAILS", "force");
             }
+            // The agent kill switch modes reach the daemon through the
+            // environment; a flag that is not given leaves the stored mode.
+            kill_switch::StartRequest::from_matches(sub_matches).hand_over();
             // The Hub-managed configuration opt-in reaches the daemon (and
             // this process's core) through the environment.
             match sub_matches.get_one::<String>("accept_managed_config") {
@@ -1300,6 +1310,11 @@ fn run_base() {
         Some(("background-agentic-status", _)) => {
             initialize_core("".to_string(), false, false, false, false, false, verbose);
             exit_code = background_agentic_status();
+            is_background = true;
+        }
+        Some(("background-agent-kill-switch-status", _)) => {
+            initialize_core("".to_string(), false, false, false, false, false, verbose);
+            exit_code = kill_switch::background_agent_kill_switch_status();
             is_background = true;
         }
         Some(("background-divergence-upsert-model", sub_matches)) => {

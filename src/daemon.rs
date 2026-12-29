@@ -43,6 +43,11 @@ pub fn background_process(
         user, domain, lan_scanning, packet_capture, whitelist_display, fail_on_whitelist, fail_on_blacklist, fail_on_findings, local_traffic
     );
 
+    // The agent kill switch modes this start asked for, handed over by the
+    // launcher or the service configuration: read once, then gone from the
+    // environment.
+    let kill_switch_request = crate::kill_switch::StartRequest::take_from_env();
+
     // Before anything starts: a mode the organization's lock refuses is an
     // error, never a daemon running without the loops it was asked for.
     exit_if_managed_policy_refuses(&agentic_mode);
@@ -274,6 +279,13 @@ pub fn background_process(
             "AI Assistant mode 'disabled': leaving persisted agentic state untouched (the Assistant, attack pattern detection and divergence detection remain as last set by the operator; all three are off on a fresh install)"
         );
     }
+
+    // The agent kill switch, now that the core is up and protection is
+    // decided: hand it the modes this start asked for (none: the stored
+    // setting stays), then say in the log what it does. It is not the live
+    // gate below: the gate cancels the pipeline, the switch stops an agent's
+    // own processes and the daemon, like the job, goes on.
+    crate::kill_switch::start_in_daemon(kill_switch_request);
 
     // Loop forever as background process is running
     let mut violation_check_counter = 0u64;

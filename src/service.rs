@@ -266,6 +266,10 @@ pub(crate) struct ServiceConfig {
     pub agentic_provider: Option<String>,
     pub agentic_interval: u64,
     pub llm_api_key: Option<String>,
+    /// The agent kill switch modes (`agent_kill_switch_policy`,
+    /// `agent_kill_switch_attacks`: off, warn or enforce). A key that is
+    /// absent or empty asks nothing: the stored mode of that trigger stays.
+    pub agent_kill_switch: crate::kill_switch::StartRequest,
     /// Environment exported to the core before start (LLM and notification
     /// settings the core reads from the environment).
     pub env: Vec<(String, String)>,
@@ -370,6 +374,18 @@ impl ServiceConfig {
         cfg.fail_on_findings = is_true(&get("fail_on_findings"));
         cfg.cancel_on_violation = is_true(&get("cancel_on_violation"));
         cfg.include_local_traffic = is_true(&get("include_local_traffic"));
+
+        // The agent kill switch: each key on its own, a wrong mode refused.
+        cfg.agent_kill_switch = crate::kill_switch::StartRequest {
+            policy: crate::kill_switch::mode_from_conf(
+                crate::kill_switch::POLICY_KEY,
+                &get(crate::kill_switch::POLICY_KEY),
+            )?,
+            attacks: crate::kill_switch::mode_from_conf(
+                crate::kill_switch::ATTACKS_KEY,
+                &get(crate::kill_switch::ATTACKS_KEY),
+            )?,
+        };
 
         let mode = get("agentic_mode").to_lowercase();
         let mode = if mode.is_empty() {
@@ -593,6 +609,9 @@ impl ServiceConfig {
     /// ends, which it does not in service mode.
     fn run(self, verbose: bool) {
         self.apply_env();
+        // As the start commands do from their flags: the conf is the only
+        // source of the two modes for the service.
+        self.agent_kill_switch.hand_over();
         crate::run_background(
             self.user,
             self.domain,
@@ -1778,6 +1797,96 @@ escaped: "a \"b\" c\\d"
         .unwrap();
         assert!(cfg.fail_on_whitelist);
         assert!(cfg.whitelist.is_empty());
+    }
+
+    #[test]
+    fn agent_kill_switch_keys_are_optional_and_each_stands_alone() {
+        // The packaged template sets neither: the stored setting stays.
+        let template = ServiceConfig::from_conf(CONF_TEMPLATE, None).unwrap();
+        assert!(template.agent_kill_switch.is_empty());
+        // Absent keys (a conf written by an earlier version) and empty ones.
+        let absent = ServiceConfig::from_conf("start_capture: \"true\"\n", None).unwrap();
+        assert!(absent.agent_kill_switch.is_empty());
+        let empty = ServiceConfig::from_conf(
+            "agent_kill_switch_policy: \"\"\nagent_kill_switch_attacks: \"\" # off, warn or enforce\n",
+            None,
+        )
+        .unwrap();
+        assert!(empty.agent_kill_switch.is_empty());
+
+        for mode in crate::kill_switch::MODES {
+            let policy =
+                ServiceConfig::from_conf(&format!("agent_kill_switch_policy: \"{mode}\"\n"), None)
+                    .unwrap();
+            assert_eq!(
+                policy.agent_kill_switch,
+                crate::kill_switch::StartRequest {
+                    policy: Some(mode.to_string()),
+                    attacks: None
+                }
+            );
+            let attacks =
+                ServiceConfig::from_conf(&format!("agent_kill_switch_attacks: {mode}\n"), None)
+                    .unwrap();
+            assert_eq!(
+                attacks.agent_kill_switch,
+                crate::kill_switch::StartRequest {
+                    policy: None,
+                    attacks: Some(mode.to_string())
+                }
+            );
+        }
+        let both = ServiceConfig::from_conf(
+            "agent_kill_switch_policy: \"Enforce\"\nagent_kill_switch_attacks: 'warn'\ncancel_on_violation: \"true\"\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            both.agent_kill_switch,
+            crate::kill_switch::StartRequest {
+                policy: Some("enforce".to_string()),
+                attacks: Some("warn".to_string())
+            }
+        );
+        // The live gate's keys are read as before, beside the switch's.
+        assert!(both.cancel_on_violation);
+    }
+
+    #[test]
+    fn a_wrong_agent_kill_switch_mode_is_refused_with_the_three_modes() {
+        for (key, value) in [
+            ("agent_kill_switch_policy", "true"),
+            ("agent_kill_switch_attacks", "block"),
+        ] {
+            let refusal = ServiceConfig::from_conf(&format!("{key}: \"{value}\"\n"), None)
+                .expect_err("a wrong mode is refused");
+            assert_eq!(
+                refusal,
+                format!("{key} '{value}' is not one of off, warn, enforce")
+            );
+        }
+    }
+
+    #[test]
+    fn agent_kill_switch_keys_change_no_other_setting() {
+        let base = "edamame_user: \"runner\"\nedamame_domain: \"example.com\"\nedamame_pin: \"123456\"\nstart_capture: \"true\"\nwhitelist_name: \"github_ubuntu\"\nfail_on_blacklist: \"true\"\ncancel_on_violation: \"true\"\nagentic_mode: \"analyze\"\nllm_api_key: \"edm_test\"\nnotification_slack_bot_token: \"xoxb-test\"\nnotification_slack_channel: \"C1\"\n";
+        let without = ServiceConfig::from_conf(base, None).unwrap();
+        let with = ServiceConfig::from_conf(
+            &format!("{base}agent_kill_switch_policy: \"enforce\"\nagent_kill_switch_attacks: \"warn\"\n"),
+            None,
+        )
+        .unwrap();
+        assert!(without.agent_kill_switch.is_empty());
+        assert!(!with.agent_kill_switch.is_empty());
+        // Everything else resolves the same, the exported environment
+        // included: the modes travel apart from it.
+        assert_eq!(
+            ServiceConfig {
+                agent_kill_switch: Default::default(),
+                ..with
+            },
+            without
+        );
     }
 
     #[test]

@@ -37,5 +37,9 @@ cask "edamame-posture" do
     then edit /Library/Application Support/EDAMAME/EDAMAME-Posture/edamame_posture.conf
     and restart it with:
       sudo launchctl kickstart -k system/com.edamametechnologies.edamame-posture
+
+    The source code of EDAMAME Posture is licensed under the Apache License 2.0.
+    The distributed binaries also contain the EDAMAME core, which is distributed
+    under EDAMAME's terms: https://www.edamame.tech/terms-of-service/terms-of-service
   EOS
 end

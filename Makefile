@@ -1,4 +1,4 @@
-.PHONY: clean macos macos_release macos_debug macos_publish macos_package windows windows_debug windows_release windows_publish linux linux_debug linux_release linux_publish upgrade unused_dependencies format test completions test_divergence_demo install_provisioning
+.PHONY: clean notices macos macos_release macos_debug macos_publish macos_package windows windows_debug windows_release windows_publish linux linux_debug linux_release linux_publish upgrade unused_dependencies format test completions test_divergence_demo install_provisioning
 
 # Import and export env for edamame_core and edamame_foundation
 -include ../secrets/lambda-signature.env
@@ -56,7 +56,16 @@ linux_debug:
 linux_release:
 	cargo build --release
 
-linux_publish: linux_release
+# The Debian package carries the third-party notices of the binary it holds
+notices:
+	bash .github/scripts/third_party_notices.sh generate edamame_posture \
+	  "$$(grep '^version =' ./Cargo.toml | awk '{print $$3}' | tr -d '"')" "$$(rustc -vV | sed -n 's/^host: //p')" \
+	  --product "EDAMAME Posture" \
+	  --deb-copyright target/notices/copyright --deb-license-file debian/license.txt \
+	  --deb-license-name "Apache-2.0 and LicenseRef-EDAMAME" \
+	  --deb-source https://github.com/edamametechnologies/edamame_posture_cli
+
+linux_publish: linux_release notices
 	cargo deb
 
 linux_alpine: linux_alpine_release

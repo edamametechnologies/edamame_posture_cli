@@ -96,9 +96,11 @@ name = "edamame-posture"
 extended-description = "EDAMAME Posture service"
 maintainer = "EDAMAME Technologies"
 copyright = "EDAMAME Technologies"
-license-file = ["LICENSE", "0"]
+license-file = ["debian/license.txt", "0"]
 maintainer-scripts = "debian/"
-depends = "$auto, systemd, libglib2.0-0 | libglib2.0-0t64, libgtk-3-0 | libgtk-3-0t64"
+# Not $auto: it names the packages of the machine that makes the package.
+# deb_depends_check.sh compares this list with what the program loads.
+depends = "libc6 (>= 2.31), libgcc-s1, libpcap0.8 | libpcap0.8t64, systemd, libglib2.0-0 | libglib2.0-0t64, libgtk-3-0 | libgtk-3-0t64"
 assets = [
     { source = "target/release/edamame_posture", dest = "usr/bin/edamame_posture", mode = "0755" },
     { source = "linux/edamame_posture_daemon.sh", dest = "usr/bin/edamame_posture_daemon.sh", mode = "0755" },
@@ -113,7 +115,18 @@ assets = [
     { source = "completions/edamame_posture.bash", dest = "usr/share/bash-completion/completions/edamame_posture", mode = "0644" },
     { source = "completions/edamame_posture.fish", dest = "usr/share/fish/vendor_completions.d/edamame_posture.fish", mode = "0644" },
     { source = "completions/_edamame_posture", dest = "usr/share/zsh/vendor-completions/_edamame_posture", mode = "0644" },
+    # Written by .github/scripts/third_party_notices.sh before the package is
+    # made (`make linux_publish` does it too): the Debian copyright file with
+    # every third-party component, and the complete licence texts.
+    { source = "target/notices/copyright", dest = "usr/share/doc/edamame-posture/copyright", mode = "0644" },
+    { source = "target/notices/third-party-notices.txt", dest = "usr/share/doc/edamame-posture/third-party-notices.txt", mode = "0644" },
 ]
+
+# arm64 is built on Ubuntu 22.04 and needs its C library; the other targets are
+# built on Ubuntu 20.04 (Cross.toml).
+[package.metadata.deb.variants.arm64]
+name = "edamame-posture"
+depends = "libc6 (>= 2.34), libgcc-s1, libpcap0.8 | libpcap0.8t64, systemd, libglib2.0-0 | libglib2.0-0t64, libgtk-3-0 | libgtk-3-0t64"
 
 [build-dependencies]
 

@@ -41,6 +41,20 @@
 #   --slack-actions-channel ID     Slack actions channel ID
 #   --slack-escalations-channel ID Slack escalations channel ID
 #
+# Agent Kill Switch Options (edamame_posture 2.4.1 and later):
+#   --agent-kill-switch-policy MODE   off, warn or enforce: stop an AI agent's own
+#                                  processes when the organization's AI policy
+#                                  fails on this device because of that agent
+#   --agent-kill-switch-attacks MODE  off, warn or enforce: stop the AI agent a
+#                                  confirmed Critical attack pattern finding is
+#                                  attributed to
+#                                  warn reports what would be stopped and stops
+#                                  nothing. An option that is not given leaves the
+#                                  current setting as it is (off on a new install).
+#                                  The agent is stopped; the daemon and a CI job go
+#                                  on (--cancel-on-violation cancels the pipeline
+#                                  instead; both can be given).
+#
 # AI Environment Variables:
 #   EDAMAME_LLM_API_KEY            LLM API key for all providers (edamame, claude, openai, bedrock, mistral)
 #   EDAMAME_LLM_BASE_URL           Ollama base URL (for agentic-provider=ollama)
@@ -423,6 +437,25 @@ release_install_lock() {
 # is 2.0.2 or later (the release that added --pin-file to `start`).
 binary_reads_pin_env() {
     "$1" start --help 2>&1 | grep -q -- '--pin-file'
+}
+
+# True for a mode of the agent kill switch.
+agent_kill_switch_mode_valid() {
+    case "$1" in
+        off|warn|enforce) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# True when this run gave a mode of the agent kill switch.
+agent_kill_switch_requested() {
+    [ -n "${CONFIG_AGENT_KILL_SWITCH_POLICY:-}" ] || [ -n "${CONFIG_AGENT_KILL_SWITCH_ATTACKS:-}" ]
+}
+
+# True when the posture binary has the agent kill switch (2.4.1 or later):
+# its start commands list the flag.
+binary_has_agent_kill_switch() {
+    "$1" background-start-disconnected --help 2>&1 | grep -q -- '--agent-kill-switch-policy'
 }
 
 wait_for_daemon_ready() {
@@ -840,8 +873,9 @@ linux_service_installed() {
 #     - credentials: the supplied key lands in the slot the effective provider
 #       implies; the other slots keep their value
 #     - notification keys: supplied value, else the current one
-#   Sets SVC_AGENTIC_CHANGED=true when mode, provider, interval or any
-#   credential slot differs from the current conf.
+#     - agent kill switch modes: supplied value, else the current one
+#   Sets SVC_AGENTIC_CHANGED=true when mode, provider, interval, any
+#   credential slot or an agent kill switch mode differs from the current conf.
 # ---------------------------------------------------------------------------
 resolve_service_conf() {
     _rsc_conf="$1"
@@ -989,8 +1023,19 @@ resolve_service_conf() {
     SVC_TELEGRAM_BOT_TOKEN=$(_rsc_prev telegram_bot_token "")
     SVC_TELEGRAM_CHAT_ID=$(_rsc_prev telegram_chat_id "")
 
+    # Keys added in 2.4.1 (the agent kill switch), empty in older confs: a
+    # mode this run does not give keeps its current value.
+    _rsc_prev_kill_switch_policy=$(_rsc_prev agent_kill_switch_policy "")
+    _rsc_prev_kill_switch_attacks=$(_rsc_prev agent_kill_switch_attacks "")
+    SVC_AGENT_KILL_SWITCH_POLICY="${CONFIG_AGENT_KILL_SWITCH_POLICY:-}"
+    [ -n "$SVC_AGENT_KILL_SWITCH_POLICY" ] || SVC_AGENT_KILL_SWITCH_POLICY="$_rsc_prev_kill_switch_policy"
+    SVC_AGENT_KILL_SWITCH_ATTACKS="${CONFIG_AGENT_KILL_SWITCH_ATTACKS:-}"
+    [ -n "$SVC_AGENT_KILL_SWITCH_ATTACKS" ] || SVC_AGENT_KILL_SWITCH_ATTACKS="$_rsc_prev_kill_switch_attacks"
+
     SVC_AGENTIC_CHANGED="false"
-    if [ "$SVC_AGENTIC_MODE" != "$_rsc_prev_mode" ] || \
+    if [ "$SVC_AGENT_KILL_SWITCH_POLICY" != "$_rsc_prev_kill_switch_policy" ] || \
+       [ "$SVC_AGENT_KILL_SWITCH_ATTACKS" != "$_rsc_prev_kill_switch_attacks" ] || \
+       [ "$SVC_AGENTIC_MODE" != "$_rsc_prev_mode" ] || \
        [ "$SVC_AGENTIC_PROVIDER" != "$_rsc_prev_provider" ] || \
        [ "$SVC_AGENTIC_INTERVAL" != "$_rsc_prev_interval" ] || \
        [ "$SVC_LLM_API_KEY" != "$_rsc_prev_llm" ] || \
@@ -1033,7 +1078,8 @@ service_conf_requested() {
         [ -n "${CONFIG_LLM_API_KEY:-}" ] || [ -n "${CONFIG_LLM_BASE_URL:-}" ] || \
         [ -n "${CONFIG_LLM_MODEL:-}" ] || [ -n "${CONFIG_LLM_REGION:-}" ] || \
         [ -n "${CONFIG_SLACK_BOT_TOKEN:-}" ] || [ -n "${CONFIG_SLACK_ACTIONS_CHANNEL:-}" ] || \
-        [ -n "${CONFIG_SLACK_ESCALATIONS_CHANNEL:-}" ]
+        [ -n "${CONFIG_SLACK_ESCALATIONS_CHANNEL:-}" ] || \
+        [ -n "${CONFIG_AGENT_KILL_SWITCH_POLICY:-}" ] || [ -n "${CONFIG_AGENT_KILL_SWITCH_ATTACKS:-}" ]
 }
 
 # True when this run asks for the AI assistant.
@@ -1082,6 +1128,32 @@ include_local_traffic: "$(yaml_escape "$SVC_INCLUDE_LOCAL_TRAFFIC")"
 # - disabled: Leave them as last set (default; a fresh install has them off)
 agentic_mode: "$(yaml_escape "$SVC_AGENTIC_MODE")"
 
+EOF
+    # The agent kill switch keys are written only once a mode is set, by an
+    # option of this run or already in the conf. Without one the conf is,
+    # byte for byte, what the installer wrote before the keys existed: a
+    # re-run on a host that never asked for the kill switch rewrites nothing,
+    # and the conf's modification time, which the restart decision reads,
+    # does not move. An absent key and an empty one mean the same to the
+    # service: the stored setting is left as it is.
+    if [ -n "$SVC_AGENT_KILL_SWITCH_POLICY" ] || [ -n "$SVC_AGENT_KILL_SWITCH_ATTACKS" ]; then
+        cat <<EOF
+# ============================================================================
+# Agent Kill Switch (optional, edamame_posture 2.4.1 and later)
+# ============================================================================
+# Each key is off, warn (report what would be stopped) or enforce (stop the
+# agent's own processes; the daemon and a CI job go on). Empty: the stored
+# setting is left as it is (off on a new install).
+# - agent_kill_switch_policy: the organization's AI policy fails on this
+#   device because of an agent
+# - agent_kill_switch_attacks: a confirmed Critical attack pattern finding is
+#   attributed to an agent
+agent_kill_switch_policy: "$(yaml_escape "$SVC_AGENT_KILL_SWITCH_POLICY")"
+agent_kill_switch_attacks: "$(yaml_escape "$SVC_AGENT_KILL_SWITCH_ATTACKS")"
+
+EOF
+    fi
+    cat <<EOF
 # ============================================================================
 # LLM Provider Configuration
 # ============================================================================
@@ -3659,6 +3731,10 @@ CONFIG_FAIL_ON_FINDINGS="false"
 CONFIG_CANCEL_ON_VIOLATION="false"
 CONFIG_INCLUDE_LOCAL_TRAFFIC="false"
 CONFIG_WHITELIST=""
+# The agent kill switch modes: empty means "not given", and the current
+# setting stays.
+CONFIG_AGENT_KILL_SWITCH_POLICY=""
+CONFIG_AGENT_KILL_SWITCH_ATTACKS=""
 # Which option groups this run supplied. resolve_service_conf carries every
 # group a run leaves out over from the current service conf, so a re-run
 # (with fewer or no options) never resets the agentic mode or the key.
@@ -3720,6 +3796,20 @@ while [ $# -gt 0 ]; do
             CONFIG_INCLUDE_LOCAL_TRAFFIC="true"
             CONFIG_NETWORK_SET="true"
             shift
+            ;;
+        --agent-kill-switch-policy)
+            if ! agent_kill_switch_mode_valid "${2:-}"; then
+                error "--agent-kill-switch-policy takes off, warn or enforce (got '${2:-}')."
+            fi
+            CONFIG_AGENT_KILL_SWITCH_POLICY="$2"
+            shift 2
+            ;;
+        --agent-kill-switch-attacks)
+            if ! agent_kill_switch_mode_valid "${2:-}"; then
+                error "--agent-kill-switch-attacks takes off, warn or enforce (got '${2:-}')."
+            fi
+            CONFIG_AGENT_KILL_SWITCH_ATTACKS="$2"
+            shift 2
             ;;
         --agentic-mode)
             CONFIG_AGENTIC_MODE="$2"
@@ -5109,6 +5199,21 @@ fi
 
 info "  SHOULD_START_DAEMON: $SHOULD_START_DAEMON"
 
+# The agent kill switch needs edamame_posture 2.4.1 or later. A binary
+# without it refuses the flag, and a daemon this script starts in the
+# background would fail unseen: stop here instead.
+if agent_kill_switch_requested; then
+    if [ "$SHOULD_START_DAEMON" = "true" ]; then
+        if ! binary_has_agent_kill_switch "$RESOLVED_BINARY_PATH"; then
+            error "--agent-kill-switch-policy and --agent-kill-switch-attacks need edamame_posture 2.4.1 or later; the installed binary does not have them. Nothing was started."
+        fi
+    elif [ ! -f /etc/edamame_posture.conf ]; then
+        warn "The agent kill switch modes are applied when a daemon starts with them: this run starts none, so they were not applied."
+    elif ! binary_has_agent_kill_switch "$RESOLVED_BINARY_PATH"; then
+        warn "The agent kill switch modes are written to the service configuration; they take effect with edamame_posture 2.4.1 or later."
+    fi
+fi
+
 if [ "$SHOULD_START_DAEMON" = "true" ]; then
     info ""
     if [ "$DISCONNECTED_MODE" = "true" ]; then
@@ -5217,6 +5322,9 @@ if [ "$SHOULD_START_DAEMON" = "true" ]; then
         [ "$CONFIG_FAIL_ON_FINDINGS" = "true" ] && set -- "$@" --fail-on-findings
         [ "$CONFIG_CANCEL_ON_VIOLATION" = "true" ] && set -- "$@" --cancel-on-violation
         [ "$CONFIG_INCLUDE_LOCAL_TRAFFIC" = "true" ] && set -- "$@" --include-local-traffic
+        # The agent kill switch (checked above: this binary has the flags).
+        [ -n "$CONFIG_AGENT_KILL_SWITCH_POLICY" ] && set -- "$@" --agent-kill-switch-policy "$CONFIG_AGENT_KILL_SWITCH_POLICY"
+        [ -n "$CONFIG_AGENT_KILL_SWITCH_ATTACKS" ] && set -- "$@" --agent-kill-switch-attacks "$CONFIG_AGENT_KILL_SWITCH_ATTACKS"
         
         if [ "$CONFIG_AGENTIC_MODE" = "off" ]; then
             set -- "$@" --agentic-mode off

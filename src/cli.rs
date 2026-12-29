@@ -359,6 +359,11 @@ pub fn build_cli() -> Command {
             .about("Get the security assistant loop status"),
     )
     .subcommand(
+        Command::new("background-agent-kill-switch-status")
+            .alias("agent-kill-switch-status")
+            .about("Print the agent kill switch status of the running daemon as JSON: the two modes as set and as in force, who holds them, the agents the AI policy names and the recent stops"),
+    )
+    .subcommand(
         Command::new("background-divergence-upsert-model")
             .alias("divergence-upsert-model")
             .about("Upsert a behavioral model JSON payload for divergence detection")
@@ -1330,7 +1335,7 @@ fn read_secret_file(path: &std::path::Path, what: &str) -> Result<String, String
 }
 
 fn start_common_args() -> Vec<Arg> {
-    vec![
+    let mut args = vec![
         Arg::new("user")
             .long("user")
             .short('u')
@@ -1447,7 +1452,7 @@ fn start_common_args() -> Vec<Arg> {
             .value_parser(clap::value_parser!(u64)),
         Arg::new("cancel_on_violation")
             .long("cancel-on-violation")
-            .help("Attempt to cancel the current CI pipeline when policy violations are detected")
+            .help("Attempt to cancel the current CI pipeline when policy violations are detected (the live gate). It cancels the pipeline; the agent kill switch (--agent-kill-switch-policy, --agent-kill-switch-attacks) stops an AI agent's own processes instead and the job goes on. The two can be combined")
             .action(ArgAction::SetTrue),
         Arg::new("export_to_portal")
             .long("export-to-portal")
@@ -1459,11 +1464,14 @@ fn start_common_args() -> Vec<Arg> {
             .help("Force export of structured AI check failure details to Hub (Intune/managed fleets)")
             .env("EDAMAME_EXPORT_AI_FAILURE_DETAILS")
             .action(ArgAction::SetTrue),
-    ]
+    ];
+    // The agent kill switch: the same two flags on every start command.
+    args.extend(crate::kill_switch::start_args());
+    args
 }
 
 fn disconnected_start_args() -> Vec<Arg> {
-    vec![
+    let mut args = vec![
         Arg::new("llm_api_key")
             .long("llm-api-key")
             .short('k')
@@ -1525,7 +1533,7 @@ fn disconnected_start_args() -> Vec<Arg> {
             .value_parser(clap::value_parser!(u64)),
         Arg::new("cancel_on_violation")
             .long("cancel-on-violation")
-            .help("Attempt to cancel the current CI pipeline when policy violations are detected")
+            .help("Attempt to cancel the current CI pipeline when policy violations are detected (the live gate). It cancels the pipeline; the agent kill switch (--agent-kill-switch-policy, --agent-kill-switch-attacks) stops an AI agent's own processes instead and the job goes on. The two can be combined")
             .action(ArgAction::SetTrue),
         Arg::new("export_to_portal")
             .long("export-to-portal")
@@ -1537,7 +1545,10 @@ fn disconnected_start_args() -> Vec<Arg> {
             .help("Force export of structured AI check failure details to Hub (Intune/managed fleets)")
             .env("EDAMAME_EXPORT_AI_FAILURE_DETAILS")
             .action(ArgAction::SetTrue),
-    ]
+    ];
+    // The agent kill switch: the same two flags on every start command.
+    args.extend(crate::kill_switch::start_args());
+    args
 }
 
 #[cfg(test)]
