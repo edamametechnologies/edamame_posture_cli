@@ -1843,8 +1843,8 @@ dependencies = [
 
 [[package]]
 name = "edamame_core"
-version = "2.4.0"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#6a5750d24213934dace4f917994f23527d64fe49"
+version = "2.4.1"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#9f964df51ef5ff156c8d074027d431135e3d4c73"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1931,8 +1931,8 @@ dependencies = [
 
 [[package]]
 name = "edamame_foundation"
-version = "2.4.0"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#738c1f6f4f8f0af0d449cefcfbb2cbde81cc3f1c"
+version = "2.4.1"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#206b76bbf7c223db84504762ec3e8ed3ad5fefe5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "edamame_posture"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2357,8 +2357,8 @@ dependencies = [
 
 [[package]]
 name = "flodbadd"
-version = "2.4.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#ff0483e87d699f9f529a4914ab65ec32bb5d055c"
+version = "2.4.1"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#c2645ae0b813c9581430d1d34ab01d01308f4f88"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3992,7 +3992,7 @@ dependencies = [
 [[package]]
 name = "l7_ebpf_program"
 version = "0.1.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#ff0483e87d699f9f529a4914ab65ec32bb5d055c"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#c2645ae0b813c9581430d1d34ab01d01308f4f88"
 
 [[package]]
 name = "lazy_static"
