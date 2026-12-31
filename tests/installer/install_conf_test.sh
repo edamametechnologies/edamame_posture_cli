@@ -781,7 +781,7 @@ for line in 'agent_kill_switch_policy: "enforce"' 'agent_kill_switch_policy: ""'
     PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" upgrade 2.4.1 >/dev/null
     assert_eq "quarantine: [$line] is left as it is" "$(cat "$WORK/prerm.real.conf")" "$line"
 done
-assert_eq "quarantine: nothing is left beside the conf" "$(ls "$WORK" | grep -c '^prerm.real.conf\.')" "0"
+assert_eq "quarantine: nothing is left beside the conf" "$(find "$WORK" -name 'prerm.real.conf.*' | wc -l | tr -d ' ')" "0"
 rm -f "$WORK/prerm.conf" "$WORK/prerm.real.conf"
 : > "$WORK/prerm.calls"
 PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" remove
