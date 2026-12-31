@@ -1105,6 +1105,7 @@ sudo systemctl restart edamame_posture.service
 
 - **What is locked**: the agent's own launch programs, as EDAMAME publishes them for each agent. Never a shell, a shared runtime such as Node.js or Python, a program of the system or a program of EDAMAME. Nothing is moved, changed inside or deleted.
 - **Where it acts**: for an agent and a system where EDAMAME has measured it on real installs. Elsewhere `quarantine` acts as `enforce`, and the status says `not_validated`.
+- **On Windows** the service keeps its record of the locks in `%ProgramData%\EDAMAME`, a folder that SYSTEM or the Administrators must own. `install-service` sees to that. When the status says that another account can change the folder, run `edamame_posture install-service` again as an administrator.
 - **It is checked** every 30 seconds, and at once when a process of the agent is seen. A program made runnable again by hand, by a reinstall or by the agent's own update is locked again, and that is reported.
 - **It ends** when the AI policy passes again, when the agent is allowed again (by you, unless your organization locks the setting), when the trigger is set to another mode, or when protection is turned off. The programs get back the permissions they had.
 - **It outlives the daemon.** Stopping or restarting the daemon, or upgrading EDAMAME Posture, leaves the quarantine as it is. Removing the package (or `uninstall-service`) ends it. To end it by hand, with the daemon stopped:

@@ -1213,8 +1213,20 @@ fn uninstall_service(conf: &Path, purge: bool) -> Result<(), String> {
 mod windows_install {
     use super::{current_exe, state_dir, CONF_TEMPLATE, SERVICE_NAME};
     use std::ffi::OsString;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        CreateWellKnownSid, EqualSid, GetTokenInformation, TokenUser, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_service::service::{
         ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
         ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
@@ -1244,9 +1256,148 @@ mod windows_install {
         }
     }
 
+    /// Who owns a folder, as far as the service trusts what is in it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Owner {
+        /// SYSTEM or the Administrators.
+        Machine,
+        /// The account that runs this program.
+        Installer,
+        Another,
+    }
+
+    /// The SID of this process' account, in a buffer that starts with a
+    /// `TOKEN_USER`.
+    fn own_account() -> windows::core::Result<Vec<u64>> {
+        // More than a TOKEN_USER and the longest SID need.
+        let mut account = vec![0u64; 32];
+        let (mut token, mut size) = (HANDLE::default(), 0);
+        // SAFETY: the pseudo handle of this process, and a place for the token.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
+        // SAFETY: an open token, and a buffer of the length given.
+        let read = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(account.as_mut_ptr().cast()),
+                std::mem::size_of_val(account.as_slice()) as u32,
+                &mut size,
+            )
+        };
+        // SAFETY: the token opened above, closed once.
+        let _ = unsafe { CloseHandle(token) };
+        read.map(|()| account)
+    }
+
+    fn well_known(kind: WELL_KNOWN_SID_TYPE) -> windows::core::Result<Vec<u64>> {
+        let mut sid = vec![0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: a buffer of at least the length given.
+        unsafe {
+            CreateWellKnownSid(kind, None, PSID(sid.as_mut_ptr().cast()), &mut size)?;
+        }
+        Ok(sid)
+    }
+
+    /// Who owns the folder: read from the open folder, not from its path.
+    fn owner(folder: &std::fs::File) -> windows::core::Result<Owner> {
+        let machine = [
+            well_known(WinLocalSystemSid)?,
+            well_known(WinBuiltinAdministratorsSid)?,
+        ];
+        let account = own_account()?;
+        let (mut owner, mut descriptor) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+        // SAFETY: an open folder, and places for a descriptor and for the
+        // owner in it.
+        unsafe {
+            GetSecurityInfo(
+                HANDLE(folder.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+        }
+        .ok()?;
+        // SAFETY: two SIDs in memory that lives until after the call.
+        let is = |sid: PSID| unsafe { EqualSid(owner, sid) }.is_ok();
+        let is_machine = machine
+            .iter()
+            .any(|sid| is(PSID(sid.as_ptr().cast_mut().cast())));
+        // SAFETY: the buffer starts with a TOKEN_USER and is aligned for it.
+        let is_installer = is(unsafe { &*account.as_ptr().cast::<TOKEN_USER>() }.User.Sid);
+        // SAFETY: the descriptor the system allocated, freed once, after the
+        // last use of the owner in it.
+        unsafe { LocalFree(HLOCAL(descriptor.0)) };
+        Ok(match (is_machine, is_installer) {
+            (true, _) => Owner::Machine,
+            (false, true) => Owner::Installer,
+            (false, false) => Owner::Another,
+        })
+    }
+
+    /// Makes the folder that the EDAMAME programs of this machine share the
+    /// Administrators' own: the service keeps nothing in one that a single
+    /// account owns, the record of quarantined agents included. What an
+    /// administrator makes may be owned by that one account, so an install
+    /// hands it over; a folder of another account is left as it is.
+    fn hand_to_the_administrators(folder: &Path) -> Result<(), String> {
+        const READ_ATTRIBUTES: u32 = 0x80;
+        const READ_CONTROL: u32 = 0x2_0000;
+        const WRITE_OWNER: u32 = 0x8_0000;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const REPARSE_POINT: u32 = 0x400;
+        // The folder itself, never what a link in its place leads to.
+        let open = |access: u32| {
+            std::fs::OpenOptions::new()
+                .access_mode(READ_ATTRIBUTES | READ_CONTROL | access)
+                .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                .open(folder)
+                .map_err(|e| e.to_string())
+        };
+        let read = |folder: &std::fs::File| owner(folder).map_err(|e| e.to_string());
+        if read(&open(0)?)? == Owner::Machine {
+            return Ok(());
+        }
+        let own = open(WRITE_OWNER)?;
+        let attributes = own.metadata().map_err(|e| e.to_string())?.file_attributes();
+        if attributes & REPARSE_POINT != 0 || read(&own)? != Owner::Installer {
+            return Err("it belongs to another account".to_string());
+        }
+        let administrators = well_known(WinBuiltinAdministratorsSid).map_err(|e| e.to_string())?;
+        // SAFETY: an open folder, and a SID in memory that lives until after
+        // the call.
+        unsafe {
+            SetSecurityInfo(
+                HANDLE(own.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                PSID(administrators.as_ptr().cast_mut().cast()),
+                None,
+                None,
+                None,
+            )
+        }
+        .ok()
+        .map_err(|e| e.to_string())
+    }
+
     fn ensure_conf(conf: &Path) -> Result<(), String> {
         let dir = state_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+        if let Some(shared) = dir.parent() {
+            if let Err(e) = hand_to_the_administrators(shared) {
+                eprintln!(
+                    "Warning: {0} is not owned by the Administrators ({e}): the service cannot quarantine an agent. \
+                     If you trust what is in it, run: icacls \"{0}\" /setowner *S-1-5-32-544",
+                    shared.display()
+                );
+            }
+        }
         restrict_acl(&dir, true)?;
         if let Some(parent) = conf.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
@@ -1415,6 +1566,80 @@ mod windows_install {
             let _ = std::fs::remove_file(&target);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A folder of one test, removed with it.
+        struct Made(PathBuf);
+
+        impl Drop for Made {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// A folder this test made, owned by `account`; `None` where the test
+        /// does not run as an administrator.
+        fn owned_by(account: &str, test: &str) -> Option<Made> {
+            let name = format!("edamame-owner-{test}-{}", std::process::id());
+            let made = Made(std::env::temp_dir().join(name));
+            std::fs::create_dir(&made.0).unwrap();
+            std::fs::write(made.0.join("conf"), "kept").unwrap();
+            let done = std::process::Command::new("icacls")
+                .arg(&made.0)
+                .args(["/setowner", account])
+                .output()
+                .unwrap();
+            if !done.status.success() {
+                println!("SKIPPED: not run as an administrator");
+                return None;
+            }
+            Some(made)
+        }
+
+        fn owner_now(folder: &Path) -> Owner {
+            let folder = std::fs::OpenOptions::new()
+                .access_mode(0x2_0080)
+                .custom_flags(0x0200_0000)
+                .open(folder)
+                .unwrap();
+            owner(&folder).unwrap()
+        }
+
+        #[test]
+        fn the_installers_folder_becomes_the_administrators() {
+            let me = format!(
+                "{}\\{}",
+                std::env::var("USERDOMAIN").unwrap(),
+                std::env::var("USERNAME").unwrap()
+            );
+            let Some(made) = owned_by(&me, "installer") else {
+                return;
+            };
+            let folder = &made.0;
+            assert_eq!(owner_now(folder), Owner::Installer);
+            assert_eq!(hand_to_the_administrators(folder), Ok(()));
+            assert_eq!(owner_now(folder), Owner::Machine);
+            // Again, as at every install.
+            assert_eq!(hand_to_the_administrators(folder), Ok(()));
+            assert_eq!(
+                std::fs::read_to_string(folder.join("conf")).unwrap(),
+                "kept"
+            );
+        }
+
+        #[test]
+        fn a_folder_of_another_account_is_left_as_it_is() {
+            let Some(made) = owned_by("*S-1-5-32-545", "another") else {
+                return;
+            };
+            let folder = &made.0;
+            assert!(hand_to_the_administrators(folder).is_err());
+            assert_eq!(owner_now(folder), Owner::Another);
+        }
     }
 }
 
