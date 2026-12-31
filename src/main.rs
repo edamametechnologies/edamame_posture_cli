@@ -1825,6 +1825,11 @@ fn run_base() {
             exit_code = background_clear_file_events();
             is_background = true;
         }
+        // Neither the core nor a daemon: the package's removal runs it after
+        // the daemon stopped.
+        Some((kill_switch::RELEASE_ALL_COMMAND, _)) => {
+            exit_code = kill_switch::agent_quarantine_release_all();
+        }
         // Native service: service-run / install-service / uninstall-service
         Some((name, sub_matches)) if service::is_service_command(name) => {
             exit_code = service::run_command(name, sub_matches, verbose);

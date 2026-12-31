@@ -88,11 +88,15 @@ include_local_traffic="$(get_config_value "include_local_traffic")"
 agent_kill_switch_policy="$(get_config_value "agent_kill_switch_policy" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 agent_kill_switch_attacks="$(get_config_value "agent_kill_switch_attacks" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 for kill_switch_setting in "agent_kill_switch_policy:$agent_kill_switch_policy" "agent_kill_switch_attacks:$agent_kill_switch_attacks"; do
-  case "${kill_switch_setting#*:}" in
-    ""|off|warn|enforce)
+  case "$kill_switch_setting" in
+    *:|*:off|*:warn|*:enforce|agent_kill_switch_policy:quarantine)
       ;;
     *)
-      echo "${kill_switch_setting%%:*} '${kill_switch_setting#*:}' in $CONF is not one of off, warn, enforce"
+      kill_switch_modes="off, warn, enforce"
+      if [ "${kill_switch_setting%%:*}" = "agent_kill_switch_policy" ]; then
+        kill_switch_modes="$kill_switch_modes, quarantine"
+      fi
+      echo "${kill_switch_setting%%:*} '${kill_switch_setting#*:}' in $CONF is not one of $kill_switch_modes"
       exit 1
       ;;
   esac

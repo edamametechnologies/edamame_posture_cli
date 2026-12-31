@@ -42,9 +42,12 @@
 #   --slack-escalations-channel ID Slack escalations channel ID
 #
 # Agent Kill Switch Options (edamame_posture 2.4.1 and later):
-#   --agent-kill-switch-policy MODE   off, warn or enforce: stop an AI agent's own
-#                                  processes when the organization's AI policy
-#                                  fails on this device because of that agent
+#   --agent-kill-switch-policy MODE   off, warn, enforce or quarantine: stop an AI
+#                                  agent's own processes when the organization's
+#                                  AI policy fails on this device because of that
+#                                  agent. quarantine (edamame_posture 2.4.2 and
+#                                  later) also makes the agent's own programs
+#                                  non-runnable until the policy passes again
 #   --agent-kill-switch-attacks MODE  off, warn or enforce: stop the AI agent a
 #                                  confirmed Critical attack pattern finding is
 #                                  attributed to
@@ -439,12 +442,17 @@ binary_reads_pin_env() {
     "$1" start --help 2>&1 | grep -q -- '--pin-file'
 }
 
-# True for a mode of the agent kill switch.
+# True for a mode of the agent kill switch, either trigger.
 agent_kill_switch_mode_valid() {
     case "$1" in
         off|warn|enforce) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# True for a mode of the policy trigger, which also takes quarantine.
+agent_kill_switch_policy_mode_valid() {
+    [ "$1" = "quarantine" ] || agent_kill_switch_mode_valid "$1"
 }
 
 # True when this run gave a mode of the agent kill switch.
@@ -456,6 +464,19 @@ agent_kill_switch_requested() {
 # its start commands list the flag.
 binary_has_agent_kill_switch() {
     "$1" background-start-disconnected --help 2>&1 | grep -q -- '--agent-kill-switch-policy'
+}
+
+# True when the posture binary can quarantine an agent (2.4.2 or later): it
+# has the command that ends every quarantine.
+binary_has_agent_quarantine() {
+    "$1" agent-quarantine-release-all --help >/dev/null 2>&1
+}
+
+# True unless this run asks for a quarantine the installed binary does not
+# have. A 2.4.1 service refuses the mode and does not start: this is checked
+# before the mode is written anywhere.
+agent_quarantine_supported() {
+    [ "${CONFIG_AGENT_KILL_SWITCH_POLICY:-}" != "quarantine" ] || binary_has_agent_quarantine "$1"
 }
 
 wait_for_daemon_ready() {
@@ -1143,7 +1164,9 @@ EOF
 # ============================================================================
 # Each key is off, warn (report what would be stopped) or enforce (stop the
 # agent's own processes; the daemon and a CI job go on). Empty: the stored
-# setting is left as it is (off on a new install).
+# setting is left as it is (off on a new install). agent_kill_switch_policy
+# also takes quarantine (edamame_posture 2.4.2 and later): enforce, and the
+# agent's own programs are non-runnable until the policy passes again.
 # - agent_kill_switch_policy: the organization's AI policy fails on this
 #   device because of an agent
 # - agent_kill_switch_attacks: a confirmed Critical attack pattern finding is
@@ -3798,8 +3821,8 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --agent-kill-switch-policy)
-            if ! agent_kill_switch_mode_valid "${2:-}"; then
-                error "--agent-kill-switch-policy takes off, warn or enforce (got '${2:-}')."
+            if ! agent_kill_switch_policy_mode_valid "${2:-}"; then
+                error "--agent-kill-switch-policy takes off, warn, enforce or quarantine (got '${2:-}')."
             fi
             CONFIG_AGENT_KILL_SWITCH_POLICY="$2"
             shift 2
@@ -5124,6 +5147,12 @@ if [ -n "$PATH_BINARY_PATH" ] && [ "$PATH_BINARY_PATH" != "$RESOLVED_BINARY_PATH
     SHADOW_VERSION=$("$PATH_BINARY_PATH" --version 2>/dev/null | head -n 1 || true)
     warn "Another edamame_posture comes first on PATH: $PATH_BINARY_PATH (${SHADOW_VERSION:-version unknown})."
     warn "  This installation is $RESOLVED_BINARY_PATH; a plain 'edamame_posture' command reaches the other copy. Remove it, or put $(dirname "$RESOLVED_BINARY_PATH") first on PATH."
+fi
+
+# Before the mode reaches the service configuration: a 2.4.1 service refuses
+# it and would not start.
+if ! agent_quarantine_supported "$RESOLVED_BINARY_PATH"; then
+    error "--agent-kill-switch-policy quarantine needs edamame_posture 2.4.2 or later; the installed binary does not have it. Nothing was configured or started."
 fi
 
 # Configure service only if needed

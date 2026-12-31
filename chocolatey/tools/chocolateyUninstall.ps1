@@ -8,6 +8,12 @@ if ((Test-Path $fileFullPath) -and (Get-Service -Name 'edamame_posture' -ErrorAc
     & $fileFullPath uninstall-service
 }
 
+# An AI agent the agent kill switch quarantined runs again: a daemon started
+# without the service (`edamame_posture start`) may have quarantined it.
+if (Test-Path $fileFullPath) {
+    & $fileFullPath agent-quarantine-release-all
+}
+
 # Remove the binary file if it exists
 if (Test-Path $fileFullPath) {
     Remove-Item $fileFullPath -Force -ErrorAction SilentlyContinue

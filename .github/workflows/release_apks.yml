@@ -331,7 +331,7 @@ jobs:
           arch="ARCH_PLACEHOLDER"
           license="Apache-2.0 AND LicenseRef-EDAMAME"
           options="!check"
-          install="$pkgname.post-install"
+          install="$pkgname.post-install $pkgname.pre-deinstall"
           
           package() {
               install -Dm755 "$startdir/edamame_posture" "$pkgdir/usr/bin/edamame_posture"
@@ -348,6 +348,15 @@ jobs:
               rc-update add edamame_posture default 2>/dev/null || true
           fi
           rc-service edamame_posture start 2>/dev/null || true
+          exit 0
+          EOF
+
+          # Runs before the files are removed, never at an upgrade: an AI
+          # agent the kill switch quarantined runs again.
+          cat > edamame-posture.pre-deinstall << 'EOF'
+          #!/bin/sh
+          rc-service edamame_posture stop 2>/dev/null || true
+          /usr/bin/edamame_posture agent-quarantine-release-all || true
           exit 0
           EOF
           

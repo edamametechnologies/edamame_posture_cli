@@ -93,7 +93,16 @@ pub fn run_command(name: &str, matches: &ArgMatches, verbose: bool) -> i32 {
     let result = match name {
         SERVICE_RUN => return service_run(conf, verbose),
         INSTALL_SERVICE => install_service(&conf, matches.get_flag("no_start")),
-        UNINSTALL_SERVICE => uninstall_service(&conf, matches.get_flag("purge")),
+        UNINSTALL_SERVICE => {
+            let removed = uninstall_service(&conf, matches.get_flag("purge"));
+            if removed.is_ok() {
+                // No daemon is left to lift a quarantine: end every one. What
+                // could not be released is said, and does not undo the
+                // removal.
+                crate::kill_switch::agent_quarantine_release_all();
+            }
+            removed
+        }
         _ => Err(format!("unknown service command {}", name)),
     };
     match result {
@@ -1814,7 +1823,7 @@ escaped: "a \"b\" c\\d"
         .unwrap();
         assert!(empty.agent_kill_switch.is_empty());
 
-        for mode in crate::kill_switch::MODES {
+        for mode in crate::kill_switch::POLICY_MODES {
             let policy =
                 ServiceConfig::from_conf(&format!("agent_kill_switch_policy: \"{mode}\"\n"), None)
                     .unwrap();
@@ -1825,6 +1834,8 @@ escaped: "a \"b\" c\\d"
                     attacks: None
                 }
             );
+        }
+        for mode in crate::kill_switch::ATTACK_MODES {
             let attacks =
                 ServiceConfig::from_conf(&format!("agent_kill_switch_attacks: {mode}\n"), None)
                     .unwrap();
@@ -1853,17 +1864,23 @@ escaped: "a \"b\" c\\d"
     }
 
     #[test]
-    fn a_wrong_agent_kill_switch_mode_is_refused_with_the_three_modes() {
-        for (key, value) in [
-            ("agent_kill_switch_policy", "true"),
-            ("agent_kill_switch_attacks", "block"),
+    fn a_wrong_agent_kill_switch_mode_is_refused_with_the_modes_of_the_trigger() {
+        for (key, value, modes) in [
+            (
+                "agent_kill_switch_policy",
+                "true",
+                "off, warn, enforce, quarantine",
+            ),
+            ("agent_kill_switch_attacks", "block", "off, warn, enforce"),
+            (
+                "agent_kill_switch_attacks",
+                "quarantine",
+                "off, warn, enforce",
+            ),
         ] {
             let refusal = ServiceConfig::from_conf(&format!("{key}: \"{value}\"\n"), None)
                 .expect_err("a wrong mode is refused");
-            assert_eq!(
-                refusal,
-                format!("{key} '{value}' is not one of off, warn, enforce")
-            );
+            assert_eq!(refusal, format!("{key} '{value}' is not one of {modes}"));
         }
     }
 

@@ -1050,15 +1050,16 @@ fi
 | `--agent-kill-switch-policy MODE` | The organization's AI policy check fails on this device, and a cause of the failure names the agent (the agent itself, or for instance an MCP server it uses). The verdict comes from EDAMAME Hub: this trigger needs a daemon connected to a domain (`start`, `foreground-start`). |
 | `--agent-kill-switch-attacks MODE` | A confirmed Critical attack pattern finding is attributed to the agent. The findings are the attack pattern detector's, and a finding is confirmed by the model that adjudicates them: this trigger needs the detector to run and a model configured (EDAMAME Portal or your own), with an adjudication mode other than `deterministic`. |
 
-**The three modes**, in lower case:
+**The modes**, in lower case:
 
 | Mode | What the daemon does |
 |------|----------------------|
 | `off` | Nothing: the trigger is off |
 | `warn` | Reports the agent and what it would stop; stops nothing |
 | `enforce` | Stops the agent's own processes |
+| `quarantine` | The policy trigger only, from EDAMAME Posture 2.4.2: what `enforce` does, and the agent's own programs are made non-runnable until the cause is fixed. See [Quarantine](#quarantine) |
 
-Any other value is refused when the command line is read, with the three modes. Start with `warn` to see what `enforce` would stop.
+Any other value is refused when the command line is read, with the modes the flag takes. Start with `warn` to see what `enforce` would stop.
 
 ```bash
 # Connected (the PIN in EDAMAME_PIN): stop an agent the AI policy names, only report on attacks
@@ -1083,10 +1084,44 @@ edamame_posture agent-kill-switch-status
 
 **The kill switch is in force only while agentic protection is on**: the AI Assistant (`--agentic-mode auto` or `analyze`), the attack pattern detector or the divergence engine runs. With protection off, the modes are kept and nothing is stopped; the status and the log say so, and the log says it again when protection comes on.
 
+**Whose agents, on Linux**: a daemon that runs as root looks for the AI agents installed in one account's home directory, the account that is logged in. When nobody is logged in, or several accounts are, it looks in the home directory of its own `HOME`, which is root's. On a server where agents run in an account that does not log in, name that account's home directory in the service. The daemon's own settings stay where they are.
+
+```bash
+sudo systemctl edit edamame_posture.service
+# In the editor, then save:
+#   [Service]
+#   Environment=HOME=/home/<USER>
+sudo systemctl restart edamame_posture.service
+```
+
 **What happens to an agent**:
 
 - **Policy trigger**: the first time, the agent gets a notice (60 seconds, `notice_secs` in the status), then it is stopped. From then on it is blocked: it is stopped each time it starts, until the cause is fixed and EDAMAME Hub gives a passing verdict. A daemon that cannot reach the Hub lifts no block.
 - **Attacks trigger**: the agent the finding is attributed to is stopped once for that finding, at once, or after the same notice when stopping it closes the application it runs in.
+
+#### Quarantine
+
+`enforce` stops an agent a few seconds after it starts. `--agent-kill-switch-policy quarantine` also keeps it from starting: once the agent is stopped, the daemon takes the permission to run away from the agent's own programs, and starting the agent then fails with "permission denied" (Linux, macOS) or "access denied" (Windows).
+
+- **What is locked**: the agent's own launch programs, as EDAMAME publishes them for each agent. Never a shell, a shared runtime such as Node.js or Python, a program of the system or a program of EDAMAME. Nothing is moved, changed inside or deleted.
+- **Where it acts**: for an agent and a system where EDAMAME has measured it on real installs. Elsewhere `quarantine` acts as `enforce`, and the status says `not_validated`.
+- **It is checked** every 30 seconds, and at once when a process of the agent is seen. A program made runnable again by hand, by a reinstall or by the agent's own update is locked again, and that is reported.
+- **It ends** when the AI policy passes again, when the agent is allowed again (by you, unless your organization locks the setting), when the trigger is set to another mode, or when protection is turned off. The programs get back the permissions they had.
+- **It outlives the daemon.** Stopping or restarting the daemon, or upgrading EDAMAME Posture, leaves the quarantine as it is. Removing the package (or `uninstall-service`) ends it. To end it by hand, with the daemon stopped:
+
+```bash
+sudo edamame_posture agent-quarantine-release-all
+```
+
+The command says how many programs were released and exits non-zero when one is left or could not be reached. A daemon that runs with the trigger still at `quarantine` locks them again within a minute.
+
+A program in a folder that is not there at that moment (a home directory that is not mounted, for example) stays locked, and removing the package does not change that. The command names the place it had when it was locked. Once the folder is back, any one of these releases it:
+
+- run the command again;
+- if the package is gone, install it again: the daemon releases the program when it starts;
+- by hand, on the file itself. Linux: `chmod a+x FILE`, then `setfattr -x user.edamame.agent-quarantine FILE`. macOS: `chmod a+x FILE`, then `xattr -d com.edamametechnologies.agent-quarantine FILE`. Windows: remove the entry that denies `Everyone` the right to execute the file, in its security settings.
+
+An administrator of the machine can always undo a quarantine: it keeps an agent out of use and shows who tries to bring it back, it is not a barrier against someone who controls the machine.
 
 **How it differs from `--cancel-on-violation`**:
 
@@ -1105,8 +1140,11 @@ The two are independent and can be combined; `--cancel-on-violation` and the `--
 | `policy_mode`, `attack_mode` | The modes as set |
 | `policy_effective`, `attack_effective` | The modes in force now (`off` while something holds the switch off) |
 | `managed`, `locked` | Your organization sets a mode, and locks it |
-| `state`, `state_detail` | `ready`; `inactive` (both modes off, or protection off); `degraded` (the running agents cannot be read); `cannot_tell` (a trigger cannot do its work: the AI policy check gave no verdict, or nothing can confirm an attack pattern finding because the detector is off or no model adjudicates). `state_detail` says which |
-| `blocked` | The agents the policy names: `notice`, `blocked`, or `would_block` in `warn` mode |
+| `state`, `state_detail` | `ready`; `inactive` (both modes off, or protection off); `degraded` (the running agents cannot be read, an agent has no stop plan on this platform, or the lock of a blocked agent is not in force); `cannot_tell` (a trigger cannot do its work: the AI policy check gave no verdict or its first answer has not come yet, or nothing can confirm an attack pattern finding because the detector is off or no model adjudicates). `state_detail` says which |
+| `blocked` | The agents the policy names: `notice`, `blocked`, `quarantined`, or `would_block` in `warn` mode |
+| `blocked[].quarantine`, `blocked[].quarantine_detail` | In `quarantine` mode, the state of the lock: `applied`, or why it is not (fully) in force (`wanted`, `partial`, `failed`, `not_validated`, `unsupported`, `cannot_tell`). An agent whose lock is not in force stays `blocked` |
+| `blocked[].quarantine_files`, `blocked[].quarantine_restored` | The programs locked now, and how many times a lock was undone and applied again |
+| `quarantine_releases_pending` | Agents that may run again and whose programs are still locked: the removal is tried again until it is done |
 | `recent_stops` | The last stops, with the number of processes and the `outcome`: `stopped`, `forced`, `partly`, `refused`, `failed`, or `would_stop` in `warn` mode |
 
 A `state` of `degraded` or `cannot_tell` means the kill switch could not do its work: do not read it as "nothing to stop".
@@ -1129,6 +1167,7 @@ Kill switch: block lifted: claude_code may run again
 - The kill switch stops an agent a few seconds after it starts. It does not prevent the start: what the agent did in those seconds is done.
 - On Linux and Windows an agent is identified by its name; on macOS by its name or its code signature. A program that runs under another name is not recognized as the agent.
 - On macOS and Linux the agent's processes are asked to end, and those that still run 5 seconds later are killed (outcome `forced`). On Windows they are terminated at once, without a request to quit. Either way, what the agent had not saved is lost.
+- On Windows, a stop by the policy trigger also ends the background service that Claude Desktop installs (`CoworkVMService`), which would otherwise go on after the application. The daemon starts it again when the agent is allowed again, if the daemon ended it. When EDAMAME Posture is removed while the agent is blocked, the service stays off until Windows starts again or an administrator starts it. Available from EDAMAME Posture 2.4.2.
 - A daemon that does not run as root (as an administrator on Windows) cannot stop an agent that runs under another account. The stop is then recorded with the outcome `refused` and the log says so; it is not reported as stopped.
 - When the daemon cannot read the running agents, or the AI policy check gives no verdict, nothing is stopped and no block is lifted. The status and the log say it.
 - With Slack or Telegram, at most 12 notifications of one kind are sent in 10 minutes; when there are more, one message says that the next ones are held back. The status and the log still hold them all. A notification that could not be sent is not sent again.
@@ -1920,6 +1959,7 @@ For completeness, here is a list of EDAMAME Posture CLI subcommands with detaile
 - **stop** (alias for **background-stop**) – Stop a running background monitoring process.
 - **status** (alias for **background-status**) – Check the status of the background monitoring process.
 - **agent-kill-switch-status** (alias for **background-agent-kill-switch-status**) – Print the agent kill switch's status from the background process as JSON: the modes as set and in force, the agents the AI policy names, the last stops. Exits 0; non-zero when no background process answers. See [Agent Kill Switch](#5-agent-kill-switch).
+- **agent-quarantine-release-all** – Make every program the agent kill switch quarantined runnable again. Requires admin privileges (an ordinary account releases only what a daemon it runs itself quarantined, and the command then exits non-zero); needs no background process. Exits non-zero when a program is left. See [Quarantine](#quarantine).
 - **logs** (alias for **background-logs**) – Display logs from the background process.
 - **get-sessions** (alias for **background-get-sessions**) `--fail-on-whitelist` `--fail-on-blacklist` `--fail-on-anomalous` `[--since <RFC3339>]` – Report network sessions and optionally fail the command when violations are detected. Combine with `--zeek-format` or `--include-local-traffic` to adjust output. Returns exit code 0 when no fatal violations are detected, 1 when any selected fail-on condition is met (blacklisted or anomalous sessions the daemon saw before the capture stopped count), 2 when no condition is met and a selected check cannot be certified (`--fail-on-whitelist` with a whitelist active while the capture is not running; `--fail-on-blacklist` or `--fail-on-anomalous` with no such session held while the capture is not running, or when the daemon does not answer their check; a session list the daemon does not answer also exits 2), 3 when `--since` is not an RFC 3339 date-time or is in the future. With `--since`, only the sessions last active at or after it fail a check; older ones are printed as warnings. While the anomaly model still warms up, `--fail-on-anomalous` with no anomalous session held exits 0 and says on stderr that no session was judged yet. With any `--fail-on-*` flag the daemon runs a capture pass first (up to 30 s); when it cannot, one line on stderr says so and the exit code does not change.
 - **get-exceptions** (alias for **background-get-exceptions**) `[ZEEK_FORMAT]` `[LOCAL_TRAFFIC]` – Report network sessions that don't conform to whitelist rules. Exits 0 whatever it finds (use `get-sessions --fail-on-whitelist` as a gate). With the packet capture not running it checks nothing, prints no session and says so on stderr: an empty output then does not mean every session conforms.
@@ -2007,7 +2047,7 @@ edamame_posture start \
 - `AGENTIC_MODE`: `auto`, `analyze`, or `disabled` (default: `disabled`)
 - `AGENTIC_PROVIDER`: `edamame`, `claude`, `openai`, `ollama`, `bedrock`, `mistral`, or `none`
 - `AGENTIC_INTERVAL`: Interval in seconds between processing runs (default: `3600`)
-- `--agent-kill-switch-policy` / `--agent-kill-switch-attacks` `MODE`: `off`, `warn` or `enforce` (not given: the stored setting is left as it is). See [Agent Kill Switch](#5-agent-kill-switch)
+- `--agent-kill-switch-policy` / `--agent-kill-switch-attacks` `MODE`: `off`, `warn` or `enforce`, and for the policy trigger also `quarantine` (not given: the stored setting is left as it is). See [Agent Kill Switch](#5-agent-kill-switch)
 
 **Note:** CLI/daemon context supports `auto` (execute) and `analyze` (analyze & recommend without execution) in addition to `disabled`. The `semi` and `manual` modes still require interactive confirmation and remain exclusive to the GUI app (edamame_security).
 
