@@ -23,20 +23,34 @@ use edamame_core::core_notifications::{
     NotificationSeverity,
 };
 use edamame_core::core_system_notifications::{
-    KIND_KILL_SWITCH_DEGRADED, KIND_KILL_SWITCH_NOTICE, KIND_KILL_SWITCH_STOPPED,
-    KIND_KILL_SWITCH_SWITCHED_OFF, KIND_KILL_SWITCH_WOULD_STOP,
+    KIND_KILL_SWITCH_DEGRADED, KIND_KILL_SWITCH_NOTICE, KIND_KILL_SWITCH_QUARANTINED,
+    KIND_KILL_SWITCH_QUARANTINE_LIFTED, KIND_KILL_SWITCH_QUARANTINE_RESTORED,
+    KIND_KILL_SWITCH_STOPPED, KIND_KILL_SWITCH_SWITCHED_OFF, KIND_KILL_SWITCH_WOULD_STOP,
+};
+use edamame_foundation::process_control::{
+    release_every_quarantine, AgentQuarantineReport, AGENT_QUARANTINE_UNSUPPORTED, QUARANTINE_AWAY,
+    QUARANTINE_MACOS_REFUSES, QUARANTINE_MISSING, QUARANTINE_OPEN,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-/// The three positions of each trigger.
-pub const MODES: [&str; 3] = ["off", "warn", "enforce"];
+/// The positions of the policy trigger.
+pub const POLICY_MODES: [&str; 4] = ["off", "warn", "enforce", "quarantine"];
+/// The positions of the attack trigger. No quarantine there: an attack stop
+/// ends with the run, so nothing would say when a quarantine is over.
+pub const ATTACK_MODES: [&str; 3] = ["off", "warn", "enforce"];
 
 /// The clap ids of the two start flags, also the keys of the service
 /// configuration file.
 pub const POLICY_KEY: &str = "agent_kill_switch_policy";
 pub const ATTACKS_KEY: &str = "agent_kill_switch_attacks";
+
+/// The command that removes every quarantine, run by the package scripts.
+pub const RELEASE_ALL_COMMAND: &str = "agent-quarantine-release-all";
+
+/// What the release says when no lock is found anywhere.
+const NOTHING_QUARANTINED: &str = "Agent quarantine: no program is quarantined";
 
 /// How a start hands the two modes to the daemon it starts: the launcher
 /// and the native service set them, the daemon reads them once and removes
@@ -58,7 +72,7 @@ const NOTIFICATIONS_READ: usize = 100;
 const RELAY_MAX_PER_KIND: usize = 12;
 const RELAY_WINDOW: Duration = Duration::from_secs(600);
 
-const POLICY_HELP: &str = "Agent kill switch, AI policy trigger: off, warn or enforce. enforce stops an AI agent's own processes when the organization's AI policy fails on this device because of that agent (after a notice, and again each time the agent starts); warn only reports what would be stopped. An agent is stopped a few seconds after it starts, not prevented from starting. Unlike --cancel-on-violation, which cancels the pipeline, this stops the agent and the job goes on; the two can be combined. Without this flag the stored setting is left as it is (off on a new install)";
+const POLICY_HELP: &str = "Agent kill switch, AI policy trigger: off, warn, enforce or quarantine. enforce stops an AI agent's own processes when the organization's AI policy fails on this device because of that agent (after a notice, and again each time the agent starts); warn only reports what would be stopped. With enforce an agent is stopped a few seconds after it starts, not prevented from starting; quarantine does what enforce does and also makes the agent's own programs non-runnable until the policy passes again or the agent is allowed, on the platforms where this was measured for that agent (elsewhere it acts as enforce, and the status says so). Unlike --cancel-on-violation, which cancels the pipeline, this stops the agent and the job goes on; the two can be combined. Without this flag the stored setting is left as it is (off on a new install)";
 const ATTACKS_HELP: &str = "Agent kill switch, attack trigger: off, warn or enforce. enforce stops the AI agent a confirmed Critical attack pattern finding is attributed to, at once, or after a notice when stopping it closes the application it runs in (that run only: the agent may be started again); warn only reports it. Needs the attack pattern detector to run. Without this flag the stored setting is left as it is (off on a new install)";
 
 /// The two flags of every start command.
@@ -68,13 +82,22 @@ pub fn start_args() -> Vec<Arg> {
             .long("agent-kill-switch-policy")
             .value_name("MODE")
             .help(POLICY_HELP)
-            .value_parser(MODES),
+            .value_parser(POLICY_MODES),
         Arg::new(ATTACKS_KEY)
             .long("agent-kill-switch-attacks")
             .value_name("MODE")
             .help(ATTACKS_HELP)
-            .value_parser(MODES),
+            .value_parser(ATTACK_MODES),
     ]
+}
+
+/// The positions the trigger of a configuration key takes.
+pub fn modes_of(key: &str) -> &'static [&'static str] {
+    if key == POLICY_KEY {
+        &POLICY_MODES
+    } else {
+        &ATTACK_MODES
+    }
 }
 
 /// A mode as the service configuration file gives it: empty is "not set",
@@ -84,14 +107,15 @@ pub fn mode_from_conf(key: &str, value: &str) -> Result<Option<String>, String> 
     if mode.is_empty() {
         return Ok(None);
     }
-    if MODES.contains(&mode.as_str()) {
+    let modes = modes_of(key);
+    if modes.contains(&mode.as_str()) {
         Ok(Some(mode))
     } else {
         Err(format!(
             "{} '{}' is not one of {}",
             key,
             value.trim(),
-            MODES.join(", ")
+            modes.join(", ")
         ))
     }
 }
@@ -132,16 +156,16 @@ impl StartRequest {
     /// The daemon's side of [`Self::hand_over`]: read once, then gone from
     /// the environment. A value that is not a mode is not a request.
     pub fn take_from_env() -> Self {
-        let take = |name: &str| {
+        let take = |name: &str, modes: &[&str]| {
             let value = std::env::var(name).ok();
             std::env::remove_var(name);
             value
                 .map(|v| v.trim().to_lowercase())
-                .filter(|v| MODES.contains(&v.as_str()))
+                .filter(|v| modes.contains(&v.as_str()))
         };
         Self {
-            policy: take(POLICY_ENV),
-            attacks: take(ATTACKS_ENV),
+            policy: take(POLICY_ENV, &POLICY_MODES),
+            attacks: take(ATTACKS_ENV, &ATTACK_MODES),
         }
     }
 
@@ -309,6 +333,10 @@ pub(crate) fn status_line(status: &AgentKillSwitchStatusAPI) -> Line {
             "Kill switch: not in force: {}{} are set, but {}. No agent is stopped",
             modes, by, detail
         )),
+        "degraded" if about_named_agents_only(&status.state_detail) => Line::warn(format!(
+            "Kill switch: in force, but not in full for every agent: {}{} ({})",
+            modes, by, detail
+        )),
         "degraded" => Line::warn(format!(
             "Kill switch: certifies nothing: {}{} are set, but the running agents cannot be read ({}). No agent is stopped until they can be, and none is reported as not running",
             modes, by, detail
@@ -324,6 +352,25 @@ pub(crate) fn status_line(status: &AgentKillSwitchStatusAPI) -> Line {
             modes, by, detail
         )),
     }
+}
+
+/// Whether every reason of a degraded state names the agents it is about (a
+/// lock that is not in force, an agent no stop is measured for here): the
+/// kill switch acts on every other one, and on an agent whose lock is
+/// missing each time it starts.
+fn about_named_agents_only(detail: &str) -> bool {
+    // As core words them, each followed by the agents.
+    const REASONS: [&str; 5] = [
+        "quarantine not in force:",
+        "quarantine plan not validated on this platform:",
+        "no quarantine plan on this platform:",
+        "stop plan not validated on this platform:",
+        "no stop plan on this platform:",
+    ];
+    detail
+        .split(';')
+        .map(str::trim)
+        .all(|reason| REASONS.iter().any(|known| reason.starts_with(known)))
 }
 
 /// An agent the policy names, in the state it entered.
@@ -346,6 +393,10 @@ fn blocked_line(blocked: &BlockedAgentAPI, notice_secs: u32) -> Line {
             "Kill switch: violation: {} is blocked ({}). It is stopped each time it starts until the cause is fixed",
             agent, causes
         )),
+        "quarantined" => Line::warn(format!(
+            "Kill switch: violation: {} is quarantined ({}). {} program(s) of its own cannot be started until the cause is fixed",
+            agent, causes, blocked.quarantine_files
+        )),
         "would_block" => Line::warn(format!(
             "Kill switch: violation, warn only: {} breaks the AI policy ({}). It would be stopped; nothing is stopped in warn mode",
             agent, causes
@@ -354,6 +405,56 @@ fn blocked_line(blocked: &BlockedAgentAPI, notice_secs: u32) -> Line {
             "Kill switch: violation: {} breaks the AI policy ({})",
             agent, causes
         )),
+    }
+}
+
+/// The quarantine of a blocked agent when it is not, or not fully, in force:
+/// the agent is stopped each time it starts, and it can still be started.
+/// `None` when there is nothing to say: no quarantine is asked, it is in
+/// force (the agent's own line says it), or its first order is on its way.
+fn quarantine_gap_line(blocked: &BlockedAgentAPI) -> Option<Line> {
+    let state = match blocked.quarantine.as_str() {
+        "" | "applied" => return None,
+        "wanted" if blocked.quarantine_detail.is_empty() => return None,
+        "wanted" => "is not in force yet",
+        "partial" => "is in force for a part of its programs only",
+        "failed" => "could not be put in force",
+        "not_validated" => "is not in force: it was not measured for this agent on this platform",
+        "unsupported" => "does not exist on this platform",
+        "cannot_tell" => "cannot be read",
+        _ => "is in a state this version does not know",
+    };
+    let detail = if blocked.quarantine_detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", words_or_withheld(&blocked.quarantine_detail))
+    };
+    Some(Line::warn(format!(
+        "Kill switch: certifies nothing: the quarantine of {} {}{}. The agent is stopped each time it starts",
+        agent_name(&blocked.agent),
+        state,
+        detail
+    )))
+}
+
+/// An agent the policy names whose extension an open editor holds: it has no
+/// process of its own there, and an editor is never closed for it.
+fn open_in_editor_line(agent: &str) -> Line {
+    Line::warn(format!(
+        "Kill switch: certifies nothing: an editor that holds the extension of {0} is open. An editor is never closed for an agent, so {0} is not stopped there",
+        agent_name(agent)
+    ))
+}
+
+/// Agents that may run again and whose programs are still locked.
+fn releases_line(pending: u32) -> Line {
+    if pending == 0 {
+        Line::info("Kill switch: every quarantine that ended is removed".to_string())
+    } else {
+        Line::warn(format!(
+            "Kill switch: certifies nothing: {} agent(s) may run again, and their programs are still quarantined. The removal is tried again until it is done",
+            pending
+        ))
     }
 }
 
@@ -410,12 +511,15 @@ fn stop_id(stop: &AgentStopAPI) -> String {
 }
 
 /// The kinds of the core's notifications that tell of the switch.
-const NOTIFICATION_KINDS: [&str; 5] = [
+const NOTIFICATION_KINDS: [&str; 8] = [
     KIND_KILL_SWITCH_NOTICE,
     KIND_KILL_SWITCH_STOPPED,
     KIND_KILL_SWITCH_WOULD_STOP,
     KIND_KILL_SWITCH_DEGRADED,
     KIND_KILL_SWITCH_SWITCHED_OFF,
+    KIND_KILL_SWITCH_QUARANTINED,
+    KIND_KILL_SWITCH_QUARANTINE_RESTORED,
+    KIND_KILL_SWITCH_QUARANTINE_LIFTED,
 ];
 
 /// A notification of the core to pass on as the core wrote it.
@@ -515,6 +619,14 @@ pub(crate) struct KillSwitchWatch {
     status: Option<String>,
     /// Each agent the policy names, with its state.
     blocked: BTreeMap<String, String>,
+    /// What was last said of each agent's quarantine that is not in force.
+    quarantine_gaps: BTreeMap<String, String>,
+    /// The agents an open editor holds.
+    open_in_editor: BTreeSet<String>,
+    /// Times each agent's quarantine was undone and applied again.
+    restored: BTreeMap<String, u32>,
+    /// Quarantines that ended and are not removed yet.
+    releases_pending: u32,
     stops: BTreeSet<String>,
     notifications: BTreeSet<String>,
     relay: RelayBudget,
@@ -580,6 +692,14 @@ impl KillSwitchWatch {
         Self {
             status: None,
             blocked: BTreeMap::new(),
+            quarantine_gaps: BTreeMap::new(),
+            open_in_editor: BTreeSet::new(),
+            restored: status
+                .blocked
+                .iter()
+                .map(|blocked| (blocked.agent.clone(), blocked.quarantine_restored))
+                .collect(),
+            releases_pending: 0,
             stops: status.recent_stops.iter().map(stop_id).collect(),
             notifications: switch_notifications(history)
                 .into_iter()
@@ -600,18 +720,52 @@ impl KillSwitchWatch {
         }
 
         let mut named = BTreeMap::new();
+        let mut gaps = BTreeMap::new();
+        let mut open_in_editor = BTreeSet::new();
+        let mut restored = BTreeMap::new();
         for blocked in &status.blocked {
             if self.blocked.get(&blocked.agent) != Some(&blocked.state) {
                 lines.push(blocked_line(blocked, status.notice_secs));
             }
             named.insert(blocked.agent.clone(), blocked.state.clone());
+
+            let times = blocked.quarantine_restored;
+            if times > self.restored.get(&blocked.agent).copied().unwrap_or(0) {
+                lines.push(Line::warn(format!(
+                    "Kill switch: violation: the quarantine of {} was undone outside EDAMAME and is applied again ({} time(s) so far)",
+                    agent_name(&blocked.agent),
+                    times
+                )));
+            }
+            restored.insert(blocked.agent.clone(), times);
+
+            if let Some(gap) = quarantine_gap_line(blocked) {
+                if self.quarantine_gaps.get(&blocked.agent) != Some(&gap.text) {
+                    lines.push(gap.clone());
+                }
+                gaps.insert(blocked.agent.clone(), gap.text);
+            }
+            if blocked.open_in_editor {
+                if !self.open_in_editor.contains(&blocked.agent) {
+                    lines.push(open_in_editor_line(&blocked.agent));
+                }
+                open_in_editor.insert(blocked.agent.clone());
+            }
         }
+        self.quarantine_gaps = gaps;
+        self.open_in_editor = open_in_editor;
+        self.restored = restored;
         for (agent, state_before) in &self.blocked {
             if !named.contains_key(agent) {
                 lines.push(lifted_line(agent, state_before));
             }
         }
         self.blocked = named;
+
+        if status.quarantine_releases_pending != self.releases_pending {
+            self.releases_pending = status.quarantine_releases_pending;
+            lines.push(releases_line(self.releases_pending));
+        }
 
         // Newest first in the status: said oldest first.
         let mut recorded = BTreeSet::new();
@@ -903,6 +1057,130 @@ pub fn background_agent_kill_switch_status() -> i32 {
     }
 }
 
+/// `agent-quarantine-release-all`: remove every lock a quarantine put on a
+/// program, whoever holds the record of it. For the removal of the package,
+/// and for support. It needs neither a daemon nor the core: what was locked
+/// is read from the privileged ledger and from the marks on the files.
+pub fn agent_quarantine_release_all() -> i32 {
+    let report = release_every_quarantine();
+    let (code, lines) = for_this_account(release_all_result(&report), runs_as_administrator());
+    for line in lines {
+        if line.warn {
+            eprintln!("{}", line.text);
+        } else {
+            println!("{}", line.text);
+        }
+    }
+    code
+}
+
+/// Whether this process has the rights to read what the system's service
+/// locked: the account it acts as. `get_admin_status` also answers yes to an
+/// ordinary account that `sudo -u` switched to, since `SUDO_USER` is set there.
+fn runs_as_administrator() -> bool {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    return unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    return edamame_foundation::admin::get_admin_status();
+}
+
+/// What a release says when an ordinary account ran it. It sees the locks of
+/// a daemon that account runs itself, not those of the system's service: that
+/// none was found says nothing of the others, so it is not told as "nothing
+/// is quarantined", and the command fails.
+fn for_this_account((code, mut lines): (i32, Vec<Line>), privileged: bool) -> (i32, Vec<Line>) {
+    if privileged {
+        return (code, lines);
+    }
+    lines.retain(|line| line.text != NOTHING_QUARANTINED);
+    lines.push(Line::warn(
+        "Agent quarantine: this command ran without administrator rights, so it did not look at what the EDAMAME Posture service locked. Run it as root or as an administrator"
+            .to_string(),
+    ));
+    (code.max(1), lines)
+}
+
+/// What still frees an application macOS did not let EDAMAME release.
+const BY_HAND_ON_MACOS: &str = "Agent quarantine: give EDAMAME Posture Full Disk Access (System Settings > Privacy & Security) and run this command again. Without EDAMAME: install the application again, or run \"chmod a+x\" on the file named above from a terminal that has Full Disk Access";
+
+/// The exit code and the words of a release of every quarantine. A report
+/// that measured nothing is a failure: it never reads as "nothing was
+/// locked". The paths are said here, unlike in the daemon's log: the command
+/// answers the administrator who ran it.
+pub(crate) fn release_all_result(report: &AgentQuarantineReport) -> (i32, Vec<Line>) {
+    if !report.measured {
+        // A platform without a quarantine never locked anything.
+        if report.detail == AGENT_QUARANTINE_UNSUPPORTED {
+            return (
+                0,
+                vec![Line::info(
+                    "Agent quarantine: not supported on this platform, nothing to release"
+                        .to_string(),
+                )],
+            );
+        }
+        return (
+            1,
+            vec![Line::warn(format!(
+                "Agent quarantine: could not tell what is quarantined ({}). Run this command as root or as an administrator",
+                report.detail
+            ))],
+        );
+    }
+    let mut lines = Vec::new();
+    let mut released = 0;
+    let mut kept = 0;
+    let mut away = 0;
+    for file in &report.files {
+        // Its folder could not be reached (a home that is not mounted): a
+        // lock may be there when it comes back, whatever the state says.
+        if file.says(QUARANTINE_AWAY) {
+            away += 1;
+            lines.push(Line::warn(format!(
+                "Agent quarantine: a program of {} could not be reached and is still locked. It was at {} when it was locked. Once its folder is back, run this command again, or unlock the file by hand (README, \"Quarantine\")",
+                agent_name(&file.agent),
+                file.path
+            )));
+            continue;
+        }
+        match file.state.as_str() {
+            QUARANTINE_OPEN => released += 1,
+            // The program was removed since: nothing is locked there.
+            QUARANTINE_MISSING => {}
+            _ => {
+                kept += 1;
+                lines.push(Line::warn(format!(
+                    "Agent quarantine: {} was not released: {}{}",
+                    file.path,
+                    agent_name(&file.agent),
+                    if file.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", file.detail)
+                    }
+                )));
+            }
+        }
+    }
+    if report
+        .files
+        .iter()
+        .any(|file| file.says(QUARANTINE_MACOS_REFUSES))
+    {
+        lines.push(Line::warn(BY_HAND_ON_MACOS.to_string()));
+    }
+    if released == 0 && kept == 0 && away == 0 {
+        lines.push(Line::info(NOTHING_QUARANTINED.to_string()));
+    } else {
+        lines.push(Line::info(format!(
+            "Agent quarantine: {} program(s) released, {} left, {} not reached. A daemon that runs with the quarantine in force quarantines them again within a minute: stop it first, or set its policy trigger to another mode",
+            released, kept, away
+        )));
+    }
+    (i32::from(kept + away > 0), lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,7 +1202,7 @@ mod tests {
     #[serial_test::serial(process_env)]
     fn every_start_command_takes_each_flag_with_each_mode() {
         for command in START_COMMANDS {
-            for mode in MODES {
+            for mode in POLICY_MODES {
                 let policy = request_of(&[
                     "edamame_posture",
                     command,
@@ -940,6 +1218,8 @@ mod tests {
                     },
                     "{command} policy {mode}"
                 );
+            }
+            for mode in ATTACK_MODES {
                 let attacks = request_of(&[
                     "edamame_posture",
                     command,
@@ -991,14 +1271,17 @@ mod tests {
 
     #[test]
     #[serial_test::serial(process_env)]
-    fn a_wrong_mode_is_refused_at_parse_time_with_the_three_modes() {
+    fn a_wrong_mode_is_refused_at_parse_time_with_the_modes_of_the_flag() {
         for command in START_COMMANDS {
-            for flag in ["--agent-kill-switch-policy", "--agent-kill-switch-attacks"] {
+            for (flag, key) in [
+                ("--agent-kill-switch-policy", POLICY_KEY),
+                ("--agent-kill-switch-attacks", ATTACKS_KEY),
+            ] {
                 for wrong in ["on", "Enforce", "block", ""] {
                     let error = request_of(&["edamame_posture", command, flag, wrong])
                         .expect_err("a wrong mode is refused");
                     let text = error.to_string();
-                    for mode in MODES {
+                    for mode in modes_of(key) {
                         assert!(
                             text.contains(mode),
                             "{command} {flag} '{wrong}': the refusal names {mode}: {text}"
@@ -1008,6 +1291,16 @@ mod tests {
                 // The flag takes a value.
                 assert!(request_of(&["edamame_posture", command, flag]).is_err());
             }
+            // An attack stop ends with the run: no quarantine there.
+            let error = request_of(&[
+                "edamame_posture",
+                command,
+                "--agent-kill-switch-attacks",
+                "quarantine",
+            ])
+            .expect_err("the attack trigger takes no quarantine")
+            .to_string();
+            assert!(!error.contains("enforce, quarantine"), "{error}");
         }
     }
 
@@ -1105,15 +1398,34 @@ mod tests {
                 attacks: Some("enforce".to_string())
             }
         );
+
+        // The policy trigger alone takes a quarantine.
+        std::env::set_var(POLICY_ENV, "quarantine");
+        std::env::set_var(ATTACKS_ENV, "quarantine");
+        assert_eq!(
+            StartRequest::take_from_env(),
+            StartRequest {
+                policy: Some("quarantine".to_string()),
+                attacks: None
+            }
+        );
     }
 
     #[test]
     fn a_conf_mode_is_optional_and_checked() {
         assert_eq!(mode_from_conf(POLICY_KEY, ""), Ok(None));
         assert_eq!(mode_from_conf(POLICY_KEY, "  "), Ok(None));
-        for mode in MODES {
+        for mode in POLICY_MODES {
             assert_eq!(mode_from_conf(POLICY_KEY, mode), Ok(Some(mode.to_string())));
         }
+        assert_eq!(
+            mode_from_conf(POLICY_KEY, "lock").expect_err("not a mode"),
+            "agent_kill_switch_policy 'lock' is not one of off, warn, enforce, quarantine"
+        );
+        assert_eq!(
+            mode_from_conf(ATTACKS_KEY, "quarantine").expect_err("not a mode of this trigger"),
+            "agent_kill_switch_attacks 'quarantine' is not one of off, warn, enforce"
+        );
         assert_eq!(
             mode_from_conf(ATTACKS_KEY, " Enforce "),
             Ok(Some("enforce".to_string()))
@@ -1123,6 +1435,131 @@ mod tests {
             refusal,
             "agent_kill_switch_attacks 'true' is not one of off, warn, enforce"
         );
+    }
+
+    fn quarantine_report(files: &[(&str, &str, &str)]) -> AgentQuarantineReport {
+        AgentQuarantineReport {
+            measured: true,
+            detail: String::new(),
+            files: files
+                .iter()
+                .map(|(path, state, detail)| {
+                    edamame_foundation::process_control::AgentQuarantineFile {
+                        agent: "claude_code".to_string(),
+                        path: path.to_string(),
+                        state: state.to_string(),
+                        detail: detail.to_string(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_release_of_every_quarantine_says_what_was_released_and_fails_when_a_lock_is_left() {
+        let (code, lines) = release_all_result(&quarantine_report(&[]));
+        assert_eq!(code, 0);
+        assert_eq!(
+            texts(&lines),
+            ["Agent quarantine: no program is quarantined"]
+        );
+
+        // A program removed since is not a lock that is left.
+        let (code, lines) = release_all_result(&quarantine_report(&[
+            ("/opt/a", "open", ""),
+            ("/opt/b", "missing", ""),
+        ]));
+        assert_eq!(code, 0);
+        assert!(lines[0].text.contains("1 program(s) released, 0 left"));
+
+        // One whose folder is away may still be locked when it comes back.
+        for state in ["missing", "failed"] {
+            let (code, lines) = release_all_result(&quarantine_report(&[(
+                "/home/u/.local/bin/claude",
+                state,
+                QUARANTINE_AWAY,
+            )]));
+            assert_eq!(code, 1, "{state}");
+            assert!(lines[0].warn, "{state}");
+            assert!(lines[0].text.contains("/home/u/.local/bin/claude"));
+            assert!(lines[1]
+                .text
+                .contains("0 program(s) released, 0 left, 1 not reached"));
+        }
+
+        for state in ["locked", "failed", "refused", "a state of a later version"] {
+            let (code, lines) = release_all_result(&quarantine_report(&[
+                ("/opt/a", "open", ""),
+                ("/opt/b", state, "read-only file system"),
+            ]));
+            assert_eq!(code, 1, "{state}");
+            assert!(lines[0].warn, "{state}");
+            assert!(lines[0].text.contains("/opt/b"), "{state}");
+            assert!(lines[0].text.contains("read-only file system"), "{state}");
+            assert!(lines[1].text.contains("1 program(s) released, 1 left"));
+        }
+    }
+
+    #[test]
+    fn a_release_macos_refused_says_what_to_do() {
+        let mut report = quarantine_report(&[("claude_desktop", "failed", "why")]);
+        assert!(!release_all_result(&report)
+            .1
+            .iter()
+            .any(|line| line.text == BY_HAND_ON_MACOS));
+        report.files[0].detail = QUARANTINE_MACOS_REFUSES.to_string();
+        let (code, lines) = release_all_result(&report);
+        assert_eq!(code, 1);
+        assert!(lines
+            .iter()
+            .any(|line| line.warn && line.text == BY_HAND_ON_MACOS));
+    }
+
+    #[test]
+    fn a_release_that_measured_nothing_is_not_read_as_nothing_quarantined() {
+        let mut report = quarantine_report(&[]);
+        report.measured = false;
+        report.detail = "the ledger could not be read".to_string();
+        let (code, lines) = release_all_result(&report);
+        assert_eq!(code, 1);
+        assert!(lines[0].warn);
+        assert!(lines[0].text.contains("the ledger could not be read"));
+        // A platform that never locks has nothing to release.
+        report.detail = AGENT_QUARANTINE_UNSUPPORTED.to_string();
+        assert_eq!(release_all_result(&report).0, 0);
+    }
+
+    /// An ordinary account does not see the locks of the system's service:
+    /// what it found is said, never that nothing is quarantined.
+    #[test]
+    fn a_release_without_administrator_rights_does_not_say_nothing_is_quarantined() {
+        let nothing = quarantine_report(&[]);
+        let (code, lines) = for_this_account(release_all_result(&nothing), true);
+        assert_eq!(code, 0);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, NOTHING_QUARANTINED);
+        let (code, lines) = for_this_account(release_all_result(&nothing), false);
+        assert_eq!(code, 1);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].warn && lines[0].text.contains("without administrator rights"));
+        // What a daemon of that account locked is still released and told.
+        let own = quarantine_report(&[("/home/me/.local/bin/claude", QUARANTINE_OPEN, "released")]);
+        let (code, lines) = for_this_account(release_all_result(&own), false);
+        assert_eq!(code, 1);
+        assert!(lines[0].text.contains("1 program(s) released"));
+        assert!(lines[1].text.contains("without administrator rights"));
+    }
+
+    #[test]
+    #[serial_test::serial(process_env)]
+    fn the_release_command_takes_no_argument() {
+        let matches = build_cli()
+            .try_get_matches_from(["edamame_posture", RELEASE_ALL_COMMAND])
+            .expect("parses");
+        assert_eq!(matches.subcommand_name(), Some(RELEASE_ALL_COMMAND));
+        assert!(build_cli()
+            .try_get_matches_from(["edamame_posture", RELEASE_ALL_COMMAND, "claude_code"])
+            .is_err());
     }
 
     #[test]
@@ -1289,6 +1726,7 @@ mod tests {
             notice_secs: 60,
             blocked: Vec::new(),
             recent_stops: Vec::new(),
+            quarantine_releases_pending: 0,
         }
     }
 
@@ -1310,8 +1748,14 @@ mod tests {
             notice_deadline: String::new(),
             running: true,
             closes_host: false,
+            open_in_editor: false,
             stops: 0,
             last_stop_at: String::new(),
+            quarantine: String::new(),
+            quarantine_detail: String::new(),
+            quarantine_files: 0,
+            quarantine_restored: 0,
+            quarantine_last_restored_at: String::new(),
         }
     }
 
@@ -1366,6 +1810,29 @@ mod tests {
         assert!(degraded
             .text
             .contains("the running agents cannot be read (the helper is not available)"));
+        // What is said of named agents takes nothing from the others, and a
+        // lock that is not in force nothing from the stop: the line does not
+        // say that no agent is stopped.
+        for detail in [
+            "quarantine not in force: claude_code",
+            "quarantine plan not validated on this platform: pi; quarantine not in force: claude_code, codex",
+            "no stop plan on this platform: goose; stop plan not validated on this platform: pi",
+        ] {
+            let unlocked = status_line(&status("quarantine", "off", "degraded", detail));
+            assert_eq!(
+                unlocked,
+                Line::warn(format!(
+                    "Kill switch: in force, but not in full for every agent: policy quarantine, attacks off ({detail})"
+                ))
+            );
+        }
+        let both = status_line(&status(
+            "quarantine",
+            "off",
+            "degraded",
+            "the helper is not available; quarantine not in force: claude_code",
+        ));
+        assert!(both.text.contains("No agent is stopped until they can be"));
         let no_verdict = status_line(&status(
             "enforce",
             "off",
@@ -1469,6 +1936,129 @@ mod tests {
             vec!["Kill switch: block lifted: claude_code may run again"]
         );
         assert!(watch.note(&lifted).is_empty());
+    }
+
+    /// Cline in an editor: nothing stops it there, and a pipeline that reads
+    /// "is stopped each time it starts" must read that too.
+    #[test]
+    fn an_agent_an_open_editor_holds_is_said_once_until_the_editor_is_closed() {
+        let mut now = status("enforce", "off", "ready", "");
+        now.blocked = vec![blocked(
+            "cline",
+            "blocked",
+            vec![cause("agent", "cline", "")],
+        )];
+        now.blocked[0].open_in_editor = true;
+        let mut watch = KillSwitchWatch::starting_from(&now, &serde_json::json!([]));
+        let said = "Kill switch: certifies nothing: an editor that holds the extension of cline is open. An editor is never closed for an agent, so cline is not stopped there";
+        let lines = watch.note(&now);
+        assert_eq!(lines.last().map(|line| line.text.as_str()), Some(said));
+        assert!(lines.iter().all(|line| line.warn || line.text != said));
+        assert!(watch.note(&now).is_empty());
+
+        now.blocked[0].open_in_editor = false;
+        assert!(watch.note(&now).is_empty());
+        now.blocked[0].open_in_editor = true;
+        assert_eq!(texts(&watch.note(&now)), vec![said]);
+    }
+
+    #[test]
+    fn a_quarantine_is_said_when_it_holds_when_it_does_not_and_when_it_was_undone() {
+        let before = status("quarantine", "off", "ready", "");
+        let mut watch = KillSwitchWatch::starting_from(&before, &serde_json::json!([]));
+        assert_eq!(
+            texts(&watch.note(&before)),
+            vec!["Kill switch: in force: policy quarantine, attacks off"]
+        );
+        let with = |state: &str, quarantine: &str, detail: &str, files: u32, restored: u32| {
+            let mut now = before.clone();
+            let mut agent = blocked(
+                "claude_code",
+                state,
+                vec![cause("agent", "claude_code", "admin_user")],
+            );
+            agent.quarantine = quarantine.to_string();
+            agent.quarantine_detail = detail.to_string();
+            agent.quarantine_files = files;
+            agent.quarantine_restored = restored;
+            now.blocked = vec![agent];
+            now
+        };
+
+        // The block comes first; its order is on its way: no gap to report.
+        let lines = watch.note(&with("blocked", "wanted", "", 0, 0));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.contains("claude_code is blocked"));
+
+        let quarantined = with("quarantined", "applied", "", 2, 0);
+        let lines = watch.note(&quarantined);
+        assert_eq!(
+            texts(&lines),
+            vec!["Kill switch: violation: claude_code is quarantined (agent claude_code on a host with admin_user). 2 program(s) of its own cannot be started until the cause is fixed"]
+        );
+        assert!(lines[0].warn);
+        assert!(watch.note(&quarantined).is_empty());
+
+        // Undone by someone, applied again: said each time it happens.
+        let undone = with("quarantined", "applied", "", 2, 1);
+        assert_eq!(
+            texts(&watch.note(&undone)),
+            vec!["Kill switch: violation: the quarantine of claude_code was undone outside EDAMAME and is applied again (1 time(s) so far)"]
+        );
+        assert!(watch.note(&undone).is_empty());
+
+        // Not in force: never silent, never read as quarantined.
+        for (word, says) in [
+            ("partial", "a part of its programs only"),
+            ("failed", "could not be put in force"),
+            ("not_validated", "not measured for this agent"),
+            ("unsupported", "does not exist on this platform"),
+            ("cannot_tell", "cannot be read"),
+            ("a word of a later version", "does not know"),
+        ] {
+            let gap = with("blocked", word, "the helper does not answer", 0, 1);
+            let lines = watch.note(&gap);
+            let line = lines
+                .iter()
+                .find(|line| line.text.contains("the quarantine of claude_code"))
+                .unwrap_or_else(|| panic!("{word}: {lines:?}"));
+            assert!(line.warn, "{word}");
+            assert!(line.text.contains("certifies nothing"), "{word}");
+            assert!(line.text.contains(says), "{word}: {}", line.text);
+            assert!(line.text.contains("the helper does not answer"), "{word}");
+            assert!(watch.note(&gap).is_empty(), "{word} is said once");
+        }
+
+        // Lifted, and the programs are still locked: said until it is done.
+        let mut lifted = before.clone();
+        lifted.quarantine_releases_pending = 1;
+        let lines = watch.note(&lifted);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].text.contains("claude_code may run again"));
+        assert!(lines[1].warn);
+        assert!(lines[1].text.contains("still quarantined"));
+        assert!(watch.note(&lifted).is_empty());
+        assert_eq!(
+            texts(&watch.note(&before)),
+            vec!["Kill switch: every quarantine that ended is removed"]
+        );
+    }
+
+    /// A daemon that starts says what holds now, not what was undone before.
+    #[test]
+    fn an_undone_quarantine_from_before_the_start_is_not_news() {
+        let mut now = status("quarantine", "off", "ready", "");
+        let mut agent = blocked("cursor", "quarantined", Vec::new());
+        agent.quarantine = "applied".to_string();
+        agent.quarantine_files = 1;
+        agent.quarantine_restored = 7;
+        now.blocked = vec![agent];
+        let mut watch = KillSwitchWatch::starting_from(&now, &serde_json::json!([]));
+        let lines = watch.note(&now);
+        assert!(lines
+            .iter()
+            .any(|line| line.text.contains("cursor is quarantined")));
+        assert!(!lines.iter().any(|line| line.text.contains("undone")));
     }
 
     #[test]
@@ -1665,6 +2255,17 @@ mod tests {
                 "HIGH",
                 "Agent kill switch turned down",
             ),
+            (KIND_KILL_SWITCH_QUARANTINED, "HIGH", "AI agent quarantined"),
+            (
+                KIND_KILL_SWITCH_QUARANTINE_RESTORED,
+                "HIGH",
+                "AI agent quarantined again",
+            ),
+            (
+                KIND_KILL_SWITCH_QUARANTINE_LIFTED,
+                "LOW",
+                "AI agent quarantine removed",
+            ),
         ];
         for (i, (kind, severity, title)) in kinds.iter().enumerate() {
             entries.push(notification(&format!("n{}", i + 1), kind, severity, title));
@@ -1677,7 +2278,7 @@ mod tests {
         assert_eq!(
             news.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(),
             kinds.iter().map(|(kind, _, _)| *kind).collect::<Vec<_>>(),
-            "each of the five kinds, oldest first"
+            "each kind of the switch, oldest first"
         );
         assert_eq!(news[0].title, "AI agent will be stopped");
         assert_eq!(news[0].body, "body of n1");

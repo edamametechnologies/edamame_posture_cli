@@ -71,10 +71,10 @@ curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamamete
 #### Agent Kill Switch (EDAMAME Posture 2.4.1 and later)
 | Flag | Description |
 |------|-------------|
-| `--agent-kill-switch-policy <mode>` | `off`, `warn` or `enforce`: stop an AI agent's own processes when the organization's AI policy fails on the device and a cause names the agent (`warn` only reports). Passed to the daemon on start and written to `agent_kill_switch_policy`. Not given: the stored setting is left as it is. |
+| `--agent-kill-switch-policy <mode>` | `off`, `warn`, `enforce` or `quarantine`: stop an AI agent's own processes when the organization's AI policy fails on the device and a cause names the agent (`warn` only reports; `quarantine`, from 2.4.2, also makes the agent's own programs non-runnable). Passed to the daemon on start and written to `agent_kill_switch_policy`. Not given: the stored setting is left as it is. |
 | `--agent-kill-switch-attacks <mode>` | `off`, `warn` or `enforce`: stop the AI agent a confirmed Critical attack pattern finding is attributed to (`warn` only reports). Passed to the daemon on start and written to `agent_kill_switch_attacks`. Not given: the stored setting is left as it is. |
 
-Any other mode is refused before anything is installed. Both are off by default. When the installer is to start the daemon itself and the installed `edamame_posture` is older than 2.4.1, which does not have the options, it starts nothing and says so. See the README, [Agent Kill Switch](README.md#5-agent-kill-switch).
+Any other mode is refused before anything is installed. Both are off by default. When the installer is to start the daemon itself and the installed `edamame_posture` is older than 2.4.1, which does not have the options, it starts nothing and says so; with `quarantine` and a version older than 2.4.2 it configures nothing either. See the README, [Agent Kill Switch](README.md#5-agent-kill-switch).
 
 #### Installation Control
 | Flag | Description |
@@ -381,10 +381,10 @@ Package installs create `/etc/edamame_posture.conf` which supports all daemon pa
 - `slack_escalations_channel`: Slack escalations channel ID
 
 **Agent Kill Switch (2.4.1):**
-- `agent_kill_switch_policy`: "off", "warn" or "enforce" → pass `--agent-kill-switch-policy`
+- `agent_kill_switch_policy`: "off", "warn", "enforce" or "quarantine" (2.4.2) → pass `--agent-kill-switch-policy`
 - `agent_kill_switch_attacks`: "off", "warn" or "enforce" → pass `--agent-kill-switch-attacks`
 
-An empty or absent key passes nothing: the daemon keeps the setting it has stored (off on a new install). Any other value is refused when the service starts, with the three modes. `install.sh` writes the two keys to the file once a mode is set, and a re-run without the options keeps them as they are; until then it writes neither, and the file is what it wrote before 2.4.1. See the README, [Agent Kill Switch](README.md#5-agent-kill-switch).
+An empty or absent key passes nothing: the daemon keeps the setting it has stored (off on a new install). Any other value is refused when the service starts, with the modes the key takes. `install.sh` writes the two keys to the file once a mode is set, and a re-run without the options keeps them as they are; until then it writes neither, and the file is what it wrote before 2.4.1. See the README, [Agent Kill Switch](README.md#5-agent-kill-switch).
 
 All parameters passed to `install.sh` via flags are written to this file, and the daemon script reads them to construct the appropriate `edamame_posture` command.
 

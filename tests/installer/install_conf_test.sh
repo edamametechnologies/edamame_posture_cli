@@ -654,14 +654,21 @@ case "$(ks_args "$KS_HAND_CONF")" in
     *"--agent-kill-switch-policy enforce --agent-kill-switch-attacks warn"*) ok "kill switch: a hand-written mode is read without its case and blanks" ;;
     *) not_ok "kill switch: a hand-written mode is read without its case and blanks: $(ks_wrapper "$KS_HAND_CONF")" ;;
 esac
-for wrong in 'agent_kill_switch_policy: "true"' 'agent_kill_switch_attacks: "block"'; do
+# The policy trigger alone takes a quarantine, case and blanks aside too.
+printf '%s\n' 'agent_kill_switch_policy: " Quarantine "' 'agent_kill_switch_attacks: "enforce"' > "$KS_HAND_CONF"
+case "$(ks_args "$KS_HAND_CONF")" in
+    *"--agent-kill-switch-policy quarantine --agent-kill-switch-attacks enforce"*) ok "kill switch: a quarantine is passed for the policy trigger" ;;
+    *) not_ok "kill switch: a quarantine is passed for the policy trigger: $(ks_wrapper "$KS_HAND_CONF")" ;;
+esac
+for wrong in 'agent_kill_switch_policy: "true"' 'agent_kill_switch_attacks: "block"' 'agent_kill_switch_attacks: "quarantine"'; do
     printf '%s\n' "$wrong" > "$KS_HAND_CONF"
     KS_OUT="$(ks_wrapper "$KS_HAND_CONF")"; KS_RC=$?
     assert_eq "kill switch: [$wrong] stops the wrapper" "$KS_RC" "1"
     case "$KS_OUT" in
         *ARGS:*) not_ok "kill switch: [$wrong] never reaches the binary: $KS_OUT" ;;
-        *"is not one of off, warn, enforce"*) ok "kill switch: [$wrong] is refused with the three modes" ;;
-        *) not_ok "kill switch: [$wrong] is refused with the three modes: $KS_OUT" ;;
+        *"agent_kill_switch_policy "*"is not one of off, warn, enforce, quarantine"*) ok "kill switch: [$wrong] is refused with the modes of its trigger" ;;
+        *"agent_kill_switch_attacks "*"is not one of off, warn, enforce") ok "kill switch: [$wrong] is refused with the modes of its trigger" ;;
+        *) not_ok "kill switch: [$wrong] is refused with the modes of its trigger: $KS_OUT" ;;
     esac
 done
 
@@ -686,6 +693,101 @@ if binary_has_agent_kill_switch "$WORK/posture_kill_switch"; then
 else
     not_ok "kill switch: a binary with the flags is recognized"
 fi
+# A quarantine needs a binary that has it (2.4.2 or later): the installer
+# asks before it writes the mode into the service configuration, because a
+# 2.4.1 service refuses the mode and does not start.
+cat > "$WORK/posture_2_4_1" <<'STUB'
+#!/bin/sh
+[ "$1" = "agent-quarantine-release-all" ] && { echo "error: unrecognized subcommand" >&2; exit 2; }
+exit 0
+STUB
+cat > "$WORK/posture_2_4_2" <<'STUB'
+#!/bin/sh
+[ "$1 $2" = "agent-quarantine-release-all --help" ] || exit 2
+STUB
+chmod +x "$WORK/posture_2_4_1" "$WORK/posture_2_4_2"
+KS_SAVED_POLICY="$CONFIG_AGENT_KILL_SWITCH_POLICY"
+CONFIG_AGENT_KILL_SWITCH_POLICY="quarantine"
+if agent_quarantine_supported "$WORK/posture_2_4_1"; then not_ok "quarantine: a binary without it is told apart"; else ok "quarantine: a binary without it is told apart"; fi
+if agent_quarantine_supported "$WORK/posture_2_4_2"; then ok "quarantine: a binary with it is recognized"; else not_ok "quarantine: a binary with it is recognized"; fi
+for mode in "" off warn enforce; do
+    CONFIG_AGENT_KILL_SWITCH_POLICY="$mode"
+    if agent_quarantine_supported "$WORK/posture_2_4_1"; then ok "quarantine: [$mode] asks nothing of the binary"; else not_ok "quarantine: [$mode] asks nothing of the binary"; fi
+done
+CONFIG_AGENT_KILL_SWITCH_POLICY="$KS_SAVED_POLICY"
+if agent_kill_switch_policy_mode_valid quarantine; then ok "quarantine: a mode of the policy trigger"; else not_ok "quarantine: a mode of the policy trigger"; fi
+if agent_kill_switch_mode_valid quarantine; then not_ok "quarantine: not a mode of the attack trigger"; else ok "quarantine: not a mode of the attack trigger"; fi
+for mode in on lock Quarantine ""; do
+    if agent_kill_switch_policy_mode_valid "$mode"; then not_ok "quarantine: [$mode] is not a mode"; else ok "quarantine: [$mode] is not a mode"; fi
+done
+Q_CHECK_LINE="$(grep -n '^if ! agent_quarantine_supported "\$RESOLVED_BINARY_PATH"; then' "$INSTALL_SH" | cut -d: -f1)"
+Q_WRITE_LINE="$(grep -n '^    configure_service$' "$INSTALL_SH" | cut -d: -f1)"
+if [ -n "$Q_CHECK_LINE" ] && [ -n "$Q_WRITE_LINE" ] && [ "$Q_CHECK_LINE" -lt "$Q_WRITE_LINE" ]; then ok "quarantine: the binary is checked before the mode is written"; else not_ok "quarantine: the binary is checked before the mode is written ([$Q_CHECK_LINE] [$Q_WRITE_LINE])"; fi
+
+# Removing the package ends every quarantine, and so does going back to a
+# version that knows nothing of one (before 2.4.2). An upgrade does not, or
+# the agent would be free until the new version runs.
+PRERM="$(dirname "$INSTALL_SH")/debian/prerm"
+mkdir -p "$WORK/prerm_bin"
+cat > "$WORK/prerm_bin/edamame_posture" <<STUB
+#!/bin/sh
+echo "\$*" >> "$WORK/prerm.calls"
+exit 1
+STUB
+printf '#!/bin/sh\nexit 0\n' > "$WORK/prerm_bin/systemctl"
+# The host's own dpkg compares the versions where there is one.
+if ! command -v dpkg >/dev/null 2>&1; then
+    cat > "$WORK/prerm_bin/dpkg" <<'STUB'
+#!/bin/sh
+# --compare-versions A lt B
+[ "$2" != "$4" ] && [ "$(printf '%s\n%s\n' "$2" "$4" | sort -V | sed -n 1p)" = "$2" ]
+STUB
+    chmod +x "$WORK/prerm_bin/dpkg"
+fi
+chmod +x "$WORK/prerm_bin/edamame_posture" "$WORK/prerm_bin/systemctl"
+sed "s#/usr/bin/edamame_posture#$WORK/prerm_bin/edamame_posture#g; s#/etc/edamame_posture.conf#$WORK/prerm.conf#g" "$PRERM" > "$WORK/prerm"
+for action in upgrade deconfigure failed-upgrade; do
+    : > "$WORK/prerm.calls"
+    PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" "$action" 2.4.3
+    assert_eq "quarantine: prerm $action releases nothing" "$(cat "$WORK/prerm.calls")" ""
+done
+for version in 2.4.2 2.4.2-1 2.10.0 ""; do
+    : > "$WORK/prerm.calls"
+    PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" upgrade "$version"
+    assert_eq "quarantine: prerm upgrade to [$version] releases nothing" "$(cat "$WORK/prerm.calls")" ""
+done
+for version in 2.4.1 2.4.1-1 2.3.9; do
+    : > "$WORK/prerm.calls"
+    PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" upgrade "$version"
+    assert_eq "quarantine: prerm back to $version goes on when the release fails" "$?" "0"
+    assert_eq "quarantine: prerm back to $version releases every quarantine" "$(cat "$WORK/prerm.calls")" "agent-quarantine-release-all"
+done
+# A version before 2.4.2 does not start with the mode: it becomes enforce, and
+# nothing else of the conf changes.
+for line in 'agent_kill_switch_policy: "quarantine"' 'agent_kill_switch_policy: " Quarantine "  # ours' 'agent_kill_switch_policy: QUARANTINE'; do
+    printf '%s\n' '# agent_kill_switch_policy: "quarantine"' "$line" 'agent_kill_switch_attacks: "warn"' 'llm_api_key: "a/b&c\d"' > "$WORK/prerm.real.conf"
+    chmod 600 "$WORK/prerm.real.conf"
+    ln -sf "$WORK/prerm.real.conf" "$WORK/prerm.conf"
+    PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" upgrade 2.4.2 >/dev/null
+    PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" remove >/dev/null
+    assert_eq "quarantine: [$line] stays through an upgrade and a removal" "$(sed -n 2p "$WORK/prerm.real.conf")" "$line"
+    PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" upgrade 2.4.1 >/dev/null
+    assert_eq "quarantine: [$line] is enforce before an older version" "$(cat "$WORK/prerm.real.conf")" "$(printf '%s\n' '# agent_kill_switch_policy: "quarantine"' 'agent_kill_switch_policy: "enforce"' 'agent_kill_switch_attacks: "warn"' 'llm_api_key: "a/b&c\d"')"
+    assert_eq "quarantine: the conf keeps its mode" "$(ls -l "$WORK/prerm.real.conf" | cut -c1-10)" "-rw-------"
+    if [ -L "$WORK/prerm.conf" ]; then ok "quarantine: a linked conf stays a link"; else not_ok "quarantine: a linked conf stays a link"; fi
+done
+for line in 'agent_kill_switch_policy: "enforce"' 'agent_kill_switch_policy: ""' 'agent_kill_switch_policy: "quarantined"'; do
+    printf '%s\n' "$line" > "$WORK/prerm.real.conf"
+    PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" upgrade 2.4.1 >/dev/null
+    assert_eq "quarantine: [$line] is left as it is" "$(cat "$WORK/prerm.real.conf")" "$line"
+done
+assert_eq "quarantine: nothing is left beside the conf" "$(ls "$WORK" | grep -c '^prerm.real.conf\.')" "0"
+rm -f "$WORK/prerm.conf" "$WORK/prerm.real.conf"
+: > "$WORK/prerm.calls"
+PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" remove
+assert_eq "quarantine: prerm remove goes on when the release fails" "$?" "0"
+assert_eq "quarantine: prerm remove releases every quarantine" "$(cat "$WORK/prerm.calls")" "agent-quarantine-release-all"
+
 # The flags reach a command line only in the direct start, and that start
 # checks the binary first.
 KS_DIRECT="$(grep -cE 'set -- "\$@" --agent-kill-switch-(policy|attacks) "\$CONFIG_AGENT_KILL_SWITCH_' "$INSTALL_SH")"

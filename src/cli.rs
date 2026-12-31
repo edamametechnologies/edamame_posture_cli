@@ -364,6 +364,10 @@ pub fn build_cli() -> Command {
             .about("Print the agent kill switch status of the running daemon as JSON: the two modes as set and as in force, who holds them, the agents the AI policy names and the recent stops"),
     )
     .subcommand(
+        Command::new(crate::kill_switch::RELEASE_ALL_COMMAND)
+            .about("Make every AI agent program the agent kill switch quarantined runnable again; requires admin privileges. The package's removal runs it. A running daemon whose policy trigger is at quarantine applies it again: stop it first, or change the mode"),
+    )
+    .subcommand(
         Command::new("background-divergence-upsert-model")
             .alias("divergence-upsert-model")
             .about("Upsert a behavioral model JSON payload for divergence detection")

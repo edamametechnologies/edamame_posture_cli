@@ -13,4 +13,42 @@ case "$1" in
         ;;
 esac
 
+# A version before 2.4.2 refuses the mode `quarantine` and would not start: the
+# setting becomes `enforce`, the closest mode it knows. Written beside the conf
+# and moved over it, with its owner and mode: the conf holds credentials.
+quarantine_to_enforce() {
+    conf=$(readlink -f /etc/edamame_posture.conf) || return 0
+    [ -f "$conf" ] || return 0
+    mode='^agent_kill_switch_policy:[[:space:]]*"?[[:space:]]*[Qq][Uu][Aa][Rr][Aa][Nn][Tt][Ii][Nn][Ee][[:space:]]*"?[[:space:]]*(#.*)?$'
+    grep -qE "$mode" "$conf" || return 0
+    new=$(mktemp "$conf.XXXXXX") || return 0
+    if cp -p "$conf" "$new" &&
+        sed -E "s/$mode/agent_kill_switch_policy: \"enforce\"/" "$conf" > "$new" &&
+        mv -f "$new" "$conf"; then
+        echo "Agent kill switch: the version being installed has no quarantine, the policy mode is now enforce"
+    else
+        rm -f "$new"
+    fi
+}
+
+# Removed for good, or replaced by a version before 2.4.2, which knows nothing
+# of a quarantine (a later one goes on with it): an AI agent the kill switch
+# quarantined runs again. The daemon is stopped, so nothing quarantines it
+# again.
+release_quarantines=no
+case "$1" in
+    remove)
+        release_quarantines=yes
+        ;;
+    upgrade)
+        if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 2.4.2; then
+            release_quarantines=yes
+            quarantine_to_enforce || true
+        fi
+        ;;
+esac
+if [ "$release_quarantines" = yes ] && [ -x /usr/bin/edamame_posture ]; then
+    /usr/bin/edamame_posture agent-quarantine-release-all || true
+fi
+
 exit 0

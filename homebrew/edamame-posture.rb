@@ -13,8 +13,16 @@ cask "edamame-posture" do
   pkg "edamame-posture-macos-#{version}.pkg"
 
   # launchctl/delete of the LaunchDaemon cover `edamame_posture install-service`;
-  # the configuration file is kept.
+  # the configuration file is kept. The script runs between the two: an AI agent
+  # the kill switch quarantined runs again once the package is gone (an upgrade
+  # quarantines it again when the service starts).
   uninstall launchctl: "com.edamametechnologies.edamame-posture",
+            script:    {
+              executable:   "/usr/local/bin/edamame_posture",
+              args:         ["agent-quarantine-release-all"],
+              sudo:         true,
+              must_succeed: false,
+            },
             delete:    [
               "/Library/LaunchDaemons/com.edamametechnologies.edamame-posture.plist",
               "/usr/local/bin/edamame_posture",
