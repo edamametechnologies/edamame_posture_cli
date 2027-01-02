@@ -727,6 +727,11 @@ jobs:
 
     env:
       EDAMAME_LOG_LEVEL: debug
+      # No debug information: with it, linking the three test programs at once
+      # takes 17.5 GB (measured 2027-01-02), and GitHub shuts a machine of 16 GB
+      # down in the middle of the build.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
 
@@ -1143,6 +1148,9 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       EDAMAME_LOG_LEVEL: debug
+      # See test-native.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
 
