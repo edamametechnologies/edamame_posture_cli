@@ -1734,8 +1734,8 @@ dependencies = [
 
 [[package]]
 name = "edamame_core"
-version = "2.4.2"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#af3041f1759f06c5c998f2110543e05b5d1f8e29"
+version = "2.4.3"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#f02abcb7a2c699f49904302e75f8cf82d63c47ff"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1830,8 +1830,8 @@ dependencies = [
 
 [[package]]
 name = "edamame_foundation"
-version = "2.4.2"
-source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#02ca71ec83a8176632927395f2d107bfa2bd5444"
+version = "2.4.3"
+source = "git+https://github.com/edamametechnologies/edamame_foundation?branch=main#b5a2c55c424be63296f2f28aefd68eeae3b386a8"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "edamame_posture"
-version = "2.4.2"
+version = "2.4.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2244,8 +2244,8 @@ dependencies = [
 
 [[package]]
 name = "flodbadd"
-version = "2.4.2"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#62733b6f659485736a8c46df0a20db1c30d619c3"
+version = "2.4.3"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#c2674594520f0e4ddce1f86577ef90a035349169"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3831,7 +3831,7 @@ dependencies = [
 [[package]]
 name = "l7_ebpf_program"
 version = "0.1.0"
-source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#62733b6f659485736a8c46df0a20db1c30d619c3"
+source = "git+https://github.com/edamametechnologies/flodbadd?branch=main#c2674594520f0e4ddce1f86577ef90a035349169"
 
 [[package]]
 name = "lazy_static"
@@ -7098,7 +7098,7 @@ dependencies = [
 [[package]]
 name = "threatmodels_rs"
 version = "0.1.1"
-source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#a20de37f18417556d44190fae1cfa9d44f10a33f"
+source = "git+https://github.com/edamametechnologies/threatmodels-rs?branch=main#69ccf70343e57c70dfa681be4c8022dc88b1b2e5"
 dependencies = [
  "anyhow",
  "chrono",
