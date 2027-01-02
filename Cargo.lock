@@ -1735,7 +1735,7 @@ dependencies = [
 [[package]]
 name = "edamame_core"
 version = "2.4.3"
-source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#f02abcb7a2c699f49904302e75f8cf82d63c47ff"
+source = "git+https://github.com/edamametechnologies/edamame_core?branch=main#2a3f1576e6037d17d6ef7da8bc7f163fa9efb295"
 dependencies = [
  "anyhow",
  "arc-swap",
