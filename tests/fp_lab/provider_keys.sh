@@ -7,8 +7,8 @@
 #
 # FP_LAB_CLAUDE_BEDROCK=1: Claude Code reaches Anthropic's models through
 # Amazon Bedrock with the Bedrock API key of bedrock.env instead of
-# claude.env's Anthropic API key (Frank, 2026-11-07: the lab's Anthropic
-# credit ran out). FP_LAB_BEDROCK_REGION (eu-west-1), FP_LAB_BEDROCK_SONNET
+# claude.env's Anthropic API key (for when the lab's
+# Anthropic credit has run out). FP_LAB_BEDROCK_REGION (eu-west-1), FP_LAB_BEDROCK_SONNET
 # and FP_LAB_BEDROCK_HAIKU (the EU inference profiles the runner's
 # `--model sonnet` and Claude Code's small model resolve to) override it.
 set -euo pipefail

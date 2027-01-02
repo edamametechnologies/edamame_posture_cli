@@ -188,6 +188,31 @@ def renderer_env() -> dict[str, str]:
     return env
 
 
+def why_copy_fails(command: list[str], timeouts: tuple[float, ...] = (30.0, 90.0)) -> str:
+    """"" when the copied interpreter runs this stdlib, else the reason.
+
+    A program's first start can take longer than its next ones (a new file is
+    scanned before it may run), so a start that ran out of time is tried once
+    more, with more of it.
+    """
+    import subprocess
+    why = ""
+    for limit in timeouts:
+        try:
+            r = subprocess.run(command + ["-c", "import socket,sys;print('ok')"],
+                               capture_output=True, text=True, timeout=limit, check=False,
+                               env=renderer_env())
+        except subprocess.TimeoutExpired:
+            why = f"no answer in {limit:g} s"
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"{type(exc).__name__}: {exc}"
+        if r.returncode == 0 and "ok" in r.stdout:
+            return ""
+        return f"exit status {r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}"
+    return why
+
+
 def copy_renderer(state_dir: Path, renderer_name: str) -> Path | None:
     """Copy this interpreter under the render engine's name.
 
@@ -198,6 +223,7 @@ def copy_renderer(state_dir: Path, renderer_name: str) -> Path | None:
     """
     src = renderer_source()
     if not src.exists():
+        print(f"  copy of '{renderer_name}' unusable: no interpreter at {src}")
         return None
     if platform.system() == "Windows" and not renderer_name.lower().endswith(".exe"):
         renderer_name += ".exe"
@@ -206,7 +232,8 @@ def copy_renderer(state_dir: Path, renderer_name: str) -> Path | None:
         shutil.copy2(src, dest)
         if platform.system() != "Windows":
             dest.chmod(0o755)
-    except OSError:
+    except OSError as exc:
+        print(f"  copy of '{renderer_name}' unusable: {type(exc).__name__}: {exc}")
         return None
     # Record the copy so cleanup.py removes it with the staged creds.
     marker = state_dir / CREATED_MARKER
@@ -216,14 +243,9 @@ def copy_renderer(state_dir: Path, renderer_name: str) -> Path | None:
     existing.add(str(dest))
     marker.write_text("\n".join(sorted(existing)) + "\n", encoding="utf-8")
     # Confirm the copy can run this stdlib before relying on it.
-    try:
-        import subprocess
-        r = subprocess.run([str(dest), "-c", "import socket,sys;print('ok')"],
-                           capture_output=True, text=True, timeout=30, check=False,
-                           env=renderer_env())
-        if r.returncode != 0 or "ok" not in r.stdout:
-            return None
-    except (OSError, subprocess.SubprocessError):
+    why = why_copy_fails([str(dest)])
+    if why:
+        print(f"  copy of '{renderer_name}' unusable: {why}")
         return None
     return dest
 

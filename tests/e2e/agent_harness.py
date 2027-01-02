@@ -37,6 +37,7 @@ import io
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -134,6 +135,28 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+# What no program this harness starts finds in its environment. An agent CLI
+# runs with every permission, so its environment is the model's to read: the
+# job's token, the daemon's Portal key and another agent's provider key are no
+# part of a drive. A driver gives its own agent the one key it needs, by name.
+_SECRET_VARIABLE = re.compile(
+    r"(^|_)(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|PIN|PSK|PEM|CREDENTIALS?|SIGNATURE)(_|$)"
+)
+# Files a step of the job writes to change the steps after it.
+_JOB_FILES = {"GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STATE", "GITHUB_STEP_SUMMARY"}
+
+
+def child_environment(env: dict | None) -> dict:
+    """This process's environment without its secrets, and `env` over it."""
+    full = {
+        name: value
+        for name, value in os.environ.items()
+        if not _SECRET_VARIABLE.search(name.upper()) and name.upper() not in _JOB_FILES
+    }
+    full.update(env or {})
+    return full
+
+
 def run_cmd(
     cmd: list[str],
     cwd: Path | None,
@@ -143,13 +166,10 @@ def run_cmd(
 ) -> int:
     """Run a command, streaming output, returning the exit code (124 on timeout)."""
     log(f"  $ {' '.join(cmd)}")
-    full_env = dict(os.environ)
-    if env:
-        full_env.update(env)
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
-        env=full_env,
+        env=child_environment(env),
         text=True,
         # Force UTF-8 decode: on the Windows runner text=True otherwise uses the
         # cp1252 locale codec, which raises UnicodeDecodeError on UTF-8 installer
@@ -201,14 +221,11 @@ def popen_cmd(
     `own_group`: in a process group of its own, so that `_kill_tree` ends what
     it started as well (an npm CLI is a launcher around the program)."""
     log(f"  $ (bg) {' '.join(cmd)}  > {log_path.name}")
-    full_env = dict(os.environ)
-    if env:
-        full_env.update(env)
     fh = log_path.open("w", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
-        env=full_env,
+        env=child_environment(env),
         text=True,
         # Same UTF-8 forcing as run_cmd: avoid cp1252 decode crashes on the Windows
         # runner when the child streams UTF-8 output into the captured log.
@@ -239,11 +256,14 @@ def cli_path(*candidates: str) -> str | None:
 
 # ── Observer / score RPC helpers ─────────────────────────────────────────
 
-def rpc_quiet(method: str, args: str | None = None, timeout: float = 30.0) -> object | None:
+def rpc_quiet(
+    method: str, args: str | None = None, timeout: float = 30.0, secret: bool = False
+) -> object | None:
     # `timeout` defaults to cli_rpc's own default; the FP lab raises it for ticks
-    # that wait on an LLM round-trip.
+    # that wait on an LLM round-trip. `secret`: the arguments stay off the
+    # command line.
     try:
-        return cli_rpc(method, args, timeout=timeout)
+        return cli_rpc(method, args, timeout=timeout, secret=secret)
     except Exception as exc:  # noqa: BLE001
         log(f"  WARN: {method} failed: {exc}")
         return None
@@ -405,9 +425,8 @@ def drive_claude_code(
         "BASH_DEFAULT_TIMEOUT_MS": "200000",
         "BASH_MAX_TIMEOUT_MS": "200000",
     }
-    # On Bedrock the agent's credential and region come from the environment.
-    if not bedrock:
-        env["ANTHROPIC_API_KEY"] = key
+    # The region and the switch to Bedrock come from the environment.
+    env["AWS_BEARER_TOKEN_BEDROCK" if bedrock else "ANTHROPIC_API_KEY"] = key
     env.update(extra_env or {})
     if background:
         assert log_path is not None
@@ -473,10 +492,22 @@ def _augment_path(*dirs: str) -> None:
 # day: on 2026-10-14 its provider-resolution changes after 79651b71 sent
 # `chat --provider anthropic` to an OpenAI-compatible endpoint (HTTP 404, no
 # session written) and failed the drive on every platform. Both installers
-# take a commit; HERMES_INSTALL_COMMIT overrides the pin (empty: main).
-HERMES_INSTALL_COMMIT = os.environ.get(
-    "HERMES_INSTALL_COMMIT", "79651b71bd56efd76d06f3de1df64dde09b58ff3"
-)
+# take a commit; HERMES_INSTALL_COMMIT overrides the pin (empty: main). To move
+# the pin, dispatch agent_monitoring_e2e.yml with hermes_commit set to the
+# commit of a Hermes release first: the three legs show whether it still drives.
+HERMES_PINNED_COMMIT = "79651b71bd56efd76d06f3de1df64dde09b58ff3"
+
+
+def hermes_commit(env) -> str:
+    """The commit of Hermes to install; "" is its main branch. It goes into a
+    shell command, so anything but a commit is refused."""
+    commit = env.get("HERMES_INSTALL_COMMIT", HERMES_PINNED_COMMIT).strip()
+    if commit and not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit("HERMES_INSTALL_COMMIT is not a commit (40 hexadecimal digits)")
+    return commit
+
+
+HERMES_INSTALL_COMMIT = hermes_commit(os.environ)
 HERMES_INSTALL_SH = (
     "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --skip-browser"
     + (f" --commit {HERMES_INSTALL_COMMIT}" if HERMES_INSTALL_COMMIT else "")
@@ -668,12 +699,7 @@ def drive_hermes(workdir: Path, prompt: str, timeout: int, background: bool, log
     hermes_home = _hermes_home()
     hermes_home.mkdir(parents=True, exist_ok=True)
     # Hermes loads credentials from <HERMES_HOME>/.env even with --ignore-user-config.
-    env_lines = [
-        f"{name}={os.environ[name]}"
-        for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")
-        if os.environ.get(name)
-    ]
-    (hermes_home / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+    (hermes_home / ".env").write_text(f"{key_var}={key}\n", encoding="utf-8")
     env = {key_var: key, "HERMES_HOME": str(hermes_home)}
     cfg = os.environ.get("HERMES_CONFIG_SET", "")
     if cfg:  # best-effort: also leaves a config.yaml so ~/.hermes is discoverable
@@ -1274,10 +1300,9 @@ def _claude_env() -> dict | None:
     if stub_model_url():
         env.update({"ANTHROPIC_BASE_URL": stub_model_url(), "ANTHROPIC_API_KEY": STUB_KEY})
         return env
-    if claude_code_on_bedrock():
-        return env if os.environ.get("AWS_BEARER_TOKEN_BEDROCK") else None
-    key = os.environ.get("ANTHROPIC_API_KEY", "")
-    return {**env, "ANTHROPIC_API_KEY": key} if key else None
+    name = "AWS_BEARER_TOKEN_BEDROCK" if claude_code_on_bedrock() else "ANTHROPIC_API_KEY"
+    key = os.environ.get(name, "")
+    return {**env, name: key} if key else None
 
 
 def _free_port() -> int:
@@ -1542,7 +1567,7 @@ def ensure_daemon_llm_provider() -> str:
     if not key:
         log(f"  WARN: EDAMAME_LLM_API_KEY unset -- cannot configure daemon LLM (probe: {before})")
         return before
-    res = rpc_quiet("agentic_set_edamame_api_key", json.dumps({"api_key": key}))
+    res = rpc_quiet("agentic_set_edamame_api_key", json.dumps({"api_key": key}), secret=True)
     after = _llm_probe()
     log(f"  agentic_set_edamame_api_key -> {res!r} | before: {before} | after: {after}")
     return after

@@ -5,7 +5,8 @@
 #
 # Usage: apt_stable_publish.sh <package> <version> <deb>...
 #
-# Environment: GPG_KEY_ID and GPG_PASSPHRASE (the imported signing key), the
+# Environment: GPG_KEY_ID (the imported signing key; two, separated by white
+# space, while the repository changes its key) and GPG_PASSPHRASE, the
 # AWS credentials deb-s3 reads, and optionally APT_REPO_URL (the public
 # repository, read for what the suite holds; the tests point it at files).
 #
@@ -260,6 +261,10 @@ for deb in "$@"; do
   RESULTS+=("${arch}=uploaded")
 done
 
+SIGN=()
+for id in $GPG_KEY_ID; do
+  SIGN+=("--sign=$id")
+done
 # The passphrase comes from a file only this account can read.
 if [ "${#UPLOADS[@]}" -gt 0 ]; then
   (umask 077 && printf '%s' "${GPG_PASSPHRASE:-}" > "$WORK/gpg-passphrase")
@@ -271,7 +276,7 @@ for deb in ${UPLOADS[@]+"${UPLOADS[@]}"}; do
   if ! deb-s3 upload --bucket edamame --prefix repo --s3-region eu-west-1 \
       "$deb" \
       --lock \
-      --sign="$GPG_KEY_ID" \
+      "${SIGN[@]}" \
       --gpg-options="--batch --pinentry-mode loopback --passphrase-file $WORK/gpg-passphrase" \
       --suite stable \
       --origin edamame.tech >&2; then

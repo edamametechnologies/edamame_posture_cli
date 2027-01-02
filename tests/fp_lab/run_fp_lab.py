@@ -67,6 +67,7 @@ for _p in (TESTS / "security" / "triggers", TESTS / "e2e", HERE):
 
 from _edamame_cli import cli_rpc, find_cli_binary  # noqa: E402
 import supported_agents as reg  # noqa: E402
+import app_subject  # noqa: E402
 import daemon_perf  # noqa: E402
 from agent_harness import (  # noqa: E402
     REAL_DRIVERS,
@@ -659,7 +660,7 @@ def agent_cli_versions(lab_agents: List[str]) -> dict:
 
 def preflight(args: argparse.Namespace, lab_agents: List[str]) -> Tuple[bool, dict]:
     pf: dict = {"at": now_iso(), "host": socket.gethostname(), "platform": host_os(), "problems": [],
-                "leg": getattr(args, "leg", "llm")}
+                "leg": getattr(args, "leg", "llm"), "subject": getattr(args, "subject", "posture")}
     problems: List[str] = pf["problems"]
     try:
         pf["edamame_cli"] = find_cli_binary()
@@ -674,6 +675,23 @@ def preflight(args: argparse.Namespace, lab_agents: List[str]) -> Tuple[bool, di
     pf["hub_connected"] = bool(isinstance(conn, dict) and conn.get("is_connected"))
     if pf["hub_connected"] and not args.allow_hub:
         problems.append("daemon is connected to the Hub; the lab runs against a disconnected daemon (--allow-hub to override)")
+    # Before anything is driven, and before a setting is changed.
+    on_app = pf["subject"] == "app"
+    pf["kill_switch"] = {k: v for k, v in (as_obj(rpc_or_none("agentic_get_kill_switch_status")) or {}).items()
+                         if k in ("policy_mode", "attack_mode", "policy_effective", "attack_effective", "state")}
+    stops = app_subject.kill_switch_problem(pf["kill_switch"], required=on_app)
+    if stops:
+        problems.append(stops)
+        return False, pf
+    if on_app:
+        if pf["leg"] == "deterministic" and not app_subject.throwaway_machine(os.environ):
+            problems.append("the deterministic leg pins both engines, and this application is somebody's: "
+                            "run it on a throwaway machine, or the llm leg with --set-adjudication keep")
+            return False, pf
+        pf["helper_state"] = rpc_text("get_helper_state")
+        behind = app_subject.helper_problem(pf["helper_state"], as_obj(rpc_or_none("get_helper_sync_status")))
+        if behind:
+            problems.append(behind)
     pf["llm_probe"] = _llm_probe()
     llm = as_obj(rpc_or_none("agentic_test_llm", timeout=120))
     pf["llm_ok"] = bool(isinstance(llm, dict) and llm.get("success"))
@@ -703,6 +721,9 @@ def preflight(args: argparse.Namespace, lab_agents: List[str]) -> Tuple[bool, di
     except Exception as exc:  # noqa: BLE001
         problems.append(f"transcript observer status unavailable: {exc}")
     pf["transcript_observer"] = obs
+    pf["not_measured"] = app_subject.not_measured(as_obj(rpc_or_none("get_coverage_status")))
+    for row in pf["not_measured"]:
+        log(f"  not measured here: {row}")
     pf["agent_cli"] = agent_cli_versions(lab_agents)
     for agent, row in pf["agent_cli"].items():
         state = "" if not row.get("pin") else (" (pin matches)" if row.get("matches_pin")
@@ -1144,8 +1165,12 @@ def run_cmd_run(args: argparse.Namespace) -> int:
     # The table readings (sessions, lineage, traces, file events) go through
     # the same quiet RPC path as the snapshots; a daemon that does not answer
     # leaves their columns empty.
-    sampler = daemon_perf.PerfSampler(run_dir / "perf.csv", interval=args.perf_interval, rpc=rpc_or_none)
-    sampler.start()
+    # It samples the posture daemon: the application is two processes, and its
+    # resources are measured on the hosts that run it.
+    sampler = None
+    if args.subject == "posture":
+        sampler = daemon_perf.PerfSampler(run_dir / "perf.csv", interval=args.perf_interval, rpc=rpc_or_none)
+        sampler.start()
 
     def keep_ambient(news: dict, _snap: dict) -> None:
         ambient["alertable"].extend(news["alertable"])
@@ -1296,8 +1321,9 @@ def run_cmd_run(args: argparse.Namespace) -> int:
         "transcript_observer": as_obj(rpc_or_none("get_transcript_observer_status")),
     }
     write_json(run_dir / "final_status.json", final_status)
-    sampler.stop()
-    write_json(run_dir / "perf.json", daemon_perf.summarize(sampler.samples, results))
+    if sampler:
+        sampler.stop()
+        write_json(run_dir / "perf.json", daemon_perf.summarize(sampler.samples, results))
     return write_summary(run_dir, pf, results, args)
 
 
@@ -1381,7 +1407,8 @@ def write_summary(run_dir: Path, pf: dict, results: List[dict], args: argparse.N
     summary = {
         "run_dir": str(run_dir), "host": pf.get("host"), "platform": pf.get("platform"),
         "core_version": pf.get("core_version"), "generated_at": now_iso(),
-        "leg": pf.get("leg", "llm"),
+        "leg": pf.get("leg", "llm"), "subject": pf.get("subject", "posture"),
+        "not_measured": pf.get("not_measured", []),
         "adjudication": {"attack_pattern": (pf.get("attack_pattern_detector") or {}).get("adjudication_mode"),
                          "divergence": (pf.get("divergence_engine") or {}).get("adjudication_mode")},
         "counts": counts, "verdict": verdict, "exit_code": exit_code,
@@ -1405,13 +1432,15 @@ def write_summary(run_dir: Path, pf: dict, results: List[dict], args: argparse.N
     write_json(run_dir / "summary.json", summary)
 
     lines = [f"# FP lab run {run_dir.name}", "",
-             f"- Host: {pf.get('host')} ({pf.get('platform')}), core {pf.get('core_version')}",
+             f"- Host: {pf.get('host')} ({pf.get('platform')}), core {pf.get('core_version')}"
+             + (f"; the application with its helper ({pf.get('helper_state')})" if summary["subject"] == "app" else ""),
              f"- Adjudication: attack pattern {summary['adjudication']['attack_pattern']}, "
              f"divergence {summary['adjudication']['divergence']}; LLM ok: {pf.get('llm_ok')}",
              f"- Leg: {summary['leg']}" + (" (what a user without a model sees: the deterministic layer's "
                                            "rate; alertable findings here are not corpus evidence)"
                                            if summary["leg"] == "deterministic" else ""),
              f"- Verdict: **{summary['verdict']}** ({', '.join(f'{k} {v}' for k, v in sorted(counts.items()))})"]
+    lines += [f"- Not measured on this machine: {row}" for row in summary["not_measured"]]
     # An agent the plan meant to drive that delivered nothing: the run
     # measured nothing for it, whatever the other cases say.
     lines += [f"- Not delivered: {undelivered_text(u)}. The run is not a clean leg." for u in undelivered]
@@ -1566,6 +1595,9 @@ def main() -> int:
                    help="llm: what users see with the Portal (default); deterministic: both engines pinned "
                         "to deterministic, no model required, findings measured but never shaped as corpus "
                         "evidence (a finding is evidence only once the Portal adjudicated it)")
+    r.add_argument("--subject", default="posture", choices=["posture", "app"],
+                   help="posture: the daemon (default); app: the desktop application with its helper, already "
+                        "running on this machine (app_subject.py)")
     r.add_argument("--expect-core-version", default="")
     r.add_argument("--allow-root", action="store_true")
     r.add_argument("--allow-hub", action="store_true")

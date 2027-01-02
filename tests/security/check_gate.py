@@ -346,7 +346,15 @@ def _baseline_raw_candidates(data: Optional[dict]) -> Optional[dict]:
         return None
     adjudication = data.get("adjudication")
     ticks = _as_int(adjudication.get("ticks")) if isinstance(adjudication, dict) else None
-    return {"ticks": ticks, "ticks_with_raw_candidates": ticks_with, "raw_candidates_max": peak}
+    named = data.get("raw_candidates")
+    return {
+        "ticks": ticks,
+        "ticks_with_raw_candidates": ticks_with,
+        "raw_candidates_max": peak,
+        # How many distinct ones the baseline names; None: none named (an
+        # older daemon or script).
+        "named": len(named) if isinstance(named, list) and named else None,
+    }
 
 
 def _had_raw_candidates(raw: Optional[dict]) -> bool:
@@ -361,8 +369,8 @@ def idle_raw_candidate_lines(
 ) -> Tuple[List[str], List[str]]:
     """``(lines, notes)`` for the idle baseline section, from the baselines
     that were read: one line per platform with its raw candidate counts
-    (counts only, never their content) and a NOTE when a clean baseline had
-    some. One line when none had any; nothing when no baseline recorded the
+    (counts only: the platform's artifact names them) and a NOTE when a
+    clean baseline had some. One line when none had any; nothing when no baseline recorded the
     counts (an earlier ``run_false_positive_baseline.sh``)."""
     recorded = {p: raw for p, raw in raw_by_platform.items() if raw is not None}
     if not recorded:
@@ -392,6 +400,11 @@ def idle_raw_candidate_lines(
                 f"- {platform} ({state} baseline): {raw['ticks_with_raw_candidates']} of"
                 f" {ticks} tick(s) had raw candidates, at most {raw['raw_candidates_max']}"
                 " on one tick"
+                + (
+                    f"; {raw['named']} distinct, named in its baseline.json (`raw_candidates`)"
+                    if raw["named"]
+                    else "; the baseline does not name them"
+                )
             )
     lines.append("")
     notes: List[str] = []

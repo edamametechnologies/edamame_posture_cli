@@ -299,7 +299,8 @@ mod platform {
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::process::Command;
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetKernelObjectSecurity,
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid,
@@ -458,15 +459,7 @@ mod platform {
         let wanted = (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0;
         let mut needed = 0u32;
         // SAFETY: a size query with no buffer.
-        let _ = unsafe {
-            GetKernelObjectSecurity(
-                handle,
-                wanted,
-                PSECURITY_DESCRIPTOR::default(),
-                0,
-                &mut needed,
-            )
-        };
+        let _ = unsafe { GetKernelObjectSecurity(handle, wanted, None, 0, &mut needed) };
         if needed == 0 {
             return Err("security descriptor cannot be read".to_string());
         }
@@ -476,7 +469,7 @@ mod platform {
             GetKernelObjectSecurity(
                 handle,
                 wanted,
-                PSECURITY_DESCRIPTOR(buffer.as_mut_ptr() as *mut _),
+                Some(PSECURITY_DESCRIPTOR(buffer.as_mut_ptr() as *mut _)),
                 needed,
                 &mut needed,
             )

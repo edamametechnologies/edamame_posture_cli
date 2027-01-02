@@ -22,6 +22,10 @@ case "$1" in
         # tracks it now that the conffile is obsolete.
         rm -f "$CONF.dpkg-new"
 
+        # The signing keys of the EDAMAME package repositories, on a host whose
+        # source an EDAMAME installer wrote.
+        sh /usr/share/edamame_posture/repository_keys.sh || true
+
         # Remind about configuration
         echo "Please configure $CONF and restart the service"
 

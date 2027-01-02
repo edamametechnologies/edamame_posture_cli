@@ -261,7 +261,12 @@ def check_prerequisites() -> dict:
         if not as_bool(status.get("running")):
             problems.append("attack pattern detector is not running")
         if as_bool(status.get("ticker_stalled")):
-            problems.append("the agentic ticker is stalled (last_run is old): restart the daemon")
+            lane = status.get("ticker_lane")
+            if isinstance(lane, dict) and as_bool(lane.get("aborting")):
+                problems.append("the detector's runs are cut off, they take too long: look at the "
+                                "helper and at the computer's load")
+            else:
+                problems.append("the detector is stalled (last_run is old): restart the daemon")
         out["adjudication_mode"] = status.get("adjudication_mode")
     else:
         problems.append("attack pattern detector status unreadable")

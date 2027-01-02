@@ -231,7 +231,7 @@ def _windows_daemons() -> List[Tuple[int, float, float]]:
 # reusable: the FP lab's installer case took it from 404 to 801 MB over four
 # bursts while the physical footprint came back to 316 MB after each
 # (2026-11-07, the seventh 2.3.2 candidate's build), and the RSS slope read
-# that as growth. There the slope reads the footprint (Frank, 2026-11-09).
+# that as growth. There the slope reads the footprint (2026-11-09).
 def _top_size_bytes(text: str) -> Optional[float]:
     """`top`'s MEM column (`316M`, `1024K`, `1.2G`, a trailing `+` / `-`
     when it changed since the previous sample) in bytes."""

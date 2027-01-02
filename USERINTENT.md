@@ -172,8 +172,8 @@ edamame_cli --version
   continuous observation.
 
 For local intent extraction we recommend **disconnected background mode**:
-no Hub credentials, no domain authentication, capture and the AI
-transcript observer enabled.
+no Hub credentials, no domain authentication, no connection to EDAMAME's
+services, capture and the AI transcript observer enabled.
 
 ### Recommended: background, disconnected, capture on, observer on
 
@@ -695,9 +695,11 @@ on monitored paths, and the full text of AI-agent reasoning sessions
 (user prompts and assistant replies) for any discovered agent.
 
 **Where the data lives.** Locally, in the daemon process. Nothing in
-this guide ships data off the host. The Hub / Portal flags
-(`--user`, `--domain`, `--pin`, `EDAMAME_LLM_API_KEY`) are deliberately
-absent from `background-start-disconnected`.
+this guide ships data off the host: `background-start-disconnected` opens
+no connection to EDAMAME's services (since 2.4.3), and the Hub flags
+(`--user`, `--domain`, `--pin`) are absent from it. An AI provider you name,
+or a Portal key you set (`EDAMAME_LLM_API_KEY`), is the exception: the
+adjudication of findings then goes there.
 
 **What is NOT captured today.**
 

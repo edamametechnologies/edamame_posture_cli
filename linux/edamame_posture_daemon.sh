@@ -102,6 +102,50 @@ for kill_switch_setting in "agent_kill_switch_policy:$agent_kill_switch_policy" 
   esac
 done
 
+# Who names the network addresses. Empty or absent: the flag is not passed and
+# the stored setting stays as it is.
+name_lookup="$(get_config_value "name_lookup" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+case "$name_lookup" in
+  ""|public|system|none)
+    ;;
+  *)
+    echo "name_lookup '$name_lookup' in $CONF is not one of public, system, none"
+    exit 1
+    ;;
+esac
+
+# The usage statistics and the crash reports: on or off. Empty, absent or on:
+# the flag is not passed, and the environment of the service or the stored
+# setting decides.
+usage_statistics="$(get_config_value "usage_statistics" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+crash_reports="$(get_config_value "crash_reports" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+for report_setting in "usage_statistics:$usage_statistics" "crash_reports:$crash_reports"; do
+  case "${report_setting#*:}" in
+    ""|on|true|yes|1|off|false|no|0)
+      ;;
+    *)
+      echo "${report_setting%%:*} '${report_setting#*:}' in $CONF is not one of on, off"
+      exit 1
+      ;;
+  esac
+done
+
+# The AI details shared with the EDAMAME Hub: a comma-separated list. Empty or
+# absent: the flag is not passed and what is shared stays as it is.
+export_ai_details="$(get_config_value "export_ai_details" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+ai_details_rest="${export_ai_details:+$export_ai_details,}"
+while [ -n "$ai_details_rest" ]; do
+  case "${ai_details_rest%%,*}" in
+    agents|mcp|mcp_servers|programs|folders|secrets|findings)
+      ;;
+    *)
+      echo "export_ai_details '$export_ai_details' in $CONF: '${ai_details_rest%%,*}' is not one of agents, mcp, programs, folders, secrets, findings"
+      exit 1
+      ;;
+  esac
+  ai_details_rest="${ai_details_rest#*,}"
+done
+
 # Agentic configuration
 agentic_mode="$(get_config_value "agentic_mode")"
 agentic_interval="$(get_config_value "agentic_interval")"
@@ -437,6 +481,30 @@ fi
 if [ -n "$agent_kill_switch_attacks" ]; then
   set -- "$@" --agent-kill-switch-attacks "$agent_kill_switch_attacks"
   echo "Agent kill switch, attack patterns: $agent_kill_switch_attacks"
+fi
+
+if [ -n "$name_lookup" ]; then
+  set -- "$@" --name-lookup "$name_lookup"
+  echo "Names of network addresses: $name_lookup"
+fi
+
+case "$usage_statistics" in
+  off|false|no|0)
+    set -- "$@" --no-usage-statistics
+    echo "Usage statistics: off"
+    ;;
+esac
+
+case "$crash_reports" in
+  off|false|no|0)
+    set -- "$@" --no-crash-reports
+    echo "Crash reports: off"
+    ;;
+esac
+
+if [ -n "$export_ai_details" ]; then
+  set -- "$@" --export-ai-details "$export_ai_details"
+  echo "AI details shared with the Hub: $export_ai_details"
 fi
 
 echo "Starting edamame_posture service..."

@@ -1,0 +1,131 @@
+name: FP lab (application and helper)
+
+# The FP lab's scenarios (tests/fp_lab) against the desktop application with
+# its privileged helper, once a week and on dispatch. The daemon's lab
+# (fp_lab_ci.yml) measures one root process. In the application the same
+# detection reads what the helper hands over, so a fault of that path shows
+# here alone.
+#
+#   - Subject: the packages customers install, macOS PKG and Windows bundle,
+#     of the newest release, published or still a prerelease (the beta
+#     channel), or of the version a dispatch names. app_subject.py fetches
+#     them, checks their digest and our signature, installs and starts them.
+#   - Machines: GitHub-hosted, which end with the job. app_subject.py refuses
+#     any other. Linux has no leg: its application has no helper.
+#   - Kill switch: off, as a new installation has it. The runner refuses to
+#     drive an agent under any mode but off and warn.
+#   - Leg: deterministic, no model. No key of ours reaches the application;
+#     the agents get their own provider keys, as in the daemon's lab.
+#
+# What a hosted machine cannot measure (a hosted Mac grants the helper no Full
+# Disk Access) is listed in each run's summary under "Not measured on this
+# machine", from the application's own coverage record.
+#
+# Red on an alertable finding, a divergence incident, an agent that delivered
+# no case, or an application without its helper. Each leg uploads its run as
+# fp-lab-app-deterministic-<label>. No release step reads this workflow.
+
+on:
+  schedule:
+    - cron: '23 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: 'Release of the application to measure (X.Y.Z; empty = the newest, a prerelease included)'
+        required: false
+        default: ''
+      fp_lab_scenarios:
+        description: 'CSV of scenario ids, case ids or tag:<name> (empty = the whole catalog)'
+        required: false
+        default: ''
+
+permissions: read-all
+
+jobs:
+  plan:
+    name: Plan (the release to measure)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Setup EDAMAME Posture
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+          edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+          edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+          edamame_id: ${{ github.run_id }}-fp-lab-app-plan
+          network_scan: true
+          auto_whitelist: true
+          auto_whitelist_artifact_name: edamame-auto-whitelist-fp-lab-app-plan
+          auto_remediate: true
+          token: ${{ secrets.DEV_GITHUB_TOKEN }}
+          wait_for_api: true
+          wait_repository: edamametechnologies/edamame_core
+          wait_for_https: true
+          packet_capture: true
+          vulnerability_detection: true
+          vulnerability_detection_interval: "60"
+          agentic_mode: analyze
+          agentic_provider: edamame
+          agentic_interval: 600
+        env:
+          EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
+
+      - name: Name the release
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_VERSION: ${{ inputs.app_version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$IN_VERSION" ]; then
+            VERSION="$IN_VERSION"; WHY="named by the dispatch"
+          else
+            # A failed lookup stops the job; it is never read as "no release".
+            VERSION=$(gh api "repos/edamametechnologies/edamame_security/releases?per_page=100" \
+              --jq '[.[] | select(.draft == false)] | max_by(.published_at) | .tag_name // "" | ltrimstr("v")')
+            WHY="the newest release"
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$VERSION' is no version X.Y.Z"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "- Application and helper: **$VERSION** ($WHY)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check job status before posture dump
+        id: job_status_check
+        if: failure()
+        run: echo "job_was_failing=true" >> "$GITHUB_OUTPUT"
+
+      - name: Dump EDAMAME Posture sessions
+        id: dump_sessions
+        if: always()
+        uses: edamametechnologies/edamame_posture_action@v1
+        with:
+          dump_sessions_log: true
+          promote_exceptions: ${{ vars.EDAMAME_AUTO_WHITELIST_PROMOTE_EXCEPTIONS }}
+          dump_vulnerability_findings: true
+          exit_on_vulnerability_findings: true
+
+  lab:
+    name: Application leg
+    needs: plan
+    uses: ./.github/workflows/agent_monitoring_e2e.yml
+    with:
+      caller: fp-lab-app
+      mode: fp_lab
+      fp_lab_leg: deterministic
+      fp_lab_app_version: ${{ needs.plan.outputs.version }}
+      fp_lab_scenarios: ${{ inputs.fp_lab_scenarios || '' }}
+    secrets: inherit
+
+  notify:
+    name: Slack alert
+    needs: [plan, lab]
+    if: always()
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
+    with:
+      results: ${{ toJSON(needs) }}
+    secrets:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

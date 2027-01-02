@@ -71,6 +71,20 @@ jobs:
         run: |
           python3 -m unittest discover -s tests/e2e -p 'test_agent_work.py' -v
 
+      # The security gate's own checks: what check_gate.py accepts, how a
+      # finding is matched to its scenario and exported, the lineage gate, the
+      # triggers' helpers. No daemon; the network they use is this machine's.
+      - name: Test the security gate's checks
+        run: |
+          python3 -m unittest discover -s tests/security -p 'test_*.py'
+
+      # The FP lab's runner and scenarios, and the summary of the local loop,
+      # on made-up runs: no agent, daemon or network.
+      - name: Test the FP lab's runner and the local loop's summary
+        run: |
+          python3 -m unittest discover -s tests/fp_lab -p 'test_*.py'
+          python3 -m unittest discover -s tests/local_loop -p 'test_*.py'
+
       - run: rustup component add rustfmt
 
       - name: Check code format

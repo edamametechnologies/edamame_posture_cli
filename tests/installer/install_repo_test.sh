@@ -150,6 +150,11 @@ case "$*" in
         printf '%s|%s|%s\n' "$*" "$(tail -n 1 "$_list" 2>/dev/null)" "$(sha256sum < "$APT_CHECK_KEYRING" 2>/dev/null | cut -d' ' -f1)" >> "$APT_CHECK_LOG"
         printf '%s\n' "${LC_ALL-not set}" > "$APT_CHECK_LOCALE"
         echo "Get:1 the output of apt-get update"
+        if [ "$(wc -l < "$APT_CHECK_LOG" | tr -d ' ')" -le "${APT_CHECK_LOCKED:-0}" ]; then
+            echo "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 4242 (apt-get)" >&2
+            echo "E: Unable to lock directory /var/lib/apt/lists/" >&2
+            exit 100
+        fi
         if [ -n "${APT_CHECK_SAYS+set}" ]; then
             printf '%s\n' "$APT_CHECK_SAYS" >&2
         elif [ "${APT_CHECK_RC:-0}" -ne 0 ]; then
@@ -418,7 +423,7 @@ reset_case() {
     : > "$SUDO_LOG"
     : > "$APT_CHECK_LOG"
     : > "$APK_ARCH_LOG"
-    unset APT_CHECK_RC APT_CHECK_SAYS APK_ARCH
+    unset APT_CHECK_RC APT_CHECK_SAYS APT_CHECK_LOCKED APK_ARCH
     APT_CHECK_KEYRING="$EDAMAME_APT_KEYRING"
     export APT_CHECK_KEYRING
     printf '%s\n' "$APK_BASE_TEXT" > "$EDAMAME_APK_REPOSITORIES"
@@ -1293,9 +1298,31 @@ said_case "apt prints no error: the status alone" "W: a warning and nothing else
 said_case "apt prints nothing: the status alone" "" "status 100"
 said_case "apt prints two errors: the first" "$(printf 'W: a warning\nE: the first\nE: the second')" "status 100: the first"
 said_case "an error whose text starts like an error line: cut once" "E: E: twice" "status 100: E: twice"
-said_case "apt's lock is held: the warning says so" \
-    "$(printf 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 4242 (apt-get)\nE: Unable to lock directory /var/lib/apt/lists/')" \
-    "status 100: Could not get lock /var/lib/apt/lists/lock. It is held by process 4242 (apt-get)"
+# Another program holds apt's lock on the package lists: the setup says so
+# once, waits and asks again, EDAMAME_APT_LOCK_WAIT seconds at most (120; 10
+# here, two waits, and `sleep` returns at once).
+locked_case() {
+    reset_case
+    APT_CHECK_LOCKED="$2"
+    export APT_CHECK_LOCKED
+    _lock_wait_was="$EDAMAME_APT_LOCK_WAIT"
+    EDAMAME_APT_LOCK_WAIT=10
+    : > "$WORK/slept"
+    sleep() { printf '%s\n' "$1" >> "$WORK/slept"; }
+    run_setup
+    unset -f sleep
+    EDAMAME_APT_LOCK_WAIT="$_lock_wait_was"
+    assert_eq "$1: status, questions to apt, seconds waited, how often it is said" \
+        "$RC:$(wc -l < "$APT_CHECK_LOG" | tr -d ' '):$(awk '{ s += $1 } END { print s + 0 }' "$WORK/slept"):$(grep -c 'Another program is using apt: waiting for it, 10 seconds at most' "$OUT")" "$3"
+}
+assert_eq "the wait for apt's lock is 120 seconds" "$EDAMAME_APT_LOCK_WAIT" "120"
+locked_case "apt's lock is held once" 1 "0:2:5:1"
+assert_eq "apt's lock is held once: the list is added, no warning" "$(cat "$EDAMAME_APT_LIST"):$(warn_count)" "$OUR_ENTRY:0"
+locked_case "apt's lock is held until the last question" 2 "0:3:10:1"
+locked_case "apt's lock stays held" 99 "1:3:10:1"
+assert_eq "apt's lock stays held: the warning says so, the list is taken back" "$(grep 'WARN' "$OUT")" \
+    "$(not_added "status 100: Could not get lock /var/lib/apt/lists/lock. It is held by process 4242 (apt-get)")"
+assert_absent "apt's lock stays held: no list is left" "$EDAMAME_APT_LIST"
 said_case "\"E: \" further in a line: not an error line" "$(printf ' E: after a blank\nW: E: in a warning\nN: E: in a notice\nE:no blank')" "status 100"
 said_case "an error with a control character: passed over for the next" "$(printf 'E: with \033[31m an escape\nE: a tab\tin it\nE: the plain one')" "status 100: the plain one"
 said_case "only an error with a control character: the status alone" "$(printf 'E: with \033]0;a title\007 in it')" "status 100"
@@ -2077,6 +2104,55 @@ reset_case
 mkdir -p "$ROOT/etc/apk/repositories.d"
 printf '%s\n' "$EDAMAME_APK_REPO_URL" > "$ROOT/etc/apk/repositories.d/edamame.list"
 apk_managed_case "apk, entry in a file of repositories.d"
+# The key the repository changes to (EDAMAME_APK_NEXT_KEY), once the
+# installer carries one: it is written beside the present one, under an entry
+# that is ours. The bytes here are no key: apk is not asked.
+assert_eq "apk, next key: its name, its digest and its bytes are given together or not at all" \
+    "$([ -n "$EDAMAME_APK_NEXT_KEY" ] && echo given):$([ -n "$EDAMAME_APK_NEXT_KEY_SHA256" ] && echo given):$(edamame_apk_next_key_bytes | sha256sum | cut -d' ' -f1)" \
+    "$(if [ -n "$EDAMAME_APK_NEXT_KEY" ]; then echo "given:given:$EDAMAME_APK_NEXT_KEY_SHA256"; else echo "::$(printf '' | sha256sum | cut -d' ' -f1)"; fi)"
+NEXT_BYTES="$WORK/next_key_bytes"
+printf 'the bytes of the next key\n' > "$NEXT_BYTES"
+(
+    edamame_apk_next_key_bytes() { cat "$NEXT_BYTES"; }
+    next_case() {
+        reset_case
+        EDAMAME_APK_NEXT_KEY="$ROOT/etc/apk/keys/edamame-next.rsa.pub"
+        EDAMAME_APK_NEXT_KEY_SHA256="$(sum_of "$NEXT_BYTES")"
+    }
+    next_case
+    run_apk_setup
+    printf 'fresh %s\n' "$RC:$(warn_count):$(sum_of "$EDAMAME_APK_KEY"):$(sum_of "$EDAMAME_APK_NEXT_KEY"):$(file_mode "$EDAMAME_APK_NEXT_KEY")"
+    next_case
+    apk_entry
+    apk_good_key
+    run_apk_repair
+    printf 'repair %s\n' "$RC:$(warn_count):$(sum_of "$EDAMAME_APK_NEXT_KEY"):$(cat "$EDAMAME_APK_REPOSITORIES" | cksum)"
+    run_apk_repair
+    printf 'again %s\n' "$RC:$(cat "$OUT")"
+    printf 'another file\n' > "$EDAMAME_APK_NEXT_KEY"
+    run_apk_repair
+    printf 'other %s\n' "$RC:$(cat "$OUT"):$(cat "$EDAMAME_APK_NEXT_KEY")"
+    next_case
+    run_apk_repair
+    printf 'nowhere %s\n' "$RC:$(cat "$OUT"):$(entries_in "$ROOT/etc/apk/keys")"
+    next_case
+    apk_entry
+    apk_good_key
+    printf 'other bytes\n' > "$NEXT_BYTES"
+    run_apk_repair
+    printf 'wrong %s\n' "$RC:$(warn_count):$(entries_in "$ROOT/etc/apk/keys"):$(grep -c 'its next signing key is not in place' "$OUT")"
+) > "$WORK/next_key_cases"
+next_said() { sed -n "s/^$1 //p" "$WORK/next_key_cases"; }
+printf 'the bytes of the next key\n' > "$NEXT_BYTES"
+reset_case
+apk_entry
+assert_eq "apk, next key, fresh host: both keys are written, no warning" "$(next_said fresh)" "0:0:$APK_PIN:$(sum_of "$NEXT_BYTES"):644"
+assert_eq "apk, next key, our entry and the present key: the repair adds the next one and leaves the repositories file" \
+    "$(next_said repair)" "0:0:$(sum_of "$NEXT_BYTES"):$(cksum < "$EDAMAME_APK_REPOSITORIES")"
+assert_eq "apk, next key in place: the repair is silent" "$(next_said again)" "0:"
+assert_eq "apk, next key, another file at its path: left as it is, silent" "$(next_said other)" "0::another file"
+assert_eq "apk, next key, no entry of ours: the repair writes nothing" "$(next_said nowhere)" "0::0"
+assert_eq "apk, next key, bytes that are not the ones of its digest: no file is written, one warning, apk is used" "$(next_said wrong)" "0:1:1:1"
 # A commented entry configures nothing: the repair does nothing, the setup
 # adds the entry below.
 reset_case
@@ -2240,9 +2316,9 @@ assert_eq "the block runs apk in one place, to ask for the architecture" \
     "$(grep -v '^[[:space:]]*#' "$BLOCK" | grep -E '(^[[:space:]]*|\$SUDO[[:space:]]+|[;&|(][[:space:]]*)apk( |$)' | sed 's/^ *//')" \
     '_apk_arch=$(apk --print-arch 2>/dev/null) || _apk_arch=""'
 # shellcheck disable=SC2016,SC1003 # the text of the block, not an expansion
-assert_eq "the block runs apt-get in one place, restricted to the EDAMAME list, and never asks for every error to count" \
-    "$(grep -v '^[[:space:]]*#' "$BLOCK" | grep -c -E '(^[[:space:]]*|\$SUDO[[:space:]]+|[;&|(][[:space:]]*)apt-get'):$(grep -c -x -F '        $SUDO apt-get update \' "$BLOCK"):$(grep -c -F -e '-o Dir::Etc::sourcelist="$EDAMAME_APT_LIST"' "$BLOCK"):$(grep -c -F -e '-o Dir::Etc::sourceparts=-' "$BLOCK"):$(grep -c -x -F -e '            -o APT::Get::List-Cleanup=0 < /dev/null 2>&1' "$BLOCK"):$(grep -v '^[[:space:]]*#' "$BLOCK" | grep -c 'Error-Mode')" \
-    "1:1:1:1:1:0"
+assert_eq "the block runs apt-get in one place, checks the EDAMAME list in one place, restricted to that list, and never asks for every error to count" \
+    "$(grep -v '^[[:space:]]*#' "$BLOCK" | grep -c -E '(^[[:space:]]*|\$SUDO[[:space:]]+|[;&|(][[:space:]]*)apt-get'):$(grep -c -x -F '            $SUDO apt-get update "$@" < /dev/null 2>&1' "$BLOCK"):$(grep -v '^[[:space:]]*#' "$BLOCK" | grep -c -E '(^|[^a-z_])edamame_apt_update( |$)'):$(grep -c -F -e '-o Dir::Etc::sourcelist="$EDAMAME_APT_LIST"' "$BLOCK"):$(grep -c -F -e '-o Dir::Etc::sourceparts=-' "$BLOCK"):$(grep -c -F -e '-o APT::Get::List-Cleanup=0' "$BLOCK"):$(grep -v '^[[:space:]]*#' "$BLOCK" | grep -c 'Error-Mode')" \
+    "1:1:1:1:1:1:0"
 if [ "$SETUPS_FAILED" -ge 50 ]; then
     ok "the cases hold at least 50 setups that returned another status than 0 ($SETUPS_FAILED)"
 else

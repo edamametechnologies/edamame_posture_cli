@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# deploy_owned_posture.sh -- run the FP lab on a dogfood host against a posture
+# deploy_owned_posture.sh -- run the FP lab on a lab host against a posture
 # daemon we own (the CI build of main), then put the host back on its released
 # service. Runs on the operator machine; everything on the host goes over SSH.
 #
 #   deploy_owned_posture.sh <host> <command> [args]
 #
-# Hosts: test-mint (Linux), fmba-3 (macOS: deploy_owned_posture_macos.sh) and
-# shiawase (Windows: deploy_owned_posture_windows.sh); the desktop legs add
-# `keys` and `agents` commands.
+# <host> is a name of the operator's hosts file, which says whether it is the
+# Linux leg (this script), the macOS one (deploy_owned_posture_macos.sh) or the
+# Windows one (deploy_owned_posture_windows.sh), and how to reach it
+# (lab_hosts.sh has the format).
 #
 # On a desktop host the window stops the released app and disables its helper
 # first, and `stop` re-enables the helper, relaunches the app and removes the
-# owned posture (Frank, 2026-10-05). Only the owned build observes the host
+# owned posture. Only the owned build observes the host
 # during the window.
 #
 # Commands, in the order a lab window uses them:
@@ -33,9 +34,12 @@
 #   stop             stop the owned daemon, restart the released service, verify
 #
 # Credentials: this script handles none. The owned daemon gets the host's own
-# Portal configuration through the released service's EnvironmentFile
-# (/etc/edamame_posture.env, root-only), which systemd reads on the host. The
-# agent provider keys are an operator step on the host (owned_posture.md);
+# Portal configuration, the released service's EnvironmentFile
+# (/etc/edamame_posture.env, root-only). `start` splits it on the host, as
+# root: the Portal key into a file of its own that only root can read, which
+# the daemon reads itself (EDAMAME_LLM_API_KEY_FILE), so that it is not in the
+# daemon's environment, and the rest for systemd to load. `stop` deletes both.
+# The agent provider keys are an operator step on the host (owned_posture.md);
 # without them the agent scenarios report SKIP.
 #
 # Isolation (Linux): the owned daemon is a transient systemd unit whose
@@ -95,27 +99,36 @@ owned_version() {
 }
 
 HOST="${1:-}"; CMD="${2:-}"
-[[ -n "$HOST" && -n "$CMD" ]] || { sed -n '2,33p' "$0"; exit 2; }
+[[ -n "$HOST" && -n "$CMD" ]] || { sed -n '2,34p' "$0"; exit 2; }
 shift 2
 
-case "$HOST" in
-  test-mint)
-    SSH_KEY="${TEST_MINT_KEY:-$HOME/OneDrive - Edamame Technologies/Keys/secrets/test-mint_key.pem}"
-    SSH_TARGET="azureuser@15.224.157.168"
+# shellcheck source=tests/fp_lab/lab_hosts.sh
+source "$HERE/lab_hosts.sh"
+lab_host "$HOST" || die "unknown host $HOST"
+export FP_LAB_HOST_NAME="$HOST"
+FP_LAB_LAN_SSH_HOST="$(lab_lan_ssh_host "$HOST")"
+export FP_LAB_LAN_SSH_HOST
+case "$LAB_LEG" in
+  linux)
+    SSH_TARGET="$LAB_TARGET"
+    SSH_KEY_ARGS=()
+    [[ -z "$LAB_KEY" ]] || SSH_KEY_ARGS=(-i "$LAB_KEY")
     LABEL="ubuntu-x64"
     SERVICE="edamame_posture.service"
     UNIT="edamame-fplab"
     ;;
-  fmba-3)
+  macos)
+    # The address can be given for one window: a laptop moves between networks.
+    export FP_LAB_MAC_HOST="${FP_LAB_MAC_HOST:-${LAB_TARGET#*@}}" FP_LAB_MAC_USER="${FP_LAB_MAC_USER:-${LAB_TARGET%%@*}}"
     exec bash "$HERE/deploy_owned_posture_macos.sh" "$CMD" "$@"
     ;;
-  shiawase)
+  windows)
+    export FP_LAB_WIN_TARGET="${FP_LAB_WIN_TARGET:-$LAB_TARGET}"
     exec bash "$HERE/deploy_owned_posture_windows.sh" "$CMD" "$@"
     ;;
-  *) die "unknown host $HOST" ;;
 esac
 
-ssh_host() { ssh -o ConnectTimeout=20 -o ServerAliveInterval=30 -i "$SSH_KEY" "$SSH_TARGET" "$@"; }
+ssh_host() { ssh -o ConnectTimeout=20 -o ServerAliveInterval=30 ${SSH_KEY_ARGS[@]+"${SSH_KEY_ARGS[@]}"} "$SSH_TARGET" "$@"; }
 BIN_DIR="$CACHE/bin/$RUN_ID/$LABEL"
 case "$CMD" in start|run) OWNED_VERSION=$(owned_version) ;; esac
 
@@ -180,7 +193,7 @@ case "$CMD" in
     REMOTE_SHA=$(ssh_host 'sha256sum ~/fp-lab/bin/edamame_posture 2>/dev/null | cut -d" " -f1' || true)
     if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
       ssh_host 'mkdir -p ~/fp-lab/bin'
-      scp -C -i "$SSH_KEY" "$BIN_DIR/edamame_posture" "$SSH_TARGET:fp-lab/bin/edamame_posture.part"
+      scp -C ${SSH_KEY_ARGS[@]+"${SSH_KEY_ARGS[@]}"} "$BIN_DIR/edamame_posture" "$SSH_TARGET:fp-lab/bin/edamame_posture.part"
       ssh_host "cd ~/fp-lab/bin && echo '$LOCAL_SHA  edamame_posture.part' | sha256sum -c - && mv edamame_posture.part edamame_posture && chmod 755 edamame_posture"
     fi
     ssh_host '~/fp-lab/bin/edamame_posture --version'
@@ -198,9 +211,9 @@ case "$CMD" in
     ;;
 
   keys)
-    # The agents' provider keys (approved by Frank, 2026-10-05), 0600, never
+    # The agents' provider keys, 0600, never
     # echoed; `stop` deletes them. The Portal key comes from the released
-    # service's EnvironmentFile, which the owned unit reads.
+    # service's EnvironmentFile, which `start` splits.
     SECRETS="${FP_LAB_SECRETS:-$WORKSPACE/secrets}"
     keys=$("$HERE/provider_keys.sh" "$SECRETS" claude.env openai.env) || die "provider keys"
     printf '%s\n' "$keys" | sed 's/^/export /' \
@@ -209,14 +222,14 @@ case "$CMD" in
 
   agents)
     # Claude Code and Codex at the versions agent_versions.env pins,
-    # user-level. With npm (test-mint has it, as recorded in the 2.3.2 windows): into
+    # user-level. With npm: into
     # ~/.npm-global, first on the lab PATH (REMOTE_LIB), so a self-updating
     # native install under ~/.local/bin is shadowed for the window and left
     # as it is. Without npm: Claude Code through its native installer at that
     # version (~/.local/bin/claude), Codex from the npm registry's platform
     # tarball of that version, verified against the registry's sha512. A
     # Codex binary alone is not an install: since 0.160 its tools run in
-    # codex-code-mode-host, beside the native binary (test-mint 2026-10-06: a
+    # codex-code-mode-host, beside the native binary (2026-10-06: a
     # copied binary answered --version, ran no tool, and every Codex case
     # was a SKIP). Then the CLIs on PATH must answer with the pins and each
     # must answer a one-turn prompt within 90 s, launched as the cases launch
@@ -235,7 +248,7 @@ set -o pipefail
 # its vendor directory): the host is beside that binary, never beside the
 # launcher. Looking beside the launcher only reported a complete npm
 # install as "NOT USABLE" and failed this step before the probe ran, while
-# the cases drove that same install (test-mint, 2026-11-10).
+# the cases drove that same install (2026-11-10).
 codex_host() {
   real=$(readlink -f "$(command -v codex)" 2>/dev/null) || return 1
   [ -n "$real" ] || return 1
@@ -369,6 +382,23 @@ fi
 sudo install -d -m 0700 /var/lib/edamame-fplab /var/lib/edamame-fplab/state
 sudo install -d -m 0755 /var/lib/edamame-fplab/bin /var/lib/edamame-fplab/log
 sudo install -m 0755 ~/fp-lab/bin/edamame_posture /var/lib/edamame-fplab/bin/edamame_posture
+# The Portal key in a file that root alone reads, the rest of the released
+# service's environment for systemd. A build that does not know the file would
+# run without a key and find nothing: it is refused before anything stops.
+PORTAL=""
+if sudo test -f /etc/edamame_posture.env; then
+  sudo bash -s /etc/edamame_posture.env /var/lib/edamame-fplab <<'SPLIT'
+$(cat "$HERE/split_portal_key.sh")
+SPLIT
+  PORTAL="-p EnvironmentFile=/var/lib/edamame-fplab/posture.env"
+  if sudo test -f /var/lib/edamame-fplab/portal.key; then
+    case "\$(~/fp-lab/bin/edamame_posture foreground-start --help 2>&1)" in
+      *--llm-api-key-file*) ;;
+      *) echo "this build reads the Portal key from its environment only (before 2.4.3): use the lab scripts of its own version"; exit 1;;
+    esac
+    PORTAL="\$PORTAL -p Environment=EDAMAME_LLM_API_KEY_FILE=/var/lib/edamame-fplab/portal.key"
+  fi
+fi
 # The GUI is a thin client of whichever daemon owns the port: it stays off
 # for the window so nothing but the lab drives the owned daemon.
 if pkill -u "\$USER" -f /usr/lib/edamame-security/edamame_security; then echo "GUI stopped"; fi
@@ -376,13 +406,11 @@ echo "stopping the released service"
 sudo systemctl stop $SERVICE
 for _ in \$(seq 1 30); do ss -ltn | grep -q '127.0.0.1:40152 ' || break; sleep 1; done
 if ss -ltn | grep -q '127.0.0.1:40152 '; then echo "port 40152 still held"; sudo systemctl start $SERVICE; exit 1; fi
-ENVFILE=""
-sudo test -f /etc/edamame_posture.env && ENVFILE="-p EnvironmentFile=/etc/edamame_posture.env"
 sudo systemd-run --unit=$UNIT --description="EDAMAME FP lab owned posture" \
   -p WorkingDirectory=/var/lib/edamame-fplab \
   -p BindPaths=/var/lib/edamame-fplab/state:/root/.edamame \
   -p BindPaths=/var/lib/edamame-fplab/log:/var/log/edamame \
-  -p Environment=HOME=/root \$ENVFILE \
+  -p Environment=HOME=/root \$PORTAL \
   /var/lib/edamame-fplab/bin/edamame_posture foreground-start -v \
     --agentic-mode analyze --agentic-provider edamame --packet-capture
 echo "owned daemon: \$(wait_rpc $OWNED_VERSION 180)"
@@ -412,6 +440,7 @@ cd ~/fp-lab/harness
 # The pinned agent CLIs (agents) first, as in REMOTE_LIB.
 export PATH="\$HOME/.npm-global/bin:\$HOME/.local/bin:\$PATH"
 if [ -f ~/fp-lab/secrets/providers.env ]; then set -a; . ~/fp-lab/secrets/providers.env; set +a; fi
+export FP_LAB_LAN_SSH_HOST=$FP_LAB_LAN_SSH_HOST
 setsid -f python3 tests/fp_lab/run_fp_lab.py run --out ~/fp-lab/runs/$NAME \
   --expect-core-version $OWNED_VERSION --set-adjudication auto \
   --perf-reference ~/fp-lab/state/released-perf.json $ARGS \
@@ -479,6 +508,7 @@ rm -f ~/fp-lab/secrets/*.env
 # The installed copy is redundant with ~/fp-lab/bin (start reinstalls it); the
 # owned state and log stay in /var/lib/edamame-fplab for forensics.
 sudo rm -f /var/lib/edamame-fplab/bin/edamame_posture
+sudo rm -f /var/lib/edamame-fplab/portal.key /var/lib/edamame-fplab/posture.env
 for _ in \$(seq 1 30); do ss -ltn | grep -q '127.0.0.1:40152 ' || break; sleep 1; done
 echo "starting the released service"
 sudo systemctl start $SERVICE

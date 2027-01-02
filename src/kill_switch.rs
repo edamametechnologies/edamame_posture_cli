@@ -1,6 +1,6 @@
 //! The agent kill switch, as the daemon carries it: the two start flags, the
-//! status command, the `Kill switch:` lines of the daemon's log and the relay
-//! of the core's kill switch notifications to the notification channels.
+//! status command and the `Kill switch:` lines of the daemon's log. The core
+//! sends the switch's notifications to Slack and Telegram itself.
 //!
 //! The switch itself is the core's: it decides, stops and records. Here the
 //! operator's two modes are handed to it at start, its status is read, and
@@ -14,25 +14,21 @@
 
 use clap::{Arg, ArgMatches};
 use edamame_core::api::api_agentic::{
-    agentic_get_kill_switch_status, agentic_get_llm_config, agentic_set_kill_switch,
-    get_agentic_notification_history, rpc_agentic_get_kill_switch_status, AgentKillSwitchStatusAPI,
-    AgentStopAPI, BlockCauseAPI, BlockedAgentAPI,
-};
-use edamame_core::core_notifications::{
-    channels_from_config, send_notification, NotificationChannel, NotificationMessage,
-    NotificationSeverity,
+    agentic_get_kill_switch_status, agentic_set_kill_switch, agentic_set_kill_switch_attack_mode,
+    agentic_set_kill_switch_policy_mode, get_agentic_notification_history,
+    rpc_agentic_get_kill_switch_status, AgentKillSwitchStatusAPI, AgentStopAPI, BlockCauseAPI,
+    BlockedAgentAPI,
 };
 use edamame_core::core_system_notifications::{
-    KIND_KILL_SWITCH_DEGRADED, KIND_KILL_SWITCH_NOTICE, KIND_KILL_SWITCH_QUARANTINED,
-    KIND_KILL_SWITCH_QUARANTINE_LIFTED, KIND_KILL_SWITCH_QUARANTINE_RESTORED,
-    KIND_KILL_SWITCH_STOPPED, KIND_KILL_SWITCH_SWITCHED_OFF, KIND_KILL_SWITCH_WOULD_STOP,
+    KIND_KILL_SWITCH_BLOCK_ENDED, KIND_KILL_SWITCH_NOTICE,
 };
 use edamame_foundation::process_control::{
-    release_every_quarantine, AgentQuarantineReport, AGENT_QUARANTINE_UNSUPPORTED, QUARANTINE_AWAY,
+    release_every_quarantine, start_every_agent_service, AgentQuarantineReport, AgentStopReport,
+    AGENT_QUARANTINE_UNSUPPORTED, OUTCOME_FAILED, OUTCOME_STARTED, QUARANTINE_AWAY,
     QUARANTINE_MACOS_REFUSES, QUARANTINE_MISSING, QUARANTINE_OPEN,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 use tracing::{info, warn};
 
 /// The positions of the policy trigger.
@@ -63,14 +59,6 @@ const ATTACKS_ENV: &str = "EDAMAME_AGENT_KILL_SWITCH_ATTACKS";
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// How many of the core's notifications one read looks at.
 const NOTIFICATIONS_READ: usize = 100;
-/// A channel gets at most this many notifications of one kind in
-/// [`RELAY_WINDOW`]. The core tells of a change of the setting each time a
-/// different one is made, so a program that turns the switch up and down in
-/// a loop raises a notification every few seconds: sent on as they come,
-/// they would bury the others in the channel. What is held back is told
-/// once, and the daemon's log and the status still hold all of it.
-const RELAY_MAX_PER_KIND: usize = 12;
-const RELAY_WINDOW: Duration = Duration::from_secs(600);
 
 const POLICY_HELP: &str = "Agent kill switch, AI policy trigger: off, warn, enforce or quarantine. enforce stops an AI agent's own processes when the organization's AI policy fails on this device because of that agent (after a notice, and again each time the agent starts); warn only reports what would be stopped. With enforce an agent is stopped a few seconds after it starts, not prevented from starting; quarantine does what enforce does and also makes the agent's own programs non-runnable until the policy passes again or the agent is allowed, on the platforms where this was measured for that agent (elsewhere it acts as enforce, and the status says so). Unlike --cancel-on-violation, which cancels the pipeline, this stops the agent and the job goes on; the two can be combined. Without this flag the stored setting is left as it is (off on a new install)";
 const ATTACKS_HELP: &str = "Agent kill switch, attack trigger: off, warn or enforce. enforce stops the AI agent a confirmed Critical attack pattern finding is attributed to, at once, or after a notice when stopping it closes the application it runs in (that run only: the agent may be started again); warn only reports it. Needs the attack pattern detector to run. Without this flag the stored setting is left as it is (off on a new install)";
@@ -137,6 +125,7 @@ impl StartRequest {
         }
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.policy.is_none() && self.attacks.is_none()
     }
@@ -167,27 +156,6 @@ impl StartRequest {
             policy: take(POLICY_ENV, &POLICY_MODES),
             attacks: take(ATTACKS_ENV, &ATTACK_MODES),
         }
-    }
-
-    /// The two modes to send to the core's setter, which takes both: a
-    /// trigger without a flag keeps its stored mode. `None` when no flag
-    /// was given: the setter is not called at all.
-    pub fn modes_to_set(
-        &self,
-        stored_policy: &str,
-        stored_attacks: &str,
-    ) -> Option<(String, String)> {
-        if self.is_empty() {
-            return None;
-        }
-        Some((
-            self.policy
-                .clone()
-                .unwrap_or_else(|| stored_policy.to_string()),
-            self.attacks
-                .clone()
-                .unwrap_or_else(|| stored_attacks.to_string()),
-        ))
     }
 }
 
@@ -446,6 +414,23 @@ fn open_in_editor_line(agent: &str) -> Line {
     ))
 }
 
+/// Folders of an agent that nobody judged, and why (the Hub's words, or the
+/// core's). Their names are in the status, not in the log. `agent` empty:
+/// those of every agent.
+fn folders_not_judged_line(agent: &str, whys: &BTreeSet<&str>) -> Line {
+    let whys: Vec<&str> = whys.iter().copied().collect();
+    let agent = if agent.is_empty() {
+        "every agent"
+    } else {
+        agent_name(agent)
+    };
+    Line::warn(format!(
+        "Kill switch: certifies nothing: folders of {} could not be judged ({}). None of them stops an agent, and a block for a folder stays until they can be",
+        agent,
+        whys.join(", ")
+    ))
+}
+
 /// Agents that may run again and whose programs are still locked.
 fn releases_line(pending: u32) -> Line {
     if pending == 0 {
@@ -510,33 +495,18 @@ fn stop_id(stop: &AgentStopAPI) -> String {
     )
 }
 
-/// The kinds of the core's notifications that tell of the switch.
-const NOTIFICATION_KINDS: [&str; 8] = [
-    KIND_KILL_SWITCH_NOTICE,
-    KIND_KILL_SWITCH_STOPPED,
-    KIND_KILL_SWITCH_WOULD_STOP,
-    KIND_KILL_SWITCH_DEGRADED,
-    KIND_KILL_SWITCH_SWITCHED_OFF,
-    KIND_KILL_SWITCH_QUARANTINED,
-    KIND_KILL_SWITCH_QUARANTINE_RESTORED,
-    KIND_KILL_SWITCH_QUARANTINE_LIFTED,
-];
-
-/// A notification of the core to pass on as the core wrote it.
+/// A notification of the core the log has a line for, because the status
+/// does not hold what it tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Relayed {
+pub(crate) struct Told {
     pub kind: String,
-    pub severity: String,
-    pub title: String,
-    pub body: String,
     /// The values the core put in the text (the agent, the trigger, the
     /// seconds of a notice), by name.
     pub arguments: BTreeMap<String, String>,
 }
 
-/// The notifications of the switch in the core's history, oldest first,
-/// with their ids.
-fn switch_notifications(history: &serde_json::Value) -> Vec<(String, Relayed)> {
+/// Those notifications in the core's history, oldest first, with their ids.
+fn told_by_the_core(history: &serde_json::Value) -> Vec<(String, Told)> {
     let text = |entry: &serde_json::Value, field: &str| {
         entry
             .get(field)
@@ -552,64 +522,66 @@ fn switch_notifications(history: &serde_json::Value) -> Vec<(String, Relayed)> {
                 .filter_map(|entry| {
                     let kind = text(entry, "source");
                     let id = text(entry, "notification_id");
-                    if id.is_empty() || !NOTIFICATION_KINDS.contains(&kind.as_str()) {
+                    let read = [KIND_KILL_SWITCH_NOTICE, KIND_KILL_SWITCH_BLOCK_ENDED];
+                    if id.is_empty() || !read.contains(&kind.as_str()) {
                         return None;
                     }
-                    Some((
-                        id,
-                        Relayed {
-                            kind,
-                            severity: text(entry, "severity"),
-                            title: text(entry, "title"),
-                            body: text(entry, "body"),
-                            arguments: entry
-                                .get("arguments")
-                                .and_then(|v| v.as_object())
-                                .map(|arguments| {
-                                    arguments
-                                        .iter()
-                                        .filter_map(|(name, value)| {
-                                            Some((name.clone(), value.as_str()?.to_string()))
-                                        })
-                                        .collect()
+                    let arguments = entry
+                        .get("arguments")
+                        .and_then(|v| v.as_object())
+                        .map(|arguments| {
+                            arguments
+                                .iter()
+                                .filter_map(|(name, value)| {
+                                    Some((name.clone(), value.as_str()?.to_string()))
                                 })
-                                .unwrap_or_default(),
-                        },
-                    ))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some((id, Told { kind, arguments }))
                 })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// A notice of the attack trigger: when stopping the agent closes the
-/// application it runs in, the stop waits for a notice first. The status
-/// does not hold that wait (its list is the policy's), so the line is made
-/// from the core's notification: the agent, the check and the seconds.
-pub(crate) fn attack_notice_line(notification: &Relayed) -> Option<Line> {
+/// The log line of such a notification: a notice of the attack trigger (when
+/// stopping the agent closes the application it runs in, the stop waits for
+/// a notice first; the policy's notice has its line from the status), and
+/// the end of a block the Hub did not confirm. Names and numbers only.
+pub(crate) fn told_line(told: &Told) -> Option<Line> {
     let argument = |name: &str| {
-        notification
-            .arguments
+        told.arguments
             .get(name)
             .map(String::as_str)
             .unwrap_or_default()
     };
-    if notification.kind != KIND_KILL_SWITCH_NOTICE || argument("trigger") != "attack" {
-        return None;
-    }
-    let seconds = argument("notice_secs");
-    let seconds =
-        if !seconds.is_empty() && seconds.len() <= 6 && seconds.chars().all(|c| c.is_ascii_digit())
-        {
-            seconds
+    let number = |name: &str| {
+        let value = argument(name);
+        let plain =
+            !value.is_empty() && value.len() <= 6 && value.chars().all(|c| c.is_ascii_digit());
+        if plain {
+            value
         } else {
             "some"
-        };
+        }
+    };
+    let agent = agent_name(argument("agent"));
+    if told.kind == KIND_KILL_SWITCH_BLOCK_ENDED {
+        return Some(Line::warn(format!(
+            "Kill switch: certifies nothing: {} is allowed again: the Hub has not confirmed its block for {} days. It is blocked again when the Hub says so",
+            agent,
+            number("days")
+        )));
+    }
+    if told.kind != KIND_KILL_SWITCH_NOTICE || argument("trigger") != "attack" {
+        return None;
+    }
     Some(Line::warn(format!(
         "Kill switch: violation: a confirmed Critical attack pattern is attributed to {} ({}). It is stopped after a notice of {} seconds; stopping it closes the application it runs in",
-        agent_name(argument("agent")),
+        agent,
         plain_name(argument("reason")).unwrap_or("check name withheld"),
-        seconds
+        number("notice_secs")
     )))
 }
 
@@ -623,61 +595,14 @@ pub(crate) struct KillSwitchWatch {
     quarantine_gaps: BTreeMap<String, String>,
     /// The agents an open editor holds.
     open_in_editor: BTreeSet<String>,
+    /// What was last said of each agent's folders that nobody judged.
+    folders_not_judged: BTreeMap<String, String>,
     /// Times each agent's quarantine was undone and applied again.
     restored: BTreeMap<String, u32>,
     /// Quarantines that ended and are not removed yet.
     releases_pending: u32,
     stops: BTreeSet<String>,
-    notifications: BTreeSet<String>,
-    relay: RelayBudget,
-}
-
-/// What to do with a notification that is news for the channels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Relay {
-    Send,
-    /// Over the limit of its kind: not sent, and the channels are told that
-    /// more of this kind are held back.
-    HoldBackAndSay,
-    /// Over the limit, and the channels were already told.
-    HoldBack,
-}
-
-/// How many notifications of each kind went to the channels lately
-/// ([`RELAY_MAX_PER_KIND`] in [`RELAY_WINDOW`]). Each kind has its own
-/// count: a flood of one kind never holds back another.
-#[derive(Debug, Default)]
-pub(crate) struct RelayBudget {
-    /// When the last notifications of a kind were sent, oldest first.
-    sent: BTreeMap<String, VecDeque<Instant>>,
-    /// When the channels were last told that a kind is held back.
-    told: BTreeMap<String, Instant>,
-}
-
-impl RelayBudget {
-    pub(crate) fn decide(&mut self, kind: &str, now: Instant) -> Relay {
-        let sent = self.sent.entry(kind.to_string()).or_default();
-        while sent
-            .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) >= RELAY_WINDOW)
-        {
-            sent.pop_front();
-        }
-        if sent.len() < RELAY_MAX_PER_KIND {
-            sent.push_back(now);
-            return Relay::Send;
-        }
-        let told_lately = self
-            .told
-            .get(kind)
-            .is_some_and(|at| now.saturating_duration_since(*at) < RELAY_WINDOW);
-        if told_lately {
-            Relay::HoldBack
-        } else {
-            self.told.insert(kind.to_string(), now);
-            Relay::HoldBackAndSay
-        }
-    }
+    told: BTreeSet<String>,
 }
 
 impl KillSwitchWatch {
@@ -694,6 +619,7 @@ impl KillSwitchWatch {
             blocked: BTreeMap::new(),
             quarantine_gaps: BTreeMap::new(),
             open_in_editor: BTreeSet::new(),
+            folders_not_judged: BTreeMap::new(),
             restored: status
                 .blocked
                 .iter()
@@ -701,11 +627,10 @@ impl KillSwitchWatch {
                 .collect(),
             releases_pending: 0,
             stops: status.recent_stops.iter().map(stop_id).collect(),
-            notifications: switch_notifications(history)
+            told: told_by_the_core(history)
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect(),
-            relay: RelayBudget::default(),
         }
     }
 
@@ -762,6 +687,25 @@ impl KillSwitchWatch {
         }
         self.blocked = named;
 
+        // With the policy trigger off no folder would have counted.
+        let mut whys: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        if status.policy_effective != "off" {
+            for item in &status.folders_not_judged {
+                whys.entry(item.agent.as_str())
+                    .or_default()
+                    .insert(plain_name(&item.why).unwrap_or("no reason given"));
+            }
+        }
+        let mut not_judged = BTreeMap::new();
+        for (agent, whys) in whys {
+            let line = folders_not_judged_line(agent, &whys);
+            not_judged.insert(agent.to_string(), line.text.clone());
+            if self.folders_not_judged.get(agent) != Some(&line.text) {
+                lines.push(line);
+            }
+        }
+        self.folders_not_judged = not_judged;
+
         if status.quarantine_releases_pending != self.releases_pending {
             self.releases_pending = status.quarantine_releases_pending;
             lines.push(releases_line(self.releases_pending));
@@ -781,21 +725,20 @@ impl KillSwitchWatch {
         lines
     }
 
-    /// The notifications of the switch this reading of the core's history
-    /// is news for, oldest first.
-    pub(crate) fn new_notifications(&mut self, history: &serde_json::Value) -> Vec<Relayed> {
+    /// What this reading of the core's history is news for, oldest first.
+    pub(crate) fn news_of_the_core(&mut self, history: &serde_json::Value) -> Vec<Told> {
         let mut news = Vec::new();
         let mut recorded = BTreeSet::new();
-        for (id, notification) in switch_notifications(history) {
-            if !self.notifications.contains(&id) {
-                news.push(notification);
+        for (id, told) in told_by_the_core(history) {
+            if !self.told.contains(&id) {
+                news.push(told);
             }
             recorded.insert(id);
         }
         // A history that could not be read tells nothing: what was known
         // stays known.
         if history.is_array() {
-            self.notifications = recorded;
+            self.told = recorded;
         }
         news
     }
@@ -804,125 +747,6 @@ impl KillSwitchWatch {
 fn notification_history() -> serde_json::Value {
     serde_json::from_str(&get_agentic_notification_history(NOTIFICATIONS_READ))
         .unwrap_or(serde_json::Value::Null)
-}
-
-/// The channels the daemon's alerts already go to: the Slack escalations
-/// channel (the actions channel when there is none) and Telegram, as the
-/// AI configuration holds them.
-fn relay_channels() -> Vec<NotificationChannel> {
-    let config = agentic_get_llm_config();
-    let slack_channel = if config.slack_escalations_channel.is_empty() {
-        &config.slack_actions_channel
-    } else {
-        &config.slack_escalations_channel
-    };
-    channels_from_config(
-        if config.slack_enabled {
-            &config.slack_bot_token
-        } else {
-            ""
-        },
-        slack_channel,
-        if config.telegram_enabled {
-            &config.telegram_bot_token
-        } else {
-            ""
-        },
-        &config.telegram_chat_id,
-    )
-}
-
-/// The message of a relayed notification: the core's title and body as
-/// written, with the device it comes from.
-pub(crate) fn relay_message(notification: &Relayed, device: &str) -> NotificationMessage {
-    let title = if device.is_empty() {
-        notification.title.clone()
-    } else {
-        format!("{} on {}", notification.title, device)
-    };
-    let severity = match notification.severity.as_str() {
-        "CRITICAL" => NotificationSeverity::Critical,
-        _ => NotificationSeverity::Warning,
-    };
-    NotificationMessage::new(title, notification.body.clone(), severity)
-}
-
-/// What the channels are told when the notifications of one kind go over
-/// their limit: once per [`RELAY_WINDOW`], in place of the ones held back.
-pub(crate) fn held_back_message(kind: &str, device: &str) -> NotificationMessage {
-    let title = if device.is_empty() {
-        "Agent kill switch: notifications held back".to_string()
-    } else {
-        format!("Agent kill switch: notifications held back on {}", device)
-    };
-    NotificationMessage::new(
-        title,
-        format!(
-            "More than {} notifications of the kind {} in {} minutes: more of this kind are not sent here for up to {} minutes. Something changes the agent kill switch, or what it acts on, again and again. Read what it does on the device: edamame_posture agent-kill-switch-status, and the lines of the daemon's log that start with Kill switch.",
-            RELAY_MAX_PER_KIND,
-            plain_name(kind).unwrap_or("(name withheld)"),
-            RELAY_WINDOW.as_secs() / 60,
-            RELAY_WINDOW.as_secs() / 60
-        ),
-        NotificationSeverity::Warning,
-    )
-}
-
-/// Send the core's new kill switch notifications to the notification
-/// channels. The core writes them for its own notification list; a daemon
-/// has no screen, so its channels carry them.
-fn relay_notifications(watch: &mut KillSwitchWatch, device: &str) {
-    let news = watch.new_notifications(&notification_history());
-    // Said in the log whether or not a channel is configured.
-    for line in news.iter().filter_map(attack_notice_line) {
-        line.log();
-    }
-    if news.is_empty() {
-        return;
-    }
-    let channels = relay_channels();
-    if channels.is_empty() {
-        return;
-    }
-    for notification in news {
-        let message = match watch.relay.decide(&notification.kind, Instant::now()) {
-            Relay::Send => relay_message(&notification, device),
-            Relay::HoldBackAndSay => {
-                warn!(
-                    "Kill switch: notification {} held back: more than {} of its kind in {} minutes. The channels are told once",
-                    notification.kind,
-                    RELAY_MAX_PER_KIND,
-                    RELAY_WINDOW.as_secs() / 60
-                );
-                held_back_message(&notification.kind, device)
-            }
-            Relay::HoldBack => {
-                warn!(
-                    "Kill switch: notification {} held back: more than {} of its kind in {} minutes",
-                    notification.kind,
-                    RELAY_MAX_PER_KIND,
-                    RELAY_WINDOW.as_secs() / 60
-                );
-                continue;
-            }
-        };
-        let results = edamame_foundation::runtime::block_on(async {
-            send_notification(&channels, &message).await
-        });
-        for (channel, sent) in results {
-            if sent {
-                info!(
-                    "Kill switch: notification {} sent via {}",
-                    notification.kind, channel
-                );
-            } else {
-                warn!(
-                    "Kill switch: notification {} could not be sent via {}",
-                    notification.kind, channel
-                );
-            }
-        }
-    }
 }
 
 /// The reason of a refusal for the log: the core's own words when they are
@@ -937,83 +761,62 @@ fn refusal_words(reason: &str) -> &str {
     }
 }
 
-/// Hand the start's request to the core's setter (`set`), which takes both
-/// modes: `stored` reads the two modes as set, for the trigger without a
-/// flag. Without any flag nothing is read and nothing is set. A refusal (a
-/// mode the organization sets and locks) is not an error of the start: the
-/// line says it and the status shows who holds the modes.
-pub(crate) fn apply_start_request_with(
-    request: &StartRequest,
-    stored: impl FnOnce() -> Option<(String, String)>,
-    set: impl FnOnce(String, String) -> String,
-) -> Line {
-    if request.is_empty() {
-        return Line::info(
-            "Kill switch: no mode given at start, the stored setting is left as it is".to_string(),
-        );
-    }
-    let (policy, attacks) = match (&request.policy, &request.attacks) {
-        // Both flags: nothing stored is needed.
-        (Some(policy), Some(attacks)) => (policy.clone(), attacks.clone()),
-        _ => match stored() {
-            Some((stored_policy, stored_attacks)) => request
-                .modes_to_set(&stored_policy, &stored_attacks)
-                .unwrap_or((stored_policy, stored_attacks)),
-            // Sending a guess for the other trigger would overwrite its
-            // stored mode.
-            None => {
-                return Line::warn(
-                    "Kill switch: the mode given at start was not applied: the stored setting could not be read, and the mode of the other trigger is sent with it. Give both flags, or start the daemon again".to_string(),
-                );
-            }
-        },
+/// The core's setters: both modes in one call, and one per trigger, which
+/// leaves the other trigger as it is stored.
+pub(crate) struct Setters {
+    pub both: fn(String, String) -> String,
+    pub policy: fn(String) -> String,
+    pub attacks: fn(String) -> String,
+}
+
+/// The core's own.
+const SETTERS: Setters = Setters {
+    both: agentic_set_kill_switch,
+    policy: agentic_set_kill_switch_policy_mode,
+    attacks: agentic_set_kill_switch_attack_mode,
+};
+
+/// Hand the start's request to the core. Without any flag nothing is set; a
+/// trigger without a flag is not touched. A refusal (a mode the organization
+/// sets and locks) is not an error of the start: the line says it and the
+/// status shows who holds the modes.
+pub(crate) fn apply_start_request_with(request: &StartRequest, setters: &Setters) -> Line {
+    let (asked, reply) = match (request.policy.clone(), request.attacks.clone()) {
+        (None, None) => {
+            return Line::info(
+                "Kill switch: no mode given at start, the stored setting is left as it is"
+                    .to_string(),
+            );
+        }
+        (Some(policy), Some(attacks)) => (
+            format!("policy {policy}, attacks {attacks}"),
+            (setters.both)(policy, attacks),
+        ),
+        (Some(policy), None) => (format!("policy {policy}"), (setters.policy)(policy)),
+        (None, Some(attacks)) => (format!("attacks {attacks}"), (setters.attacks)(attacks)),
     };
-    match setter_refusal(&set(policy.clone(), attacks.clone())) {
-        None => Line::info(format!(
-            "Kill switch: set at start: policy {}, attacks {}",
-            policy, attacks
-        )),
+    match setter_refusal(&reply) {
+        None => Line::info(format!("Kill switch: set at start: {asked}")),
         Some(reason) => Line::warn(format!(
-            "Kill switch: the modes given at start (policy {}, attacks {}) were refused: {}. The daemon goes on with the modes in force; agent-kill-switch-status shows them",
-            policy,
-            attacks,
+            "Kill switch: the modes given at start ({}) were refused: {}. The daemon goes on with the modes in force; agent-kill-switch-status shows them",
+            asked,
             refusal_words(&reason)
         )),
     }
 }
 
-/// The core's word for a setting it has not read from its storage yet.
-const SETTING_UNREAD: &str = "the setting is not read yet";
-
-/// The two modes as stored. `None` while the core has not read its setting:
-/// the modes it reports then are its defaults, not what is stored.
-pub(crate) fn stored_modes(status: &AgentKillSwitchStatusAPI) -> Option<(String, String)> {
-    let unread = status.state == "inactive" && status.state_detail == SETTING_UNREAD;
-    (!unread).then(|| (status.policy_mode.clone(), status.attack_mode.clone()))
-}
-
-fn apply_start_request(request: &StartRequest) {
-    apply_start_request_with(
-        request,
-        || stored_modes(&agentic_get_kill_switch_status()),
-        agentic_set_kill_switch,
-    )
-    .log();
-}
-
 /// The daemon's start: apply the request, say the modes in force, then keep
 /// saying what changes (a notice, a block, a stop, a check that certifies
-/// nothing, a block lifted) and relay the core's notifications. Called once
-/// the core is up and protection is decided; never fatal to the start.
+/// nothing, a block lifted). Called once the core is up and protection is
+/// decided; never fatal to the start.
 pub fn start_in_daemon(request: StartRequest) {
     // Read before anything is set: what this daemon causes is news.
     let mut watch =
         KillSwitchWatch::starting_from(&agentic_get_kill_switch_status(), &notification_history());
-    apply_start_request(&request);
+    apply_start_request_with(&request, &SETTERS).log();
     for line in watch.note(&agentic_get_kill_switch_status()) {
         line.log();
     }
-    let device = sysinfo::System::host_name().unwrap_or_default();
     let spawned = std::thread::Builder::new()
         .name("kill-switch-watch".to_string())
         .spawn(move || loop {
@@ -1021,7 +824,13 @@ pub fn start_in_daemon(request: StartRequest) {
             for line in watch.note(&agentic_get_kill_switch_status()) {
                 line.log();
             }
-            relay_notifications(&mut watch, &device);
+            for line in watch
+                .news_of_the_core(&notification_history())
+                .iter()
+                .filter_map(told_line)
+            {
+                line.log();
+            }
         });
     if let Err(e) = spawned {
         warn!(
@@ -1063,7 +872,13 @@ pub fn background_agent_kill_switch_status() -> i32 {
 /// is read from the privileged ledger and from the marks on the files.
 pub fn agent_quarantine_release_all() -> i32 {
     let report = release_every_quarantine();
-    let (code, lines) = for_this_account(release_all_result(&report), runs_as_administrator());
+    let (code, mut lines) = for_this_account(
+        release_all_result(&report),
+        // The rights to read what the system's service locked.
+        edamame_foundation::admin::get_admin_status(),
+    );
+    // Once its programs run again.
+    lines.extend(services_started(&start_every_agent_service()));
     for line in lines {
         if line.warn {
             eprintln!("{}", line.text);
@@ -1074,15 +889,26 @@ pub fn agent_quarantine_release_all() -> i32 {
     code
 }
 
-/// Whether this process has the rights to read what the system's service
-/// locked: the account it acts as. `get_admin_status` also answers yes to an
-/// ordinary account that `sudo -u` switched to, since `SUDO_USER` is set there.
-fn runs_as_administrator() -> bool {
-    #[cfg(unix)]
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    return unsafe { libc::geteuid() } == 0;
-    #[cfg(not(unix))]
-    return edamame_foundation::admin::get_admin_status();
+/// What became of the background services the switch ended with their agents
+/// (Windows), in words. One that does not start does so with the machine: it
+/// is no failure of the command.
+fn services_started(report: &AgentStopReport) -> Vec<Line> {
+    report
+        .processes
+        .iter()
+        .filter_map(|row| match row.outcome.as_str() {
+            OUTCOME_STARTED => Some(Line::info(format!(
+                "Agent kill switch: the background service of {} runs again",
+                agent_name(&row.agent)
+            ))),
+            OUTCOME_FAILED => Some(Line::warn(format!(
+                "Agent kill switch: the background service of {} was not started ({}). It starts with the machine",
+                agent_name(&row.agent),
+                words_or_withheld(&row.detail)
+            ))),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What a release says when an ordinary account ran it. It sees the locks of
@@ -1185,6 +1011,10 @@ pub(crate) fn release_all_result(report: &AgentQuarantineReport) -> (i32, Vec<Li
 mod tests {
     use super::*;
     use crate::cli::build_cli;
+    use edamame_core::api::api_agentic::FoldersNotJudgedAPI;
+    use edamame_foundation::process_control::{
+        AgentProcessOutcome, OUTCOME_GONE, OUTCOME_RUNNING, ROLE_SERVICE,
+    };
 
     const START_COMMANDS: [&str; 3] = [
         "foreground-start",
@@ -1264,8 +1094,6 @@ mod tests {
         for command in START_COMMANDS {
             let request = request_of(&["edamame_posture", command]).expect("parses");
             assert!(request.is_empty(), "{command}");
-            // No flag: the setter is not called, whatever is stored.
-            assert_eq!(request.modes_to_set("enforce", "warn"), None, "{command}");
         }
     }
 
@@ -1327,43 +1155,6 @@ mod tests {
                 "{command} help says how the switch differs from the live gate"
             );
         }
-    }
-
-    #[test]
-    fn one_flag_keeps_the_stored_mode_of_the_other_trigger() {
-        let policy_only = StartRequest {
-            policy: Some("enforce".to_string()),
-            attacks: None,
-        };
-        assert_eq!(
-            policy_only.modes_to_set("off", "warn"),
-            Some(("enforce".to_string(), "warn".to_string()))
-        );
-        let attacks_only = StartRequest {
-            policy: None,
-            attacks: Some("off".to_string()),
-        };
-        assert_eq!(
-            attacks_only.modes_to_set("enforce", "enforce"),
-            Some(("enforce".to_string(), "off".to_string()))
-        );
-        let both = StartRequest {
-            policy: Some("warn".to_string()),
-            attacks: Some("warn".to_string()),
-        };
-        assert_eq!(
-            both.modes_to_set("enforce", "off"),
-            Some(("warn".to_string(), "warn".to_string()))
-        );
-        // `off` is a request like the others: it is sent.
-        let off = StartRequest {
-            policy: Some("off".to_string()),
-            attacks: None,
-        };
-        assert_eq!(
-            off.modes_to_set("enforce", "enforce"),
-            Some(("off".to_string(), "enforce".to_string()))
-        );
     }
 
     #[test]
@@ -1582,15 +1373,28 @@ mod tests {
         );
     }
 
+    fn never_both(_: String, _: String) -> String {
+        panic!("both modes are not sent")
+    }
+
+    fn never_one(_: String) -> String {
+        panic!("the mode of a trigger without a flag is not sent")
+    }
+
+    fn accepted() -> String {
+        r#"{"success":true}"#.to_string()
+    }
+
+    const NEVER: Setters = Setters {
+        both: never_both,
+        policy: never_one,
+        attacks: never_one,
+    };
+
     #[test]
-    fn a_start_without_a_flag_never_calls_the_setter() {
-        let line = apply_start_request_with(
-            &StartRequest::default(),
-            || panic!("nothing is read without a flag"),
-            |_, _| panic!("the setter is not called without a flag"),
-        );
+    fn a_start_without_a_flag_never_calls_a_setter() {
         assert_eq!(
-            line,
+            apply_start_request_with(&StartRequest::default(), &NEVER),
             Line::info(
                 "Kill switch: no mode given at start, the stored setting is left as it is"
                     .to_string()
@@ -1598,78 +1402,69 @@ mod tests {
         );
     }
 
+    /// One flag sets its own trigger: the other one is not sent, so a stored
+    /// mode is never written over, whatever this process knows of it. `off`
+    /// is a request like the others.
     #[test]
-    fn a_start_with_one_flag_sends_the_stored_mode_of_the_other() {
-        let sent = std::cell::RefCell::new(None);
+    fn one_flag_touches_its_own_trigger_only() {
+        for mode in ["off", "enforce"] {
+            let line = apply_start_request_with(
+                &StartRequest {
+                    policy: Some(mode.to_string()),
+                    attacks: None,
+                },
+                &Setters {
+                    policy: |mode| {
+                        assert!(["off", "enforce"].contains(&mode.as_str()));
+                        accepted()
+                    },
+                    ..NEVER
+                },
+            );
+            assert_eq!(
+                line,
+                Line::info(format!("Kill switch: set at start: policy {mode}"))
+            );
+        }
         let line = apply_start_request_with(
             &StartRequest {
                 policy: None,
                 attacks: Some("warn".to_string()),
             },
-            || Some(("enforce".to_string(), "off".to_string())),
-            |policy, attacks| {
-                *sent.borrow_mut() = Some((policy, attacks));
-                r#"{"success":true}"#.to_string()
+            &Setters {
+                attacks: |mode| {
+                    assert_eq!(mode, "warn");
+                    accepted()
+                },
+                ..NEVER
             },
         );
         assert_eq!(
-            sent.into_inner(),
-            Some(("enforce".to_string(), "warn".to_string()))
+            line,
+            Line::info("Kill switch: set at start: attacks warn".to_string())
+        );
+    }
+
+    /// Both flags are one change, not two.
+    #[test]
+    fn both_flags_are_sent_in_one_call() {
+        let line = apply_start_request_with(
+            &StartRequest {
+                policy: Some("enforce".to_string()),
+                attacks: Some("warn".to_string()),
+            },
+            &Setters {
+                both: |policy, attacks| {
+                    assert_eq!((policy.as_str(), attacks.as_str()), ("enforce", "warn"));
+                    accepted()
+                },
+                ..NEVER
+            },
         );
         assert_eq!(
             line,
             Line::info("Kill switch: set at start: policy enforce, attacks warn".to_string())
         );
-    }
-
-    /// While the core has not read its setting, the modes it reports are
-    /// its defaults. One flag alone is then not applied, so that the other
-    /// trigger's stored mode is not overwritten by a default; both flags
-    /// need nothing stored and are applied.
-    #[test]
-    fn one_flag_is_not_applied_over_a_setting_that_is_not_read() {
-        let unread = status("off", "off", "inactive", "the setting is not read yet");
-        assert_eq!(stored_modes(&unread), None);
-        let read = status("enforce", "off", "inactive", "protection is off");
-        assert_eq!(
-            stored_modes(&read),
-            Some(("enforce".to_string(), "off".to_string()))
-        );
-        assert_eq!(
-            stored_modes(&status("off", "off", "inactive", "switched off")),
-            Some(("off".to_string(), "off".to_string()))
-        );
-
-        let line = apply_start_request_with(
-            &StartRequest {
-                policy: None,
-                attacks: Some("enforce".to_string()),
-            },
-            || stored_modes(&unread),
-            |_, _| panic!("the setter is not called with a guessed mode"),
-        );
-        assert!(line.warn);
-        assert!(line.text.starts_with(
-            "Kill switch: the mode given at start was not applied: the stored setting could not be read"
-        ));
-
-        let sent = std::cell::RefCell::new(None);
-        let line = apply_start_request_with(
-            &StartRequest {
-                policy: Some("warn".to_string()),
-                attacks: Some("enforce".to_string()),
-            },
-            || panic!("both flags: nothing stored is read"),
-            |policy, attacks| {
-                *sent.borrow_mut() = Some((policy, attacks));
-                r#"{"success":true}"#.to_string()
-            },
-        );
-        assert_eq!(
-            sent.into_inner(),
-            Some(("warn".to_string(), "enforce".to_string()))
-        );
-        assert!(!line.warn);
     }
 
     #[test]
@@ -1680,10 +1475,12 @@ mod tests {
         };
         let line = apply_start_request_with(
             &both,
-            || Some(("enforce".to_string(), "enforce".to_string())),
-            |_, _| {
-                r#"{"success":false,"error":"managed: the agent kill switch is set by your organization"}"#
-                    .to_string()
+            &Setters {
+                both: |_, _| {
+                    r#"{"success":false,"error":"managed: the agent kill switch is set by your organization"}"#
+                        .to_string()
+                },
+                ..NEVER
             },
         );
         assert!(line.warn);
@@ -1694,16 +1491,21 @@ mod tests {
         // An organization's name the log does not carry as written: the
         // refusal still reads as the organization's.
         let line = apply_start_request_with(
-            &both,
-            || Some(("enforce".to_string(), "enforce".to_string())),
-            |_, _| {
-                r#"{"success":false,"error":"managed: the agent kill switch is set by Soci\u00e9t\u00e9 <A/B>"}"#
-                    .to_string()
+            &StartRequest {
+                policy: Some("off".to_string()),
+                attacks: None,
+            },
+            &Setters {
+                policy: |_| {
+                    r#"{"success":false,"error":"managed: the agent kill switch is set by Soci\u00e9t\u00e9 <A/B>"}"#
+                        .to_string()
+                },
+                ..NEVER
             },
         );
-        assert!(line
-            .text
-            .contains("were refused: managed: the modes are set and locked by the organization."));
+        assert!(line.text.contains(
+            "(policy off) were refused: managed: the modes are set and locked by the organization."
+        ));
     }
 
     fn status(policy: &str, attacks: &str, state: &str, detail: &str) -> AgentKillSwitchStatusAPI {
@@ -1723,10 +1525,13 @@ mod tests {
             locked: false,
             state: state.to_string(),
             state_detail: detail.to_string(),
+            state_codes: Vec::new(),
             notice_secs: 60,
             blocked: Vec::new(),
             recent_stops: Vec::new(),
             quarantine_releases_pending: 0,
+            folders_not_judged: Vec::new(),
+            waiting_stops: Vec::new(),
         }
     }
 
@@ -1753,6 +1558,7 @@ mod tests {
             last_stop_at: String::new(),
             quarantine: String::new(),
             quarantine_detail: String::new(),
+            quarantine_codes: Vec::new(),
             quarantine_files: 0,
             quarantine_restored: 0,
             quarantine_last_restored_at: String::new(),
@@ -1772,6 +1578,7 @@ mod tests {
             processes,
             outcome: outcome.to_string(),
             detail: format!("{} stopped", processes),
+            detail_codes: Vec::new(),
             finding_id: String::new(),
         }
     }
@@ -1936,6 +1743,41 @@ mod tests {
             vec!["Kill switch: block lifted: claude_code may run again"]
         );
         assert!(watch.note(&lifted).is_empty());
+    }
+
+    /// Folders nobody judged are news once, with the reason and without
+    /// their names, and only where a folder could have counted.
+    #[test]
+    fn folders_that_could_not_be_judged_are_said_once_and_without_their_names() {
+        let mut now = status("enforce", "off", "ready", "");
+        let mut watch = KillSwitchWatch::starting_from(&now, &serde_json::json!([]));
+        watch.note(&now);
+        let item = |agent: &str, folder: &str, why: &str| FoldersNotJudgedAPI {
+            agent: agent.to_string(),
+            folder: folder.to_string(),
+            why: why.to_string(),
+        };
+        now.folders_not_judged = vec![
+            item("codex", "~/Clients/acme", "not_in_record"),
+            item("codex", "~/Clients/zeta", "not_in_record"),
+            item("", "", "not_shared"),
+        ];
+        let lines = watch.note(&now);
+        assert_eq!(
+            texts(&lines),
+            vec![
+                "Kill switch: certifies nothing: folders of every agent could not be judged (not_shared). None of them stops an agent, and a block for a folder stays until they can be",
+                "Kill switch: certifies nothing: folders of codex could not be judged (not_in_record). None of them stops an agent, and a block for a folder stays until they can be",
+            ]
+        );
+        assert!(lines.iter().all(|line| line.warn));
+        assert!(watch.note(&now).is_empty());
+
+        now.policy_effective = "off".to_string();
+        assert!(watch
+            .note(&now)
+            .iter()
+            .all(|line| !line.text.contains("folders")));
     }
 
     /// Cline in an editor: nothing stops it there, and a pipeline that reads
@@ -2212,81 +2054,90 @@ mod tests {
         assert!(lines[2].text.contains("outcome failed (detail withheld)"));
     }
 
-    fn notification(id: &str, kind: &str, severity: &str, title: &str) -> serde_json::Value {
+    fn notification(id: &str, kind: &str, arguments: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "notification_id": id,
             "timestamp": "2026-12-29T15:00:00Z",
             "source": kind,
-            "severity": severity,
-            "title": title,
-            "body": format!("body of {id}"),
+            "severity": "HIGH",
+            "title": "a title",
+            "body": "a body",
             "route": "/agents",
             "section": "Agents",
-            "arguments": {}
+            "arguments": arguments
         })
     }
 
     #[test]
-    fn each_kill_switch_notification_is_relayed_once_and_older_ones_never() {
-        let old = serde_json::json!([
-            notification("n0", KIND_KILL_SWITCH_STOPPED, "HIGH", "AI agent stopped"),
-            notification("s0", "score_decreased", "MEDIUM", "Score decreased"),
-        ]);
+    fn what_the_core_tells_is_said_once_and_the_past_never() {
+        let ended = |id: &str| {
+            notification(
+                id,
+                KIND_KILL_SWITCH_BLOCK_ENDED,
+                serde_json::json!({"agent": "codex", "days": "3", "reason": "agent codex"}),
+            )
+        };
+        let old = serde_json::json!([ended("n0")]);
         let mut watch = KillSwitchWatch::starting_from(&status("off", "off", "inactive", ""), &old);
-        // What the history held before this daemon is not sent again.
-        assert!(watch.new_notifications(&old).is_empty());
+        // What the history held before this daemon is not said again.
+        assert!(watch.news_of_the_core(&old).is_empty());
 
-        let mut entries = old.as_array().unwrap().clone();
-        let kinds = [
-            (KIND_KILL_SWITCH_NOTICE, "HIGH", "AI agent will be stopped"),
-            (KIND_KILL_SWITCH_STOPPED, "CRITICAL", "AI agent stopped"),
-            (
-                KIND_KILL_SWITCH_WOULD_STOP,
-                "MEDIUM",
-                "AI agent would be stopped",
+        let history = serde_json::json!([
+            ended("n0"),
+            // The core's other notifications have no line here.
+            notification("s0", "score_decreased", serde_json::json!({})),
+            notification(
+                "s1",
+                "kill_switch_stopped",
+                serde_json::json!({"agent": "codex"})
             ),
-            (
-                KIND_KILL_SWITCH_DEGRADED,
-                "MEDIUM",
-                "Agent kill switch degraded",
-            ),
-            (
-                KIND_KILL_SWITCH_SWITCHED_OFF,
-                "HIGH",
-                "Agent kill switch turned down",
-            ),
-            (KIND_KILL_SWITCH_QUARANTINED, "HIGH", "AI agent quarantined"),
-            (
-                KIND_KILL_SWITCH_QUARANTINE_RESTORED,
-                "HIGH",
-                "AI agent quarantined again",
-            ),
-            (
-                KIND_KILL_SWITCH_QUARANTINE_LIFTED,
-                "LOW",
-                "AI agent quarantine removed",
-            ),
-        ];
-        for (i, (kind, severity, title)) in kinds.iter().enumerate() {
-            entries.push(notification(&format!("n{}", i + 1), kind, severity, title));
-        }
-        // Another kind of the core's is not the switch's: not relayed here.
-        entries.push(notification("s1", "new_devices", "MEDIUM", "New devices"));
-        let history = serde_json::Value::Array(entries);
-
-        let news = watch.new_notifications(&history);
+            ended("n1"),
+        ]);
+        let news = watch.news_of_the_core(&history);
+        assert_eq!(news.len(), 1);
         assert_eq!(
-            news.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(),
-            kinds.iter().map(|(kind, _, _)| *kind).collect::<Vec<_>>(),
-            "each kind of the switch, oldest first"
+            told_line(&news[0]),
+            Some(Line::warn(
+                "Kill switch: certifies nothing: codex is allowed again: the Hub has not confirmed its block for 3 days. It is blocked again when the Hub says so".to_string()
+            ))
         );
-        assert_eq!(news[0].title, "AI agent will be stopped");
-        assert_eq!(news[0].body, "body of n1");
         // Once.
-        assert!(watch.new_notifications(&history).is_empty());
+        assert!(watch.news_of_the_core(&history).is_empty());
         // A history that could not be read tells nothing and forgets nothing.
-        assert!(watch.new_notifications(&serde_json::Value::Null).is_empty());
-        assert!(watch.new_notifications(&history).is_empty());
+        assert!(watch.news_of_the_core(&serde_json::Value::Null).is_empty());
+        assert!(watch.news_of_the_core(&history).is_empty());
+    }
+
+    /// Only a service that was started, or could not be, is told of, and not
+    /// with a text that could hold a path.
+    #[test]
+    fn a_service_that_was_ended_is_started_and_said() {
+        let row = |outcome: &str, detail: &str| AgentProcessOutcome {
+            agent: "claude_desktop".to_string(),
+            pid: 0,
+            start_ms: 0,
+            image: String::new(),
+            role: ROLE_SERVICE.to_string(),
+            outcome: outcome.to_string(),
+            detail: detail.to_string(),
+        };
+        let lines = services_started(&AgentStopReport {
+            measured: true,
+            detail: String::new(),
+            processes: vec![
+                row(OUTCOME_STARTED, "service S: runs again"),
+                row(OUTCOME_FAILED, r"service S: C:\Users\alice"),
+                row(OUTCOME_RUNNING, "service S"),
+                row(OUTCOME_GONE, "service S"),
+            ],
+        });
+        assert_eq!(
+            lines,
+            [
+                Line::info("Agent kill switch: the background service of claude_desktop runs again".to_string()),
+                Line::warn("Agent kill switch: the background service of claude_desktop was not started (detail withheld). It starts with the machine".to_string()),
+            ]
+        );
     }
 
     /// The attack trigger's notice is in no list of the status: the log line
@@ -2297,22 +2148,20 @@ mod tests {
         let mut entry = notification(
             "a1",
             KIND_KILL_SWITCH_NOTICE,
-            "CRITICAL",
-            "AI agent will be stopped",
+            serde_json::json!({
+                "agent": "cursor",
+                "trigger": "attack",
+                "reason": "token_exfiltration",
+                "notice_secs": "60",
+                "application": "Cursor.app",
+                "closes_host": "true",
+                "finding_id": "token_exfiltration:4f2a"
+            }),
         );
-        entry["arguments"] = serde_json::json!({
-            "agent": "cursor",
-            "trigger": "attack",
-            "reason": "token_exfiltration",
-            "notice_secs": "60",
-            "application": "Cursor.app",
-            "closes_host": "true",
-            "finding_id": "token_exfiltration:4f2a"
-        });
         let mut watch = KillSwitchWatch::default();
-        let news = watch.new_notifications(&serde_json::json!([entry.clone()]));
+        let news = watch.news_of_the_core(&serde_json::json!([entry.clone()]));
         assert_eq!(news.len(), 1);
-        let line = attack_notice_line(&news[0]).expect("an attack notice has its line");
+        let line = told_line(&news[0]).expect("an attack notice has its line");
         assert!(line.warn);
         assert_eq!(
             line.text,
@@ -2324,8 +2173,8 @@ mod tests {
         entry["arguments"]["reason"] = serde_json::json!("read of /Users/alice/.ssh/id_ed25519");
         entry["arguments"]["notice_secs"] = serde_json::json!("60; rm");
         entry["notification_id"] = serde_json::json!("a2");
-        let news = watch.new_notifications(&serde_json::json!([entry]));
-        let line = attack_notice_line(&news[0]).unwrap();
+        let news = watch.news_of_the_core(&serde_json::json!([entry]));
+        let line = told_line(&news[0]).unwrap();
         assert!(
             !line.text.contains("alice")
                 && !line.text.contains("token=")
@@ -2337,131 +2186,14 @@ mod tests {
             .contains("an agent (name withheld) (check name withheld)"));
         assert!(line.text.contains("a notice of some seconds"));
 
-        // The policy's notice is in the status and said from there; the
-        // other kinds have their own lines.
-        let mut policy = notification(
+        // The policy's notice is in the status and said from there.
+        let policy = notification(
             "p1",
             KIND_KILL_SWITCH_NOTICE,
-            "HIGH",
-            "AI agent will be stopped",
+            serde_json::json!({"agent": "cursor", "trigger": "policy", "notice_secs": "60"}),
         );
-        policy["arguments"] =
-            serde_json::json!({"agent": "cursor", "trigger": "policy", "notice_secs": "60"});
-        let mut stopped = notification(
-            "p2",
-            KIND_KILL_SWITCH_STOPPED,
-            "CRITICAL",
-            "AI agent stopped",
-        );
-        stopped["arguments"] = serde_json::json!({"agent": "cursor", "trigger": "attack"});
-        let news = watch.new_notifications(&serde_json::json!([policy, stopped]));
-        assert_eq!(news.len(), 2);
-        assert!(news.iter().all(|n| attack_notice_line(n).is_none()));
-    }
-
-    #[test]
-    fn a_flood_of_one_kind_is_held_back_and_said_once_while_the_other_kinds_go_on() {
-        let start = Instant::now();
-        let at = |secs: u64| start + Duration::from_secs(secs);
-        let mut budget = RelayBudget::default();
-
-        // A program that turns the switch down every 30 seconds: the first
-        // ones are sent.
-        for n in 0..RELAY_MAX_PER_KIND as u64 {
-            assert_eq!(
-                budget.decide(KIND_KILL_SWITCH_SWITCHED_OFF, at(n * 30)),
-                Relay::Send,
-                "notification {n}"
-            );
-        }
-        // The next one is held back and the channels are told, once.
-        let over = RELAY_MAX_PER_KIND as u64 * 30;
-        assert_eq!(
-            budget.decide(KIND_KILL_SWITCH_SWITCHED_OFF, at(over)),
-            Relay::HoldBackAndSay
-        );
-        assert_eq!(
-            budget.decide(KIND_KILL_SWITCH_SWITCHED_OFF, at(over + 30)),
-            Relay::HoldBack
-        );
-        // Another kind is not held back by it: a stop is still told.
-        assert_eq!(
-            budget.decide(KIND_KILL_SWITCH_STOPPED, at(over + 30)),
-            Relay::Send
-        );
-        assert_eq!(
-            budget.decide(KIND_KILL_SWITCH_NOTICE, at(over + 31)),
-            Relay::Send
-        );
-
-        // A whole hour of it, one every 30 seconds: what reaches a channel
-        // stays within the limit of each window, with one line that says so.
-        let mut budget = RelayBudget::default();
-        let (mut sent, mut said) = (0, 0);
-        for n in 0..120u64 {
-            match budget.decide(KIND_KILL_SWITCH_SWITCHED_OFF, at(n * 30)) {
-                Relay::Send => sent += 1,
-                Relay::HoldBackAndSay => said += 1,
-                Relay::HoldBack => {}
-            }
-        }
-        let windows = 3600 / RELAY_WINDOW.as_secs() as usize;
-        assert!(sent <= windows * RELAY_MAX_PER_KIND, "sent {sent}");
-        assert!(sent >= RELAY_MAX_PER_KIND, "sent {sent}");
-        assert!(said >= 1 && said <= windows, "said {said}");
-        assert!(sent + said < 120, "sent {sent}, said {said}");
-
-        // Once the window has passed, the kind is sent again.
-        let mut budget = RelayBudget::default();
-        for _ in 0..RELAY_MAX_PER_KIND {
-            assert_eq!(budget.decide(KIND_KILL_SWITCH_STOPPED, at(0)), Relay::Send);
-        }
-        assert_eq!(
-            budget.decide(KIND_KILL_SWITCH_STOPPED, at(1)),
-            Relay::HoldBackAndSay
-        );
-        assert_eq!(
-            budget.decide(KIND_KILL_SWITCH_STOPPED, at(RELAY_WINDOW.as_secs())),
-            Relay::Send
-        );
-    }
-
-    #[test]
-    fn the_held_back_message_names_the_kind_the_device_and_where_to_read() {
-        let message = held_back_message(KIND_KILL_SWITCH_SWITCHED_OFF, "runner-7");
-        assert_eq!(
-            message.title,
-            "Agent kill switch: notifications held back on runner-7"
-        );
-        assert!(message.body.contains("kill_switch_switched_off"));
-        assert!(message.body.contains("agent-kill-switch-status"));
-        assert_eq!(message.severity, NotificationSeverity::Warning);
-        // A kind that is not a plain name is not passed on.
-        let odd = held_back_message("x /etc/passwd", "");
-        assert_eq!(odd.title, "Agent kill switch: notifications held back");
-        assert!(!odd.body.contains("/etc/passwd"));
-    }
-
-    #[test]
-    fn a_relayed_notification_keeps_the_text_of_the_core_and_names_the_device() {
-        let relayed = Relayed {
-            kind: KIND_KILL_SWITCH_STOPPED.to_string(),
-            severity: "CRITICAL".to_string(),
-            title: "AI agent stopped".to_string(),
-            body: "claude_code was stopped after a confirmed Critical attack pattern (token_exfiltration). Review the finding before you start it again.".to_string(),
-            arguments: BTreeMap::new(),
-        };
-        let message = relay_message(&relayed, "runner-1");
-        assert_eq!(message.title, "AI agent stopped on runner-1");
-        assert_eq!(message.body, relayed.body);
-        assert_eq!(message.severity, NotificationSeverity::Critical);
-
-        let high = Relayed {
-            severity: "HIGH".to_string(),
-            ..relayed.clone()
-        };
-        let message = relay_message(&high, "");
-        assert_eq!(message.title, "AI agent stopped");
-        assert_eq!(message.severity, NotificationSeverity::Warning);
+        let news = watch.news_of_the_core(&serde_json::json!([policy]));
+        assert_eq!(news.len(), 1);
+        assert!(told_line(&news[0]).is_none());
     }
 }

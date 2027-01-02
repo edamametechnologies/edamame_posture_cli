@@ -58,6 +58,7 @@ awk '/^check_existing_installation\(\) \{$/ { on = 1 } on { print } on && /^}$/ 
 set +e
 SUDO=""
 PLATFORM="linux"
+LINUX_LIBC_FLAVOR="gnu"
 
 # Stand-ins. dpkg says whether the package is installed (DPKG_INSTALLED),
 # apt lists it as upgradable or not (APT_UPGRADABLE), apt-get and apk log
@@ -84,6 +85,7 @@ printf '%s %s\n' "$TOOL" "$*" >> "$CALL_LOG"
 case "$*" in
     "update -o Dir::Etc::sourcelist="*) exit "${APT_CHECK_RC:-0}" ;;
     "update -qq") exit "${APT_UPDATE_RC:-0}" ;;
+    "info -e "*) exit "${APK_INFO_RC:-0}" ;;
     "update -qq -o Dir::Etc::sourcelist=sources.list.d/edamame.list "*)
         printf 'keyring %s\n' "$(sha256sum < "$REFRESH_KEYRING" 2>/dev/null | cut -d' ' -f1)" >> "$REFRESH_LOG"
         ;;
@@ -108,6 +110,10 @@ sleep() { :; }
 credentials_provided() { return 1; }
 service_agentic_update_pending() { return 1; }
 agentic_requested() { return 1; }
+# The package's program is the stand-in, and root's: binary_fit_for_root has
+# cases of its own in install_conf_test.sh.
+PACKAGED_BIN="$MOCK_BIN/edamame_posture"
+binary_fit_for_root() { [ "$1" = "$PACKAGED_BIN" ]; }
 
 ROOT="$WORK/root"
 OUT="$WORK/out"
@@ -132,7 +138,7 @@ reset_case() {
     : > "$REFRESH_LOG"
     REFRESH_KEYRING="$EDAMAME_APT_KEYRING"
     export REFRESH_KEYRING
-    unset DPKG_INSTALLED APT_UPGRADABLE APT_CHECK_RC APT_UPDATE_RC APK_ARCH
+    unset DPKG_INSTALLED APT_UPGRADABLE APT_CHECK_RC APT_UPDATE_RC APK_ARCH APK_INFO_RC
 }
 reset_case
 OUR_ENTRY="deb [arch=amd64 signed-by=$EDAMAME_APT_KEYRING] $EDAMAME_APT_REPO_URL stable main"
@@ -293,6 +299,63 @@ export DPKG_INSTALLED
 call check_existing_installation
 assert_eq "existing APT package, repository switched off in another file: silent about the repository" "$RC:$(warn_count)" "0:0"
 
+# Which program is taken for the installed one, and when it is kept. The
+# functions that ask the network are stand-ins: prepare_binary_artifact gives
+# the checksum of DIGEST, or no answer when it is empty.
+prepare_binary_artifact() { ARTIFACT_DIGEST="$DIGEST"; ASSET_DIGEST_DETAIL="no detail"; }
+latest_release_lookup_failure() { echo "no answer"; }
+existing_case() {
+    reset_case
+    APK_INFO_RC=1
+    export APK_INFO_RC
+    SKIP_INSTALLATION="false"
+    BINARY_PATH=""
+    DIGEST="$1"
+    CONFIG_VERSION="$2"
+    call check_existing_installation
+    CONFIG_VERSION=""
+}
+MOCK_SUM="$(sum_of "$MOCK_BIN/edamame_posture")"
+OTHER_COPY="$WORK/first_on_path"
+mkdir -p "$OTHER_COPY"
+printf '#!/bin/sh\necho "edamame_posture 9.9.9"\n' > "$OTHER_COPY/edamame_posture"
+chmod +x "$OTHER_COPY/edamame_posture"
+PATH_WAS="$PATH"
+PATH="$OTHER_COPY:$PATH"
+hash -r 2>/dev/null
+reset_case
+DPKG_INSTALLED=1
+export DPKG_INSTALLED
+SKIP_INSTALLATION="false"
+call check_existing_installation
+assert_eq "the package is installed, another copy comes first on PATH: the package's program is the one" "$RC:$SKIP_INSTALLATION:$BINARY_PATH" "0:true:$MOCK_BIN/edamame_posture"
+PATH="$PATH_WAS"
+hash -r 2>/dev/null
+# No package: a program from a download. binary_fit_for_root says yes to
+# PACKAGED_BIN, and to a program whose checksum is given.
+binary_fit_for_root() { [ "$1" = "$PACKAGED_BIN" ] || [ "$(sum_of "$1")" = "$2" ]; }
+existing_case "$MOCK_SUM" ""
+assert_eq "a binary of the latest release: kept" "$RC:$SKIP_INSTALLATION" "0:true"
+existing_case "" ""
+assert_eq "no checksum, a binary only root can change: kept" "$RC:$SKIP_INSTALLATION" "0:true"
+existing_case "0000" ""
+assert_eq "a binary that is not the latest release's: installed again" "$RC:$SKIP_INSTALLATION" "1:false"
+PACKAGED_BIN="$WORK/no_package/edamame_posture"
+existing_case "" ""
+assert_eq "no checksum, a binary others can change: installed again, two warnings" "$RC:$SKIP_INSTALLATION:$(warn_count)" "1:false:2"
+assert_eq "no checksum, a binary others can change: the warning says why" "$(grep -c 'could not be checked, and accounts other than root can change it' "$OUT")" "1"
+# --version: the same, and the version the binary answers is asked only then.
+existing_case "" "1.0.0"
+assert_eq "--version, no checksum, a binary others can change: installed again" "$RC:$SKIP_INSTALLATION" "1:false"
+existing_case "$MOCK_SUM" "1.0.0"
+assert_eq "--version, the binary is that release's: kept" "$RC:$SKIP_INSTALLATION" "0:true"
+PACKAGED_BIN="$MOCK_BIN/edamame_posture"
+existing_case "" "1.0.0"
+assert_eq "--version, no checksum, root's alone, the version asked for: kept" "$RC:$SKIP_INSTALLATION" "0:true"
+existing_case "" "1.0.1"
+assert_eq "--version, no checksum, root's alone, another version: installed again" "$RC:$SKIP_INSTALLATION" "1:false"
+binary_fit_for_root() { [ "$1" = "$PACKAGED_BIN" ]; }
+
 # --- the main flow, in the script's text -------------------------------------
 # The repair of both repositories runs on Linux (glibc and musl) before the
 # installer prints its banner, and nothing it returns can stop the installer.
@@ -409,6 +472,7 @@ assert_eq "set -e: a call the main flow does not make is refused by the helper" 
 . "$WORK/ask_running_service.sh"
 printf '#!/bin/sh\necho "$STATUS_ANSWER"\nexit "$STATUS_RC"\n' > "$MOCK_BIN/edamame_posture"
 export STATUS_ANSWER STATUS_RC
+RESOLVED_BINARY_PATH="$MOCK_BIN/edamame_posture"
 STATUS_ANSWER="not ready"
 STATUS_RC=2
 bare ask_running_service
@@ -419,6 +483,32 @@ STATUS_RC=0
 bare ask_running_service
 assert_eq "set -e, the running service answers: its answer is read" \
     "$RC:$(grep -c -x 'status exit code 0, said Is connected: true' "$OUT"):$(went_on)" "0:1:1"
+# --- a daemon that answers root and the administrators only -------------------
+# The account of GitHub's Linux machines may use sudo and is neither: asked
+# without sudo, a daemon that runs reads as one that does not answer.
+cat > "$MOCK_BIN/edamame_posture" <<'EOF'
+#!/bin/sh
+[ -n "${AS_ROOT:-}" ] || { echo "$1 was refused. Run the command with sudo." >&2; exit 2; }
+echo "Is connected: true"
+EOF
+cat > "$MOCK_BIN/as-root" <<'EOF'
+#!/bin/sh
+AS_ROOT=1 exec "$@"
+EOF
+chmod +x "$MOCK_BIN/edamame_posture" "$MOCK_BIN/as-root"
+# In a subshell: both functions put `set -e` back.
+ask_as() {
+    (
+        sleep() { :; }
+        SUDO="$1"
+        if wait_for_daemon_ready "$MOCK_BIN/edamame_posture" 4; then echo ready; fi
+        show_daemon_status "$MOCK_BIN/edamame_posture"
+    ) > "$OUT" 2>&1
+    printf '%s:%s' "$(grep -c -x 'ready' "$OUT")" "$(grep -c 'Is connected: true' "$OUT")"
+}
+assert_eq "a daemon that answers administrators only, asked through sudo: ready, its status shown" \
+    "$(ask_as "$MOCK_BIN/as-root")" "1:1"
+assert_eq "the same daemon asked without sudo does not read as ready" "$(ask_as "")" "0:0"
 assert_eq "the exit trap writes the state file only" "$(grep -c -x -F "trap 'write_state_file' EXIT" "$INSTALL_SH"):$(grep -c '^trap ' "$INSTALL_SH")" "1:1"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

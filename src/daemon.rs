@@ -31,12 +31,19 @@ pub fn background_process(
     agentic_mode: String,
     agentic_provider: Option<String>,
     agentic_interval: u64,
+    disconnected: bool,
 ) {
     let whitelist_display = if whitelist_name.is_empty() {
         "<none>"
     } else {
         whitelist_name.as_str()
     };
+
+    if disconnected {
+        info!(
+            "Started without a connection: no Hub account, no usage event, no error report, and no download from EDAMAME; the detection models and lists are the ones this version carries, or the last ones an earlier connected start downloaded"
+        );
+    }
 
     info!(
         "Starting background process with user: {}, domain: {}, lan_scanning: {}, packet_capture: {}, whitelist: {}, fail_on_whitelist: {}, fail_on_blacklist: {}, fail_on_findings: {}, local_traffic: {}",
@@ -51,6 +58,11 @@ pub fn background_process(
     // Before anything starts: a mode the organization's lock refuses is an
     // error, never a daemon running without the loops it was asked for.
     exit_if_managed_policy_refuses(&agentic_mode);
+    // Before a capture asks anybody.
+    crate::name_lookup::apply_or_exit();
+    if packet_capture {
+        crate::name_lookup::log_who_is_asked();
+    }
 
     info!(
         "Live violation settings -> whitelist: {}, blacklist: {}, vulnerability_findings: {}, cancel_on_violation: {}",
@@ -85,6 +97,14 @@ pub fn background_process(
         "Threat model name: {}, date: {}, signature: {}",
         score.model_name, score.model_date, score.model_signature
     );
+
+    if let Some(line) = crate::report_opt_outs::notice_at_start() {
+        info!("{}", line);
+    }
+    // Before anything leaves: what of the AI details will.
+    for line in crate::ai_export::notice_at_start() {
+        info!("{}", line);
+    }
 
     // A Hub enrollment token (MDM deployment) handed over by the launcher,
     // the service conf or the environment: read once, then gone from the
@@ -219,8 +239,10 @@ pub fn background_process(
     info!("LAN scan complete, starting connection status loop");
 
     // Connect domain
-    info!("Connecting to domain...");
-    connect_domain();
+    if !disconnected {
+        info!("Connecting to domain...");
+        connect_domain();
+    }
 
     // Request a score computation
     compute_score();
@@ -336,8 +358,14 @@ pub fn background_process(
                 if violations.capture_not_restarted {
                     println!("\nThe capture this daemon was running could not be restarted.");
                 }
+                if let Some(ends) = violations.capture_ended.describe() {
+                    println!(
+                        "\nThe capture this daemon was running ended by itself: {}.",
+                        ends
+                    );
+                }
                 println!("Live violations detected by background daemon. Attempting to cancel CI pipeline...");
-                if let Err(e) = halt_ci_pipeline(halt_reason) {
+                if let Err(e) = halt_ci_pipeline(&halt_reason) {
                     warn!("Live gate: the pipeline could not be cancelled: {}", e);
                     eprintln!("Failed to cancel pipeline: {}", e);
                 }
@@ -420,8 +448,11 @@ struct PolicyViolations {
     /// The capture this daemon was running does not run and could not be
     /// restarted: a start or restart of it failed (`capture_check`).
     capture_not_restarted: bool,
-    /// Why a stop of the capture, or a restart of it that failed, cannot be
-    /// told this cycle: a read was not answered.
+    /// The capture this daemon was running ended by itself on an interface
+    /// (`capture_ends_check`), also when it runs again.
+    capture_ended: CaptureEnded,
+    /// Why a stop of the capture, a restart of it that failed, or an end of it
+    /// nobody asked for cannot be told this cycle: a read was not answered.
     capture_refusal: Option<String>,
 }
 
@@ -431,18 +462,25 @@ impl PolicyViolations {
             && self.vulnerability_findings == 0
             && !self.capture_stopped
             && !self.capture_not_restarted
+            && self.capture_ended.is_empty()
     }
 
     /// The reason the loop gives the CI provider when it cancels.
-    fn halt_reason(&self) -> &'static str {
+    fn halt_reason(&self) -> String {
         if self.vulnerability_findings > 0 {
-            "edamame_posture background daemon detected vulnerability findings"
+            "edamame_posture background daemon detected vulnerability findings".to_string()
         } else if !self.sessions.is_empty() {
-            "edamame_posture background daemon detected policy violations"
+            "edamame_posture background daemon detected policy violations".to_string()
+        } else if let Some(ends) = self.capture_ended.describe() {
+            format!(
+                "edamame_posture background daemon: the capture it was running ended by itself: {}",
+                ends
+            )
         } else if self.capture_not_restarted {
             "edamame_posture background daemon: the capture it was running could not be restarted"
+                .to_string()
         } else {
-            "edamame_posture background daemon: the capture it was running stopped"
+            "edamame_posture background daemon: the capture it was running stopped".to_string()
         }
     }
 
@@ -498,6 +536,13 @@ impl PolicyViolations {
                 LiveCheck::Capture.label()
             ));
         }
+        if let Some(ends) = self.capture_ended.describe() {
+            found.push(format!(
+                "the capture this daemon was running ended by itself: {} ({})",
+                ends,
+                LiveCheck::Capture.label()
+            ));
+        }
         format!(
             "Live gate: violations found, cancelling the pipeline: {}",
             found.join("; ")
@@ -512,7 +557,8 @@ struct LiveGateChecks {
     blacklist: bool,
     findings: bool,
     /// The daemon runs its own capture (`--packet-capture`): a stop of it
-    /// cancels (`capture_check`).
+    /// (`capture_check`) or an end of it nobody asked for
+    /// (`capture_ends_check`) cancels.
     capture: bool,
     include_local_traffic: bool,
 }
@@ -619,8 +665,8 @@ pub(crate) fn start_whitelist_settings(sub_matches: &clap::ArgMatches) -> (Strin
 }
 
 /// What the daemon's log says of the capture check at start
-/// (`capture_check`).
-const CAPTURE_CHECK_START_LINE: &str = "Live gate: once the capture this daemon runs is seen running, a stop of it, or a start or restart of it that fails, cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not";
+/// (`capture_check`, `capture_ends_check`).
+const CAPTURE_CHECK_START_LINE: &str = "Live gate: once the capture this daemon runs is seen running, a stop of it, a start or restart of it that fails, or an end of it on an interface that nobody asked for (also when it runs again) cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not, and an interface that goes away is a warning unless it carried the default route or none is left captured";
 
 /// The daemon's whitelist as the live gate names it.
 fn describe_whitelist(active: &str) -> String {
@@ -644,6 +690,11 @@ struct LiveGateWatch {
     /// The capture ran at an earlier cycle: from then on a stop of it, or
     /// a start or restart of it that fails, cancels (`capture_check`).
     capture_seen_running: bool,
+    /// How many ends of the capture nobody asked for an earlier cycle read
+    /// (`capture_ends_check`). It starts at none: the capture is this
+    /// process's own, and what of it ended before the gate's first cycle was
+    /// not captured either.
+    unasked_ends_seen: u64,
     /// The whitelist the last check read (`None` before the first read).
     whitelist_checked: Option<String>,
 }
@@ -691,7 +742,8 @@ enum CaptureCheck {
 /// capture record), one that worked, a filter, whitelist or blacklist change
 /// and a clear of the sessions never make `is_capturing` read false, and
 /// cancel nothing. A capture that dies under its record reads running until
-/// the reconcile (every 300 s at most) fails to start it again. The
+/// the reconcile (every 300 s at most) fails to start it again: that is
+/// `capture_ends_check`'s to tell. The
 /// daemon's own shutdown (`background-stop`, a service stop) changes
 /// neither: the gate ends with the process. A read that is not answered is
 /// neither, and a capture never seen running (one that never started) arms
@@ -706,7 +758,7 @@ fn capture_check(
             if !watch.capture_seen_running {
                 watch.capture_seen_running = true;
                 news.push(
-                    "Live gate: the capture runs; from now on a stop of it, or a start or restart of it that fails, cancels the pipeline"
+                    "Live gate: the capture runs; from now on a stop of it, a start or restart of it that fails, or an end of it that nobody asked for cancels the pipeline"
                         .to_string(),
                 );
             }
@@ -726,6 +778,99 @@ fn capture_check(
             )),
         },
     }
+}
+
+/// The ends of the daemon's capture a cycle cancels on.
+#[derive(Debug, Default, PartialEq)]
+struct CaptureEnded {
+    ends: Vec<CaptureEndAPI>,
+    /// How many more there were than the core keeps with their cause.
+    untold: u64,
+}
+
+impl CaptureEnded {
+    fn is_empty(&self) -> bool {
+        self.ends.is_empty() && self.untold == 0
+    }
+
+    /// Each end with its interface, cause and time. `None`: there is none.
+    fn describe(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut told: Vec<String> = self.ends.iter().map(describe_capture_end).collect();
+        if self.untold > 0 {
+            told.push(format!(
+                "{} more end(s) whose cause is no longer kept",
+                self.untold
+            ));
+        }
+        Some(told.join(", "))
+    }
+}
+
+fn describe_capture_end(end: &CaptureEndAPI) -> String {
+    format!("on {} at {}, {}", end.interface, end.at, end.cause_text)
+}
+
+/// Whether an end of the capture nobody asked for counts as tampering: from
+/// then on what the job does there is not seen. All do, but for an interface
+/// that went away (a tunnel closed, an adapter removed), which has no traffic
+/// left to miss: it counts when it carried the default route, or when nothing
+/// is captured any more.
+fn capture_end_is_tampering(end: &CaptureEndAPI) -> bool {
+    match end.cause {
+        CaptureEndCauseAPI::InterfaceGone => end.default_route || end.interfaces_left == 0,
+        _ => true,
+    }
+}
+
+/// The ends of the daemon's capture that nobody asked for since the last
+/// cycle, once the capture was seen running. The core counts them, and starts
+/// a capture that died again at its next reconcile: the count tells the gap
+/// also when the capture runs again. `news` gets the ends that only warn.
+/// `Err`: whether there was one cannot be told this cycle, and the count read
+/// last is kept, so the next answer tells it.
+fn capture_ends_check(
+    reads: &impl LiveSessionReads,
+    watch: &mut LiveGateWatch,
+    news: &mut Vec<String>,
+) -> Result<CaptureEnded, String> {
+    if !watch.capture_seen_running {
+        return Ok(CaptureEnded::default());
+    }
+    let run = reads.capture_run().map_err(|e| {
+        format!(
+            "the ends of the capture could not be read ({}): a capture that ended by itself cannot be told",
+            e
+        )
+    })?;
+    if !run.known {
+        return Err(format!(
+            "whether the capture ended by itself is not known: {}",
+            run.unknown_reason
+        ));
+    }
+    let new = run.unasked_ends.saturating_sub(watch.unasked_ends_seen);
+    watch.unasked_ends_seen = run.unasked_ends;
+    let kept = run.recent_unasked_ends;
+    let told = usize::try_from(new).unwrap_or(usize::MAX).min(kept.len());
+    let mut ended = CaptureEnded {
+        ends: Vec::new(),
+        untold: new - told as u64,
+    };
+    for end in kept.into_iter().rev().take(told).rev() {
+        if capture_end_is_tampering(&end) {
+            ended.ends.push(end);
+        } else {
+            news.push(format!(
+                "Live gate: the capture ended {}; it did not carry the default route and {} interface(s) are still captured: nothing is cancelled",
+                describe_capture_end(&end),
+                end.interfaces_left
+            ));
+        }
+    }
+    Ok(ended)
 }
 
 /// One cycle's reads of the daemon: the capture state and the whitelist
@@ -763,6 +908,9 @@ impl<R: LiveSessionReads> LiveSessionReads for CycleReads<'_, R> {
     }
     fn capture_wanted(&self) -> Result<bool, String> {
         self.reads.capture_wanted()
+    }
+    fn capture_run(&self) -> Result<CaptureRunAPI, String> {
+        self.reads.capture_run()
     }
     fn whitelist_name(&self) -> Result<String, String> {
         self.whitelist_name
@@ -900,10 +1048,11 @@ fn live_gate_cycle(
 ) -> LiveGateCycle {
     let reads = CycleReads::new(reads);
     let mut news = Vec::new();
-    let capture = if checks.capture {
-        capture_check(&reads, watch, &mut news)
+    let (capture, ends) = if checks.capture {
+        let state = capture_check(&reads, watch, &mut news);
+        (state, capture_ends_check(&reads, watch, &mut news))
     } else {
-        CaptureCheck::Quiet
+        (CaptureCheck::Quiet, Ok(CaptureEnded::default()))
     };
     let mut violations = collect_policy_violations(&reads, findings, checks);
     match capture {
@@ -911,6 +1060,13 @@ fn live_gate_cycle(
         CaptureCheck::Stopped => violations.capture_stopped = true,
         CaptureCheck::NotRestarted => violations.capture_not_restarted = true,
         CaptureCheck::CannotTell(reason) => violations.capture_refusal = Some(reason),
+    }
+    match ends {
+        Ok(ended) => violations.capture_ended = ended,
+        // The state's own refusal says it already: one line for one cause.
+        Err(reason) => {
+            violations.capture_refusal.get_or_insert(reason);
+        }
     }
     if checks.whitelist {
         if let Some(line) = reads
@@ -953,6 +1109,9 @@ trait LiveSessionReads {
     /// `is_capturing` false, it tells a stop (false) from a start or
     /// restart that failed (true), which the core tries again.
     fn capture_wanted(&self) -> Result<bool, String>;
+    /// What of the capture ended by itself, and how often
+    /// (`get_capture_run`).
+    fn capture_run(&self) -> Result<CaptureRunAPI, String>;
     fn whitelist_name(&self) -> Result<String, String>;
     fn whitelist_conformance(&self) -> Result<bool, String>;
     fn lan_sessions(&self) -> Result<Vec<SessionInfoAPI>, String>;
@@ -975,6 +1134,16 @@ impl LiveSessionReads for DaemonRpc {
 
     fn capture_wanted(&self) -> Result<bool, String> {
         rpc_is_capture_wanted(
+            &EDAMAME_CA_PEM,
+            &EDAMAME_CLIENT_PEM,
+            &EDAMAME_CLIENT_KEY,
+            &EDAMAME_TARGET,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn capture_run(&self) -> Result<CaptureRunAPI, String> {
+        rpc_get_capture_run(
             &EDAMAME_CA_PEM,
             &EDAMAME_CLIENT_PEM,
             &EDAMAME_CLIENT_KEY,
@@ -1197,6 +1366,7 @@ fn collect_policy_violations(
         detector_refusal,
         capture_stopped: false,
         capture_not_restarted: false,
+        capture_ended: CaptureEnded::default(),
         capture_refusal: None,
     }
 }
@@ -1665,6 +1835,13 @@ pub fn background_start(
 
     println!("Starting background process with provided parameters, user: {}, domain: {}, device_id: {}, lan_scanning: {}, packet_capture: {}, whitelist_name: {}, fail_on_whitelist: {}, fail_on_blacklist: {}, fail_on_findings: {}, cancel_on_violation: {}, local_traffic: {}, agentic_mode: {}, agentic_interval: {}s",
              user, domain, device_id, lan_scanning, packet_capture, whitelist_display, fail_on_whitelist, fail_on_blacklist, fail_on_findings, cancel_on_violation, local_traffic, agentic_mode, agentic_interval);
+    // The daemon says it in its log; here it is seen.
+    if let Some(line) = crate::report_opt_outs::notice_at_start() {
+        println!("{}", line);
+    }
+    for line in crate::ai_export::notice_at_start() {
+        println!("{}", line);
+    }
 
     #[cfg(unix)]
     {
@@ -1758,7 +1935,7 @@ pub fn background_start(
         match unsafe {
             CreateProcessW(
                 PWSTR::null(),            // lpApplicationName
-                cmd_pwstr,                // lpCommandLine
+                Some(cmd_pwstr),          // lpCommandLine
                 None,                     // lpProcessAttributes
                 None,                     // lpThreadAttributes
                 false,                    // bInheritHandles
@@ -2742,6 +2919,7 @@ mod live_gate_tests {
     struct FakeReads {
         capturing: Result<bool, String>,
         wanted: Result<bool, String>,
+        run: Result<CaptureRunAPI, String>,
         whitelist: Result<String, String>,
         conformance: Result<bool, String>,
         lan: Result<Vec<SessionInfoAPI>, String>,
@@ -2767,6 +2945,10 @@ mod live_gate_tests {
         fn capture_wanted(&self) -> Result<bool, String> {
             self.count("capture_wanted");
             self.wanted.clone()
+        }
+        fn capture_run(&self) -> Result<CaptureRunAPI, String> {
+            self.count("capture_run");
+            self.run.clone()
         }
         fn whitelist_name(&self) -> Result<String, String> {
             self.count("whitelist_name");
@@ -2808,11 +2990,25 @@ mod live_gate_tests {
         SessionInfoAPI::from(session)
     }
 
+    /// What the core says of a capture whose ends nobody asked for were
+    /// `ends`, oldest first.
+    fn run_with(ends: &[CaptureEndAPI]) -> CaptureRunAPI {
+        CaptureRunAPI {
+            known: true,
+            unknown_reason: String::new(),
+            running: vec!["eth0".to_string()],
+            ended: Vec::new(),
+            unasked_ends: ends.len() as u64,
+            recent_unasked_ends: ends.to_vec(),
+        }
+    }
+
     /// The capture is off; the daemon holds no blacklisted session.
     fn capture_off() -> FakeReads {
         FakeReads {
             capturing: Ok(false),
             wanted: not_read(),
+            run: Ok(run_with(&[])),
             whitelist: Ok("custom_whitelist".to_string()),
             conformance: not_read(),
             lan: not_read(),
@@ -2825,6 +3021,7 @@ mod live_gate_tests {
         FakeReads {
             capturing: Ok(true),
             wanted: not_read(),
+            run: Ok(run_with(&[])),
             whitelist: Ok("custom_whitelist".to_string()),
             conformance: Ok(true),
             lan: not_read(),
@@ -3008,6 +3205,7 @@ mod live_gate_tests {
         let unread = FakeReads {
             capturing: not_read(),
             wanted: not_read(),
+            run: not_read(),
             whitelist: not_read(),
             conformance: not_read(),
             lan: not_read(),
@@ -3065,6 +3263,7 @@ mod live_gate_tests {
         let down = FakeReads {
             capturing: failed(),
             wanted: failed(),
+            run: failed(),
             whitelist: failed(),
             conformance: failed(),
             lan: failed(),
@@ -3331,6 +3530,7 @@ mod live_gate_tests {
         FakeReads {
             capturing,
             wanted,
+            run: Ok(run_with(&[])),
             whitelist: not_read(),
             conformance: not_read(),
             lan: not_read(),
@@ -3379,7 +3579,7 @@ mod live_gate_tests {
         assert!(running.violations.is_empty());
         assert_eq!(
             running.news,
-            vec!["Live gate: the capture runs; from now on a stop of it, or a start or restart of it that fails, cancels the pipeline"]
+            vec!["Live gate: the capture runs; from now on a stop of it, a start or restart of it that fails, or an end of it that nobody asked for cancels the pipeline"]
         );
         assert!(running.log.is_empty(), "{:?}", running.log);
         assert!(gate.cycle(&capture(Ok(true), not_read())).news.is_empty());
@@ -3516,6 +3716,182 @@ mod live_gate_tests {
         );
     }
 
+    fn capture_end(
+        interface: &str,
+        cause: CaptureEndCauseAPI,
+        default_route: bool,
+        interfaces_left: u32,
+    ) -> CaptureEndAPI {
+        CaptureEndAPI {
+            interface: interface.to_string(),
+            cause,
+            cause_text: match cause {
+                CaptureEndCauseAPI::InterfaceGone => "the interface is gone",
+                CaptureEndCauseAPI::Killed => "the capture was ended by something else",
+                _ => "reading the interface kept failing",
+            }
+            .to_string(),
+            at: "2027-01-02T03:04:05Z".to_string(),
+            default_route,
+            interfaces_left,
+        }
+    }
+
+    /// A capture whose record reads running, and what of it ended by itself.
+    fn running_with_ends(ends: &[CaptureEndAPI]) -> FakeReads {
+        FakeReads {
+            run: Ok(run_with(ends)),
+            ..capture(Ok(true), not_read())
+        }
+    }
+
+    /// A capture task that something else ended cancels, though the record
+    /// reads running and the reconcile started the capture again: the gap is
+    /// read from the count. The lines and the reason name the interface, the
+    /// cause and the time.
+    #[test]
+    fn a_killed_capture_cancels_also_when_it_runs_again() {
+        let killed = capture_end("eth0", CaptureEndCauseAPI::Killed, true, 0);
+        let mut gate = Gate::new();
+        assert!(gate.cycle(&running_with_ends(&[])).violations.is_empty());
+
+        let cycle = gate.cycle(&running_with_ends(std::slice::from_ref(&killed)));
+        assert!(!cycle.violations.is_empty(), "a killed capture cancels");
+        assert!(!cycle.violations.capture_stopped && !cycle.violations.capture_not_restarted);
+        let mut written = Vec::new();
+        let cancel = report_live_gate_cycle(cycle, |line| written.push(line.to_string()))
+            .expect("a killed capture cancels");
+        assert_eq!(
+            written,
+            vec!["Live gate: violations found, cancelling the pipeline: the capture this daemon was running ended by itself: on eth0 at 2027-01-02T03:04:05Z, the capture was ended by something else (the capture check)"]
+        );
+        assert_eq!(
+            cancel.halt_reason(),
+            "edamame_posture background daemon: the capture it was running ended by itself: on eth0 at 2027-01-02T03:04:05Z, the capture was ended by something else"
+        );
+
+        // One that ended before the gate's first look at the capture counts
+        // as well, and each end counts once.
+        let mut gate = Gate::new();
+        let first = gate.cycle(&running_with_ends(std::slice::from_ref(&killed)));
+        assert!(!first.violations.is_empty());
+        let next = gate.cycle(&running_with_ends(std::slice::from_ref(&killed)));
+        assert!(next.violations.is_empty());
+    }
+
+    /// Every cause but an interface that went away counts, whatever is left
+    /// captured.
+    #[test]
+    fn a_capture_that_failed_on_one_interface_cancels() {
+        for cause in [
+            CaptureEndCauseAPI::ReadFailed,
+            CaptureEndCauseAPI::StreamEnded,
+            CaptureEndCauseAPI::Killed,
+        ] {
+            let mut gate = Gate::new();
+            let end = capture_end("eth1", cause, false, 3);
+            let cycle = gate.cycle(&running_with_ends(&[end]));
+            assert!(!cycle.violations.is_empty(), "{cause:?}");
+        }
+    }
+
+    /// A capture asked to stop on an interface, as every restart asks, is not
+    /// among the ends the core counts: the gate cancels nothing.
+    #[test]
+    fn a_capture_asked_to_end_does_not_cancel() {
+        let mut gate = Gate::new();
+        gate.cycle(&running_with_ends(&[]));
+        let mut reads = running_with_ends(&[]);
+        reads.run.as_mut().expect("a run").ended =
+            vec![capture_end("eth1", CaptureEndCauseAPI::Asked, true, 0)];
+        let cycle = gate.cycle(&reads);
+        assert!(cycle.violations.is_empty());
+        assert!(cycle.news.is_empty() && cycle.log.is_empty());
+    }
+
+    /// A tunnel that closes during the job is a warning, once, with its cause
+    /// and time; one that carried the default route, and the last interface
+    /// captured, cancel.
+    #[test]
+    fn an_interface_that_goes_away_warns_unless_the_traffic_went_there() {
+        let mut gate = Gate::new();
+        gate.cycle(&running_with_ends(&[]));
+        let tunnel = capture_end("tun0", CaptureEndCauseAPI::InterfaceGone, false, 2);
+        let cycle = gate.cycle(&running_with_ends(std::slice::from_ref(&tunnel)));
+        assert!(cycle.violations.is_empty(), "a tunnel that closed warns");
+        assert_eq!(
+            cycle.news,
+            vec!["Live gate: the capture ended on tun0 at 2027-01-02T03:04:05Z, the interface is gone; it did not carry the default route and 2 interface(s) are still captured: nothing is cancelled"]
+        );
+        let cycle = gate.cycle(&running_with_ends(std::slice::from_ref(&tunnel)));
+        assert!(cycle.news.is_empty(), "said once");
+
+        for (what, end) in [
+            (
+                "the default route",
+                capture_end("tun0", CaptureEndCauseAPI::InterfaceGone, true, 2),
+            ),
+            (
+                "the last interface",
+                capture_end("eth0", CaptureEndCauseAPI::InterfaceGone, false, 0),
+            ),
+        ] {
+            let mut gate = Gate::new();
+            let cycle = gate.cycle(&running_with_ends(&[tunnel.clone(), end]));
+            assert_eq!(cycle.violations.capture_ended.ends.len(), 1, "{what}");
+            assert!(!cycle.violations.is_empty(), "{what}");
+        }
+    }
+
+    /// More ends than the core keeps with their cause: those whose cause is
+    /// gone cannot be read as harmless.
+    #[test]
+    fn ends_whose_cause_is_no_longer_kept_cancel() {
+        let mut gate = Gate::new();
+        gate.cycle(&running_with_ends(&[]));
+        let mut reads = running_with_ends(&[capture_end(
+            "tun0",
+            CaptureEndCauseAPI::InterfaceGone,
+            false,
+            2,
+        )]);
+        reads.run.as_mut().expect("a run").unasked_ends = 3;
+        let cycle = gate.cycle(&reads);
+        assert_eq!(cycle.violations.capture_ended.untold, 2);
+        assert!(!cycle.violations.is_empty());
+        assert!(cycle
+            .violations
+            .cancel_reason()
+            .contains("2 more end(s) whose cause is no longer kept"));
+    }
+
+    /// A read that is not answered, and a capture layer that does not say,
+    /// are a refusal of the capture check, never "nothing ended", and the
+    /// next answer still tells the end.
+    #[test]
+    fn an_unknown_end_is_a_refusal_and_is_told_later() {
+        let mut not_known = run_with(&[]);
+        not_known.known = false;
+        not_known.unknown_reason = "the helper did not answer".to_string();
+        for (run, says) in [
+            (failed(), "could not be read (connection refused)"),
+            (Ok(not_known), "is not known: the helper did not answer"),
+        ] {
+            let mut gate = Gate::new();
+            gate.cycle(&running_with_ends(&[]));
+            let mut reads = running_with_ends(&[]);
+            reads.run = run;
+            let cycle = gate.cycle(&reads);
+            assert!(cycle.violations.is_empty());
+            assert_eq!(cycle.log.len(), 1, "{:?}", cycle.log);
+            assert!(cycle.log[0].contains(says), "{:?}", cycle.log);
+
+            let killed = capture_end("eth0", CaptureEndCauseAPI::Killed, false, 1);
+            let cycle = gate.cycle(&running_with_ends(&[killed]));
+            assert!(!cycle.violations.is_empty());
+        }
+    }
+
     /// A capture never seen running arms nothing: one that never started,
     /// or one the daemon stopped before the first cycle, cancels nothing and
     /// reads no intent. A daemon without its own capture
@@ -3532,6 +3908,7 @@ mod live_gate_tests {
             assert!(cycle.violations.is_empty());
             assert!(cycle.news.is_empty() && cycle.log.is_empty());
             assert_eq!(reads.made("capture_wanted"), 0);
+            assert_eq!(reads.made("capture_run"), 0);
         }
 
         let no_capture = LiveGateChecks {
@@ -3546,6 +3923,7 @@ mod live_gate_tests {
             assert!(cycle.violations.is_empty());
             assert_eq!(reads.made("is_capturing"), 0);
             assert_eq!(reads.made("capture_wanted"), 0);
+            assert_eq!(reads.made("capture_run"), 0);
         }
     }
 
@@ -3669,7 +4047,7 @@ mod live_gate_tests {
         // (`CaptureCheck::NotRestarted`).
         assert_eq!(
             CAPTURE_CHECK_START_LINE,
-            "Live gate: once the capture this daemon runs is seen running, a stop of it, or a start or restart of it that fails, cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not"
+            "Live gate: once the capture this daemon runs is seen running, a stop of it, a start or restart of it that fails, or an end of it on an interface that nobody asked for (also when it runs again) cancels the pipeline; a restart under way, one that worked and the daemon's own shutdown do not, and an interface that goes away is a warning unless it carried the default route or none is left captured"
         );
     }
 

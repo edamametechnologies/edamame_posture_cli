@@ -57,8 +57,9 @@ took 46 minutes in run 34902330391 (their `elapsed_s` sum). `--cve-args
 3. **Adjudication**: both engines are pinned to `--adjudication`
    (`set_*_adjudication_mode`). `advisory` (default, no Portal key) publishes
    the detector's own grades; `auto` and `llm` load the Portal key from
-   `../secrets/agentic.env` in the root step only, into the daemon's
-   environment (never argv, never printed).
+   `../secrets/agentic.env` in the root step only, into a file that only root
+   can read and that the daemon reads itself (`--llm-api-key-file`, deleted
+   with the daemon; never argv, an environment or the output).
 4. **Idle baseline**: `run_false_positive_baseline.sh --duration
    <--baseline-secs> --abort-on-first-finding 0`. Unlike CI, a dirty baseline
    does not stop the loop: this Mac is a workstation, and its findings are
@@ -93,8 +94,9 @@ took 46 minutes in run 34902330391 (their `elapsed_s` sum). `--cve-args
    incident(s); 18 attack envelope(s) staged`.
 
 Exit codes: 0 PASS, 1 FAIL (a CVE scenario failed, the baseline saw a
-finding, the FP lab alerted), 2 INCOMPLETE (a step left no result) or a
-refused start, 3 the restore reported a problem.
+finding, the FP lab alerted), 2 INCOMPLETE (a step left no result, or the FP
+lab run was itself INCOMPLETE: no finding, and an agent that delivered no case
+or that the daemon never saw) or a refused start, 3 the restore reported a problem.
 
 ## Output
 

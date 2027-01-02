@@ -84,8 +84,12 @@ def cli_rpc(
     retries: int = 4,
     retry_backoff: float = 2.0,
     plain: bool = False,
+    secret: bool = False,
 ) -> object:
     """Call an edamame_cli RPC method and return the parsed Python object.
+
+    `secret`: the arguments hold a key, so they go through stdin and never
+    onto a command line, which any process of the machine can read.
 
     `plain`: the method answers a text that is not JSON (`get_core_version`);
     it is returned as it is.
@@ -104,7 +108,7 @@ def cli_rpc(
     # Gate 2 windows-latest leg, 2026-09-09). The released CLI's interactive
     # mode reads `<method> <json>` lines from stdin with no such limit, so
     # anything above the threshold is routed through it on every platform.
-    use_stdin = bool(args) and len(args) > STDIN_ARGS_THRESHOLD
+    use_stdin = bool(args) and (secret or len(args) > STDIN_ARGS_THRESHOLD)
     if use_stdin:
         cmd = [cli, "interactive"]
         stdin_payload = f"{method} {args}\nexit\n"

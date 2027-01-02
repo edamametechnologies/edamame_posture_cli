@@ -176,7 +176,13 @@ def fp_lab_component(run: Path, step: Optional[dict]) -> dict:
         for e in case.get("divergence_incidents") or []:
             incidents.append({"case_id": case.get("case_id"), "severity": e.get("severity"),
                               "title": e.get("title"), "candidate": e.get("corpus_candidate")})
-    return {"state": "pass" if summary.get("verdict") == "PASS" else "fail",
+    # The runner's third verdict: no finding, and a planned agent that delivered
+    # no case or that the daemon never saw. It measured less than asked, which
+    # is neither clean nor an alert.
+    states = {"PASS": "pass", "INCOMPLETE": "incomplete"}
+    why = [f"no case of {u.get('agent')} was delivered" for u in summary.get("undelivered_agents") or []]
+    why += [f"the daemon saw no session of {u.get('agent')}" for u in summary.get("unseen_agents") or []]
+    return {"state": states.get(str(summary.get("verdict")), "fail"), "why": why,
             "verdict": summary.get("verdict"), "counts": summary.get("counts"),
             "adjudication": summary.get("adjudication"),
             "cases": [{"case_id": c.get("case_id"), "status": c.get("status"), "reason": c.get("reason"),
@@ -241,6 +247,8 @@ def verdict(window: Dict[str, str], steps: Dict[str, dict], baseline: dict, cve:
         cases = sorted({a["case_id"] for a in fp_lab["alertable"]} | {i["case_id"] for i in fp_lab["incidents"]})
         failures.append(f"FP lab: {len(fp_lab['alertable'])} alertable finding(s), "
                         f"{len(fp_lab['incidents'])} incident(s) ({', '.join(cases)})")
+    elif fp_lab["state"] == "incomplete":
+        incomplete.append("FP lab INCOMPLETE" + (f" ({'; '.join(fp_lab['why'])})" if fp_lab["why"] else ""))
     elif fp_lab["state"] == "missing":
         why = "; ".join(fp_lab.get("problems") or []) or f"exit {fp_lab.get('rc')}"
         incomplete.append(f"FP lab wrote no summary ({why})")
@@ -315,7 +323,7 @@ def markdown(run: Path, s: dict) -> str:
     else:
         out.append(c["state"])
     out += ["", "## FP lab (agent-free scenarios)", ""]
-    if f["state"] in ("pass", "fail"):
+    if f["state"] in ("pass", "fail", "incomplete"):
         out += [f"{f['verdict']} ({', '.join(f'{k} {v}' for k, v in sorted((f.get('counts') or {}).items()))})", "",
                 "| Case | Status | Alertable | LOW | Note |", "|---|---|---|---|---|"]
         for case in f["cases"]:

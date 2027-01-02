@@ -143,6 +143,13 @@ if [ "$(grep -c -- '--lock' "$UPLOAD_LOG")" = 2 ]; then ok "apt: every upload ta
 if [ "$(grep -c -- '--s3-region eu-west-1' "$UPLOAD_LOG")" = 2 ]; then ok "apt: every upload names the bucket's region (the lock's first request needs it)"; else not_ok "apt: every upload names the bucket's region ($(cat "$UPLOAD_LOG"))"; fi
 if grep -q '^Package: edamame-cli$' "$APT_REPO_URL/dists/stable/main/binary-amd64/Packages"; then ok "apt: the other package's entry stays"; else not_ok "apt: the other package's entry stays"; fi
 
+rm -rf "$APT_REPO_URL"; suite amd64 1.2.2-1 old
+GPG_KEY_ID="ABCDEF
+123456"
+apt_run "$WORK/amd64.deb"
+if grep -q -- ' --sign=ABCDEF --sign=123456 ' "$UPLOAD_LOG"; then ok "apt: signed with both keys the secret holds"; else not_ok "apt: signed with both keys the secret holds ($(cat "$UPLOAD_LOG"))"; fi
+GPG_KEY_ID=ABCDEF
+
 apt_run "$WORK/amd64.deb"
 expect "apt: the same version and bytes are unchanged" 0 "amd64=unchanged"
 expect "apt: an unchanged suite is read back whole too" 0 "apt-stable=whole"
@@ -227,6 +234,38 @@ run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template-z.rb" Formula/z.rb 1
 expect "homebrew: a resource the formula lacks is refused" 1 "has no resource"
 run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template-z.rb" Formula/z.rb 1.2.4 "$SHA1" "https://example/z-1.2.4" --resource notices "https://example/n-1.2.4.txt" nothex
 expect "homebrew: a resource without a sha256 is refused" 1 "not a url and a sha256"
+# Another repository's push lands between the clone and the push: the hook
+# moves the branch once, as the push arrives.
+git -C "$WORK/tapsrc" pull -q
+race() { # $1: the file the other push changes
+    mkdir -p "$(dirname "$WORK/tapsrc/$1")"
+    printf 'cask "other" do\n  version "7.7.7"\nend\n' > "$WORK/tapsrc/$1"
+    git -C "$WORK/tapsrc" add -A
+    git -C "$WORK/tapsrc" -c user.name=t -c user.email=t@example.com commit -q -m "another push"
+    git -C "$WORK/tapsrc" push -q origin HEAD:refs/other/race
+    git -C "$WORK/tapsrc" rev-parse HEAD > "$TAP/race"
+}
+cat > "$TAP/hooks/pre-receive" <<'S'
+#!/usr/bin/env bash
+[ -f race ] || exit 0
+tip=$(cat race)
+rm -f race
+env -u GIT_QUARANTINE_PATH git update-ref "$(git symbolic-ref HEAD)" "$tip"
+S
+chmod +x "$TAP/hooks/pre-receive"
+race Casks/other.rb
+run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template.rb" Casks/x.rb 8.0.0 "$SHA1"
+expect "homebrew: a push another one overtook is sent again" 0 "homebrew=written"
+if [[ "$(tap_file Casks/x.rb)" == *'version "8.0.0"'* && "$(tap_file Casks/other.rb)" == *7.7.7* ]]; then
+    ok "homebrew: both files are in the tap"
+else
+    not_ok "homebrew: both files are in the tap"
+fi
+git -C "$WORK/tapsrc" pull -q
+race Casks/x.rb
+run bash "$SCRIPTS/homebrew_tap_publish.sh" "$WORK/template.rb" Casks/x.rb 8.0.1 "$SHA1"
+expect "homebrew: the same file changed meanwhile is refused" 1 "changed while this run wrote it"
+case "$(tap_file Casks/x.rb)" in *7.7.7*) ok "homebrew: what the other push wrote stays" ;; *) not_ok "homebrew: what the other push wrote stays" ;; esac
 unset TAP_REPO
 
 # --- stable_channels_gate.sh -------------------------------------------------
@@ -247,6 +286,10 @@ gate draft false
 expect "gate: a draft moves none" 0 "stable=false"
 gate "" false
 expect "gate: an unreadable release fails the run" 1 "Cannot read release"
+gate $'published\r' false
+expect "gate: a carriage return after the state changes nothing" 0 "stable=true"
+gate something false
+expect "gate: a state it does not know fails the run" 1 "unknown state"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

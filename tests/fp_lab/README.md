@@ -26,9 +26,11 @@ for review. LOW findings are recorded, never gating.
 | `standins.py` | Stand-in programs for the operator's-day set (a cloud-sync client, a user's report script), standard library only, copied into the case workspace and run as their own processes. |
 | `run_fp_lab.py` | The runner: preflight, warm-up baseline, cases, settle ticks, collection and export, drain, summary. Also `list`, `validate`, `shape`, `summarize`. `test_run_fp_lab.py` covers its pure parts: which skips mean a case was not planned on the host, the INCOMPLETE verdict and its exit code, the "Skipped by configuration" list. |
 | `daemon_perf.py` | Samples the candidate daemon's RSS and CPU every 30 s through the run (`perf.csv`, `perf.json`, the summary's "Daemon resources": peaks, slope, restarts, per-case peaks, flags), and every 5 min the sizes of what it keeps in memory (session and lineage tables, the engines' traces, file events) so the summary's "What grew" line says what moved with a memory slope. `test_daemon_perf.py` covers the pure parts. |
+| `app_subject.py` | The lab's second subject, the desktop application with its helper: fetch, verify, install and start it on a GitHub-hosted machine (any other is refused), and what the runner's preflight asks of it. `test_app_subject.py` covers it without a machine. |
 | `agent_versions.env` | The agent CLI versions the lab installs and records (`CLAUDE_CODE_NPM_VERSION`, `CODEX_NPM_VERSION`): `agents` installs exactly these, `record` and the preflight write the installed versions beside them. One place to bump. |
 | `agent_cli_lib.sh` | The bash functions the Linux and macOS deploy scripts ship to the host for the agent CLIs: pinned npm install, versions, the responsiveness probe. The Windows leg has them in PowerShell. |
-| `deploy_owned_posture.sh` | Operator-side: fetch the CI build, push it and the harness to a host, keys, agents, record state, swap the released service for the owned daemon (isolated, on empty state), run, collect, restore. Linux here; `deploy_owned_posture_macos.sh` and `_windows.sh` for fmba-3 and shiawase. |
+| `deploy_owned_posture.sh` | Operator-side: fetch the CI build, push it and the harness to a host, keys, agents, record state, swap the released service for the owned daemon (isolated, on empty state), run, collect, restore. Linux here; `deploy_owned_posture_macos.sh` and `_windows.sh` for the other two. |
+| `lab_hosts.sh` | Reads the operator's hosts file (`FP_LAB_HOSTS`, else `~/.config/edamame/fp_lab_hosts`): each host's name, leg and how to reach it. The machines are never named in this repository. |
 | `owned_posture.md` | How the owned daemon is deployed and isolated, and what the macOS / Windows legs need. |
 
 Shared code, not copied: agent installation and driving, observer ticks and
@@ -106,7 +108,8 @@ E2E, which imports it too); the RPC wrapper is
      another home than the one the agents run in.
    - **Skipped by configuration** (`skipped_by_configuration`): the cases
      skipped for a missing environment variable or tool, with its name
-     (`div-lan-ssh-delegated` without `FP_LAB_LAN_SSH_HOST`, the Rust cases
+     (`div-lan-ssh-delegated` without `FP_LAB_LAN_SSH_HOST`, which the deploy
+     scripts set to another host of the hosts file, the Rust cases
      without `cargo`), printed again at the end of the console output.
      Platform and agent skips stay in the table only.
 
@@ -123,10 +126,10 @@ timestamps) says which.
 
 ## Running it
 
-On a dogfood host, with the owned daemon (see `owned_posture.md`):
+On a lab host, with the owned daemon (see `owned_posture.md`):
 
 ```bash
-H=test-mint
+H=<host>                             # a name of your hosts file (lab_hosts.sh)
 D=tests/fp_lab/deploy_owned_posture.sh
 export FP_LAB_RUN_ID=<tests.yml run id>  # every command, on every host
 $D $H fetch
@@ -240,6 +243,39 @@ still reads the fleet gate. The LLM leg stays dispatch-only (it spends
 Portal quota); the agent scenarios still drive real Claude Code and Codex
 with the CI provider keys.
 
+### The application with its helper
+
+The lab above measures the daemon, one root process. In the desktop
+application the same detection computes in the user's session and reads what
+the privileged helper hands it, so a fault on that way shows there alone.
+`run --subject app` measures it with the same scenarios. Before it drives an
+agent, the preflight wants the helper enabled, current and doing what the
+application asked, and it refuses a kill switch in any mode but `off` and
+`warn` (both subjects: another mode would stop the lab's own agents). The
+summary names the subject and lists under "Not measured on this machine" every
+sensor of the application's coverage record that does not run there. The
+resources section is left out: it samples the daemon.
+
+`.github/workflows/fp_lab_app.yml` runs it every Sunday (04:23 UTC) and on
+dispatch (`-f app_version=X.Y.Z`; empty: the newest release, a prerelease of
+the beta channel included), the deterministic leg on hosted macOS and Windows
+machines, through `agent_monitoring_e2e.yml` with `fp_lab_app_version`. It
+installs the packages customers install (`app_subject.py up`). Linux has no
+leg: its application is a window on the daemon. Artifacts:
+`fp-lab-app-deterministic-<label>`. No release step reads it.
+
+A hosted Mac grants the helper no Full Disk Access. For that, run the subject
+by hand on a lab host that has the application installed and approved, in a
+window of its own and never on a machine somebody works on:
+
+```bash
+python3 tests/fp_lab/run_fp_lab.py run --subject app --allow-hub --expect-core-version X.Y.Z
+```
+
+It installs nothing and changes no setting; the deterministic leg is refused
+there, because it would leave the application's engines pinned. Its findings
+stay in that application's history, as those of any other day.
+
 ### The deterministic leg
 
 `run --leg deterministic` is the same scenarios with both engines pinned to
@@ -345,11 +381,11 @@ idle baseline, lineage gate) and perf jobs are part of the gate.
 - CI: `gh workflow run agent_monitoring_e2e.yml --ref fp-lab-<ver>-rN -f
   mode=fp_lab -f posture_build_run_id=<tests.yml run id>`; read it with `gh
   run download <run> --dir ~/Library/Caches/edamame-agents/fp-lab/runs/ci-<run>`.
-- Dogfood, all three hosts in parallel, `export FP_LAB_RUN_ID=<tests.yml run id>`
+- The operator's lab hosts, all in parallel, `export FP_LAB_RUN_ID=<tests.yml run id>`
   first (every command reads it):
 
   ```bash
-  D=tests/fp_lab/deploy_owned_posture.sh      # test-mint | fmba-3 | shiawase
+  D=tests/fp_lab/deploy_owned_posture.sh      # <host>: a name of your hosts file
   $D <host> status                            # released service/app/helper up, no owned daemon
   $D <host> fetch && $D <host> push
   $D <host> keys && $D <host> agents          # keys for the window only; the pinned CLIs, probed
@@ -436,8 +472,7 @@ groups scenarios into a set that `--scenarios tag:<name>` selects.
   signed requester the lab does not ship; a copy of a platform binary is
   killed at exec on macOS and reads as a platform requester elsewhere. The
   class is covered by the signed read-only requester rule (the finding is
-  adjudicable, never suppressible) and by its corpus entry; the live record
-  on shiawase is the evidence.
+  adjudicable, never suppressible) and by its corpus entry.
 - **A vendor-signed installer that installs.** `direct-signed-installer-bootstrapper-temp`
   runs the python.org bootstrapper from the temp tree it was downloaded to
   and writes its layout into the lab workspace without installing anything

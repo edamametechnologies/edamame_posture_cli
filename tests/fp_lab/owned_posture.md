@@ -3,9 +3,10 @@
 The FP lab measures the detection code we are about to ship, so it runs
 against a posture daemon built from that code, on a real host, and gives the
 host back on its released service afterwards. `deploy_owned_posture.sh`
-does this on test-mint (Linux) and dispatches to
-`deploy_owned_posture_macos.sh` (fmba-3) and `deploy_owned_posture_windows.sh`
-(shiawase); this page is their design. The end-to-end sequence is in the
+does this on a Linux host and dispatches to `deploy_owned_posture_macos.sh`
+and `deploy_owned_posture_windows.sh` for the other two; this page is their
+design. Which machines those are, and how to reach them, is in a file on the
+operator's machine (`lab_hosts.sh` has its format), never here. The end-to-end sequence is in the
 README ("The release candidate, end to end").
 
 ## Which binary
@@ -17,15 +18,15 @@ Use the binary CI built from the commit under test: `tests.yml` uploads
 kept 7 days.
 
 ```bash
-FP_LAB_RUN_ID=<tests.yml run id> tests/fp_lab/deploy_owned_posture.sh test-mint fetch
+FP_LAB_RUN_ID=<tests.yml run id> tests/fp_lab/deploy_owned_posture.sh <host> fetch
 ```
 
 `fetch` prints the run's head SHA; check it is the commit you mean to test
 (posture's `Cargo.lock` pins the core / foundation / flodbadd commits).
 
-## Linux (test-mint): what `start` and `stop` do
+## Linux: what `start` and `stop` do
 
-test-mint runs the released posture as the systemd service
+The Linux host runs the released posture as the systemd service
 `edamame_posture` (as root, Hub-connected as the dogfood identity, Portal key
 from `/etc/edamame_posture.env`), plus the Linux GUI, which is a thin gRPC
 client of whichever daemon owns `127.0.0.1:40152`.
@@ -43,9 +44,13 @@ client of whichever daemon owns `127.0.0.1:40152`.
 3. starts the owned daemon as the transient unit `edamame-fplab`:
    `foreground-start -v --agentic-mode analyze --agentic-provider edamame
    --packet-capture`, no `--user/--domain/--pin` (never connects to the Hub),
-   `EnvironmentFile=/etc/edamame_posture.env` (the host's own Portal
-   configuration, read by systemd on the host; the script never touches the
-   value), and two `BindPaths`:
+   the host's own Portal configuration from `/etc/edamame_posture.env`, split
+   on the host by `split_portal_key.sh` (as root, the value is never printed):
+   the Portal key into `/var/lib/edamame-fplab/portal.key`, which only root can
+   read and which the daemon reads itself (`EDAMAME_LLM_API_KEY_FILE`, posture
+   2.4.3 and later; an earlier build is refused), so that the key is not in the
+   daemon's environment, and the rest into `posture.env` beside it as its
+   `EnvironmentFile`; and two `BindPaths`:
    - `/var/lib/edamame-fplab/state` over `/root/.edamame`: core keeps a root
      process's persisted JSON and its file-backed secret store there
      (`storage_home`, `secrets_location`), so the owned build starts from an
@@ -74,12 +79,11 @@ Checked on 2026-10-05: during the lab the released daemon's
 
 The lab user must be the host's console user: a root daemon's transcript
 observer reads the home of the single logged-in non-root user
-(`edamame_foundation::console_user`). On test-mint that is `azureuser`.
+(`edamame_foundation::console_user`).
 Installed user-level, nothing system-wide:
 
 - Claude Code and Codex at the versions `agent_versions.env` pins
-  (`agents`). With npm (test-mint has it, as recorded in the 2.3.2
-  windows), both go into `~/.npm-global`, first on the lab PATH. Without
+  (`agents`). With npm, both go into `~/.npm-global`, first on the lab PATH. Without
   npm: Claude Code through the official installer at that version
   (`~/.local/bin/claude`, native build), Codex from the npm registry's
   platform tarball of that version (integrity-checked) under
@@ -92,23 +96,20 @@ Installed user-level, nothing system-wide:
   fails unless both answer with their pins, the host is there, and each
   answers a one-turn probe within 90 s, launched as the cases launch it
   (README, "Running it").
-- uv (`~/.local/bin/uv`): test-mint has no `python3-venv`; the venv
+- uv (`~/.local/bin/uv`), on a host without `python3-venv`: the venv
   scenarios fall back to it.
-- Node.js on test-mint (recorded in the 2.3.2 windows): the npm scenarios
-  run there.
+- Node.js, for the npm scenarios.
 
-Provider keys: `keys` copies them from the operator's
-`~/Programming/secrets` to an owner-only file on the host for the window
-(approved by Frank, 2026-10-05; over SSH stdin, never printed), and `stop`
-deletes it. `run` loads them into the runner's environment; the runner
+Provider keys: `keys` copies them from the operator's machine
+(`FP_LAB_SECRETS`) to an owner-only file on the host for the window (over SSH
+stdin, never printed), and `stop` deletes it. `run` loads them into the runner's environment; the runner
 removes them from its own environment at start and hands each one only to
 the agent that needs it, for the length of its drive. Without them the agent
 scenarios report SKIP with the reason; the direct scenarios still run.
 
-## macOS (fmba-3): what the leg needs
+## macOS: what the leg needs
 
-- **The window stops the app and the helper, and `stop` brings both back**
-  (Frank, 2026-10-05). The standalone app hosts its own core on 40152 (core
+- **The window stops the app and the helper, and `stop` brings both back.** The standalone app hosts its own core on 40152 (core
   per frontend) and the helper runs its own capture and file monitoring;
   with either running, the host is observed twice and the lab cannot tell
   which build produced a finding. `start` quits the app, `launchctl
@@ -125,10 +126,9 @@ scenarios report SKIP with the reason; the direct scenarios still run.
   Security client only when the client's responsible process holds FDA, and
   posture takes process lineage, FIM writer attribution and task-port events
   from ES (`flodbadd/src/l7_es.rs`; without it: FSEvents and polling, and
-  "ES client creation failed" in the log). On fmba-3 the root SSH session's
-  responsible process, `/usr/libexec/sshd-keygen-wrapper`, holds FDA
-  (TCC.db, granted 2026-05-29), so a posture started from that session gets
-  ES without a GUI approval. `start` greps the daemon log for an ES failure.
+  "ES client creation failed" in the log). A posture started from the root
+  SSH session gets ES without a GUI approval when that session's responsible
+  process holds FDA on the lab Mac. `start` greps the daemon log for an ES failure.
 - **State isolation:** a root posture keeps its records under root's own
   home whatever `$HOME` says: the `edamame_posture` defaults domain,
   `/var/root/.edamame` (file secrets) and, for records that outgrew the
@@ -136,27 +136,25 @@ scenarios report SKIP with the reason; the direct scenarios still run.
   `start` saves all three once per window (`/var/root/fp-lab/original`) and
   clears them before every start; `stop` imports them back exactly and keeps
   the lab's copy (`lab-state-<time>`) for forensics.
-- **edamame_cli:** do NOT use the brew 2.0.4 CLI on fmba-3: through 2.0.4 a
-  CLI one-shot removes the app's Portal key and Hub PIN from
-  `~/.edamame/secrets` (fixed in core 0480c973, 2.0.5). `push` copies a 2.0.5
-  CLI (`FP_LAB_CLI`) to `~/fp-lab/bin/edamame_cli`, which the runner uses.
+- **edamame_cli:** 2.0.5 or later. `push` copies the operator's
+  (`FP_LAB_CLI`, else the one on PATH) to `~/fp-lab/bin/edamame_cli`, which
+  the runner uses, whatever CLI the host has.
 - **Observer home:** start posture with `sudo` from the console user's shell
   (macOS sudoers keeps `HOME`), so the observer reads that user's
   `~/.claude` / `~/.codex`.
 - **Start/stop:** `start` installs the candidate pkg and starts it
   disconnected with `--packet-capture --agentic-mode analyze
-  --agentic-provider edamame` and the Portal key from
-  `/var/root/fp-lab/portal.env`; it prints the ES status from the newest
-  posture log. `stop` removes the bundle, link and pkg receipt, restores
+  --agentic-provider edamame`, then hands it the Portal key from
+  `/var/root/fp-lab/portal.env` over the RPC (`agentic_set_edamame_api_key`,
+  through stdin), so the key is in no process's environment or arguments;
+  a daemon that does not take it ends `start`. It prints the ES status from
+  the newest posture log. `stop` removes the bundle, link and pkg receipt, restores
   root's state, re-enables the helper and relaunches the app.
 
-- **Reaching fmba-3:** it moves between networks; resolve the address with
-  `edamame_app/.claude/skills/dogfood-status/scripts/fmba_host.sh` and pass
-  it as `FP_LAB_MAC_HOST=<addr>` (rule `self-hosted-runners.mdc` "Reaching
-  fmba-3"). If it leaves the network mid-window, the run is not a gate leg:
+- **A laptop moves between networks:** `FP_LAB_MAC_HOST=<address>` gives the
+  address for one window, over the hosts file. If it leaves the network mid-window, the run is not a gate leg:
   run `stop` as soon as it answers again.
-- **A fresh install can take minutes** (fmba-3, 2026-10-16: 3 min and 35
-  min). Both the pkg `installer` and the daemon's Endpoint Security client
+- **A fresh install can take minutes** (2026-10-16: 3 min and 35 min). Both the pkg `installer` and the daemon's Endpoint Security client
   wait on macOS after a new binary is installed; the installer looked hung
   twice. If the receipt is written (`pkgutil --pkg-info
   com.edamametechnologies.edamame-posture`) and `installer` still runs, the
@@ -165,26 +163,23 @@ scenarios report SKIP with the reason; the direct scenarios still run.
   Security, restarting the file monitor only if it started before the client
   (posture a341c3a, d3ff67d). A window that ran without it grades file
   events with no writer (FP-MAC-37): not a valid leg.
-- **Never `lsof` on fmba-3:** a stale Time Machine SMB mount makes it hang
-  uninterruptibly (five stuck after one window). The scripts check ports with
+- **Never `lsof` on the Mac:** a network mount that no longer answers makes it
+  hang uninterruptibly. The scripts check ports with
   `netstat` (posture e30ef79).
 
-## macOS on kralizec-3 (when fmba-3 is away)
+## macOS on the operator's own Mac (when the lab Mac is away)
 
 The operator's workstation can carry the macOS leg, with the operator's
 consent: the window quits the `flutter run` debug app and the hand-started
 helper.
-- Driver: `/Volumes/Kari/flyonnet/Temporaire/edamame-agents/fp_lab_window_kralizec_<version>.sh`
-  (`FP_LAB_MAC_HOST=localhost`); its stop runs a copy of
+- `FP_LAB_MAC_HOST=localhost`. When the app is a debug build, `stop` runs a copy of
   `deploy_owned_posture_macos.sh` regenerated from the current script with
   one change, the relaunch of the debug bundle
   (`edamame_app/build/macos/Build/Products/Debug/EDAMAME Security.app`)
   instead of `open -a`: `/Applications` holds an old app that must never be
   opened against the 2.0 state. Regenerate that copy before every window.
-- Pause both cargo-hygiene LaunchAgents (`launchctl bootout gui/$UID
-  ~/Library/LaunchAgents/tech.edamame.cargo-hygiene{,-lowwater}.plist`)
-  for the whole window and `bootstrap` them after: with the debug app down
-  the hourly job runs `make clean` and deletes the debug build.
+- Pause any job that cleans build folders for the whole window: with the
+  debug app down it deletes the debug build.
 - Do not run other lab windows from this Mac at the same time: their SSH
   traffic and keys are observed as ambient activity.
 - Ambient findings are expected (the operator's own agent sessions, desktop
@@ -193,17 +188,18 @@ helper.
   finding on a process the lab does not drive, is ambient; a lab-session or
   lab-process finding is a blocker.
 
-## Windows (shiawase): what the leg needs
+## Windows: what the leg needs
 
-- **The app owns the RPC port and needs a logged-in session** (Parallels
-  Client RDP, see the dogfood skill's status reference). `start` records the app and the
+- **The app owns the RPC port and needs a logged-in session** (the console, or
+  a Remote Desktop one). `start` records the app and the
   helper (state, start mode, recovery action, resources), stops the app,
   turns the helper's recovery action off, disables and stops it (posture is
   standalone: Npcap and ETW in process), and checks 40151/40152 are free.
   `stop` ends the daemon's whole process tree (the `powershell.exe` children
   of its checks inherit its handle on `posture.log`, and a surviving one
-  blocks the next `start`), checks the log is free, restores the start mode
-  and recovery action, starts the helper and relaunches the app in the
+  blocks the next `start`), checks the log is free, keeps the pushed exe (a
+  second window needs no other `push`; `start` checks its hash), restores the
+  start mode and recovery action, starts the helper and relaunches the app in the
   user's session. Posture and the runner run as scheduled tasks in that
   session (OpenSSH kills its own session's processes when the connection
   ends).
@@ -217,10 +213,15 @@ helper.
   transcript roots resolve from the user profile, not `APPDATA`. `start`
   points `APPDATA` / `LOCALAPPDATA` at `fp-lab\state\AppData`, moved aside
   once per window so the candidate starts empty.
+- **Portal key:** `keys` writes it to `fp-lab\secrets\portal.key`, owned by
+  the Administrators and for them and SYSTEM only, and the launcher names the
+  file (`EDAMAME_LLM_API_KEY_FILE`, posture 2.4.3 and later; `start` refuses
+  an earlier build): the key is not in the daemon's environment. `stop`
+  deletes it.
 - **Binary:** `posture-binary-windows-x64` is the Authenticode-signed exe;
   verify the signature before running it (Get-AuthenticodeSignature).
 - **Remote shell:** cmd over SSH; use PowerShell `-EncodedCommand` for
-  anything with quotes (AMSI and quoting notes in the dogfood skill's status reference).
+  anything with quotes.
 - **Agents:** `agents` installs Claude Code and Codex user-level through
   `npm.cmd` (npm.ps1 is blocked by the execution policy) at the versions
   `agent_versions.env` pins, into `%APPDATA%\npm`, which the lab puts first

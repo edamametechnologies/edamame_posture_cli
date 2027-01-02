@@ -10,8 +10,6 @@ name: Build and publish the EDAMAME Attack Simulator
 # the product it demonstrates); the triggers it bundles and the signing
 # credentials live here, so the build runs here: every leg checks out
 # edamame_security at `simulator_ref` into ./simulator beside this repository.
-# The Attack Simulator replaces the Trigger Panel (tools/trigger_panel, retired
-# in 2.0.8); `retire_trigger_panel` removes the panel's published files.
 #
 # Like every other workflow, each job starts with `Setup EDAMAME Posture`
 # (attack pattern detection on the job; Hub registration so the org IP allow
@@ -38,8 +36,7 @@ name: Build and publish the EDAMAME Attack Simulator
 # This workflow NEVER creates or moves a tag or release, never dispatches a
 # release_*.yml. It only ADDS assets that are missing from the target release;
 # an asset already present is left untouched (published assets are immutable --
-# their checksum is fixed). The only deletions are the retired Trigger Panel's
-# files, and only when `retire_trigger_panel` is set.
+# their checksum is fixed). It deletes nothing.
 
 on:
   workflow_dispatch:
@@ -54,10 +51,6 @@ on:
         default: ''
       dry_run:
         description: 'Build + sign + test only; do not publish anything.'
-        type: boolean
-        default: false
-      retire_trigger_panel:
-        description: 'After publishing, delete the retired Trigger Panel bundles from this repository''s releases and from s3://edamame/trigger-panel/.'
         type: boolean
         default: false
   push:
@@ -550,7 +543,10 @@ jobs:
         uses: edamametechnologies/edamame_posture_action@v1
         with:
           dump_sessions_log: true
-          promote_exceptions: ${{ vars.EDAMAME_AUTO_WHITELIST_PROMOTE_EXCEPTIONS }}
+          # Always promoted, whatever the repository variable says: this pool
+          # settled, so it would enforce, and about half of the runs before
+          # that was decided had reached an endpoint outside it.
+          promote_exceptions: true
           dump_vulnerability_findings: true
           exit_on_vulnerability_findings: true
 
@@ -565,11 +561,10 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # contents: write is for the Trigger Panel retirement (this repository's own
-    # release assets); the simulator's release is in edamame_security and is
-    # written with a token that can reach it.
+    # Read only: the simulator's release is in edamame_security and is written
+    # with a token that can reach it.
     permissions:
-      contents: write
+      contents: read
     steps:
       # Every job runs the EDAMAME Posture action first, like the other
       # workflows (self-hosted-runners / workspace rules): it watches the job
@@ -820,38 +815,6 @@ jobs:
             echo "$VERSION" > LATEST
             aws s3 cp LATEST "$BUCKET_PATH/LATEST" --acl public-read
           fi
-
-      # One-time retirement of the Trigger Panel this simulator replaces: its
-      # bundles on this repository's releases and its S3 prefix. Runs only
-      # when asked, and only after the simulator was published above, so
-      # there is never a window with neither tool downloadable. Deletes by
-      # exact asset-name pattern; a failed lookup stops it (release_lookup.sh).
-      - name: Retire the Trigger Panel downloads
-        if: ${{ inputs.retire_trigger_panel }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-        run: |
-          set -euo pipefail
-          REMOVED=0
-          TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[].tag_name')"
-          for T in $TAGS; do
-            ASSETS="$(bash .github/scripts/release_lookup.sh assets "${GITHUB_REPOSITORY}" "$T")"
-            while IFS= read -r NAME; do
-              case "$NAME" in
-                edamame-trigger-panel-*|trigger-panel-SHA256SUMS-*)
-                  gh release delete-asset "$T" "$NAME" --repo "${GITHUB_REPOSITORY}" --yes
-                  echo "removed $T/$NAME"
-                  REMOVED=$((REMOVED + 1)) ;;
-              esac
-            done <<< "$ASSETS"
-          done
-          echo "Removed $REMOVED Trigger Panel asset(s) from ${GITHUB_REPOSITORY} releases."
-          aws s3 rm "s3://edamame/trigger-panel/" --recursive
-          echo "Removed s3://edamame/trigger-panel/."
 
       - name: Check job status before posture dump
         id: job_status_check

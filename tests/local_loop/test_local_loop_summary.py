@@ -192,6 +192,22 @@ class TestVerdicts(SummaryTest):
         self.assertIn("FP lab wrote no summary (file monitor is not running)", data["incomplete"])
         self.assertIn("missing: file monitor is not running", md)
 
+    def test_a_lab_run_that_is_incomplete_is_no_failure(self):
+        run = self.clean_run()
+        run.fp_lab([{"case_id": "claude-build", "status": "SKIP", "alertable": [], "low": []}],
+                   verdict="INCOMPLETE")
+        path = run.dir / "fp_lab" / "summary.json"
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        summary["undelivered_agents"] = [{"agent": "claude_code"}]
+        summary["unseen_agents"] = [{"agent": "codex"}]
+        path.write_text(json.dumps(summary), encoding="utf-8")
+        rc, data, md, printed = self.run_summary(run)
+        self.assertEqual((rc, data["verdict"], data["failures"]), (2, "INCOMPLETE", []))
+        self.assertIn("FP lab INCOMPLETE (no case of claude_code was delivered; "
+                      "the daemon saw no session of codex)", data["incomplete"])
+        self.assertIn("fp-lab incomplete", printed.splitlines()[0])
+        self.assertIn("| `claude-build` | SKIP |", md)
+
     def test_interrupted_cve_suite(self):
         run = self.clean_run()
         (run.dir / "cve" / "results.json").unlink()

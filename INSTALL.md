@@ -76,6 +76,21 @@ curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamamete
 
 Any other mode is refused before anything is installed. Both are off by default. When the installer is to start the daemon itself and the installed `edamame_posture` is older than 2.4.1, which does not have the options, it starts nothing and says so; with `quarantine` and a version older than 2.4.2 it configures nothing either. See the README, [Agent Kill Switch](README.md#5-agent-kill-switch).
 
+#### AI Details Shared with the Hub (EDAMAME Posture 2.4.3 and later)
+| Flag | Description |
+|------|-------------|
+| `--export-ai-details <categories>` | Which details of the AI checks a connected daemon shares with EDAMAME Hub: a comma-separated list of `agents`, `mcp`, `programs`, `folders`, `secrets`, `findings`. Passed to the daemon on start and written to `export_ai_details`. Not given: the current setting is left as it is (nothing is shared on a new install). `none` removes the setting. |
+
+A name that is no category is refused before anything is installed. When the installer is to start the daemon itself and the installed `edamame_posture` is older than 2.4.3, it starts nothing and says so. See the README, [What is Shared with the Hub about AI Agents](README.md#what-is-shared-with-the-hub-about-ai-agents).
+
+#### Usage Statistics and Crash Reports (EDAMAME Posture 2.4.3 and later)
+| Flag | Description |
+|------|-------------|
+| `--no-usage-statistics` | Send EDAMAME no usage statistics. Passed to the daemon on start and written to `usage_statistics`. The same as `--usage-statistics off`; `--usage-statistics on` sets it back. |
+| `--no-crash-reports` | Send EDAMAME no crash report. Passed to the daemon on start and written to `crash_reports`. The same as `--crash-reports off`; `--crash-reports on` sets it back. |
+
+Not given: the service keeps its current setting, so an upgrade turns nothing back on (both are sent on a new install). Where the installer starts the daemon without a service (macOS, Windows, binary installs), nothing is stored: give the options each time. What is off is off for the `edamame_posture` commands the installer runs itself too, and `EDAMAME_USAGE_STATISTICS=off` and `EDAMAME_CRASH_REPORTS=off` in its environment do the same. Another value is refused before anything is installed. When the installer is to start the daemon itself and the installed `edamame_posture` is older than 2.4.3, it starts nothing and says so. See the README, [Usage Statistics and Crash Reports](README.md#usage-statistics-and-crash-reports).
+
 #### Installation Control
 | Flag | Description |
 |------|-------------|
@@ -283,7 +298,7 @@ This early check ensures:
    - Services are enabled and started automatically (systemd/OpenRC).
 
 3. **Fallbacks**  
-   - For unsupported distros or if package installation fails/`--force-binary`, download the correct release binary (GNU vs MUSL decided by GLIBC detection) and drop it into `--install-dir`.
+   - For unsupported distros or if package installation fails/`--force-binary`, download the correct release binary (GNU vs MUSL: see [Binary Fallback Details](#binary-fallback-details)) and drop it into `--install-dir`.
 
 4. **Service configuration**
    - Creates/updates `/etc/edamame_posture.conf` with all provided parameters
@@ -322,6 +337,7 @@ macOS runs EDAMAME Posture only from its PKG: the binary carries the Endpoint Se
 ### Binary Fallback Details
 - The installer inspects architecture and GLIBC (`getconf GNU_LIBC_VERSION`) to select the correct artifact:
   - `x86_64-unknown-linux-gnu` (default) vs `x86_64-unknown-linux-musl` when GLIBC < 2.29 or running on Alpine.
+  - The GNU program needs `libpcap.so.0.8`, the name Debian gives the library. On a distribution the installer does not install it on (Fedora, RHEL, openSUSE, Arch), and where it is not there already, the static `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` program is installed.
   - `aarch64`, `armv7`, and `i686` variants are also supported.
 - Debug builds pull versioned assets (`edamame_posture-<version>-<triple>-debug`) of the latest release too.
 
@@ -386,6 +402,17 @@ Package installs create `/etc/edamame_posture.conf` which supports all daemon pa
 
 An empty or absent key passes nothing: the daemon keeps the setting it has stored (off on a new install). Any other value is refused when the service starts, with the modes the key takes. `install.sh` writes the two keys to the file once a mode is set, and a re-run without the options keeps them as they are; until then it writes neither, and the file is what it wrote before 2.4.1. See the README, [Agent Kill Switch](README.md#5-agent-kill-switch).
 
+**AI details shared with the Hub (2.4.3):**
+- `export_ai_details`: a comma-separated list of "agents", "mcp", "programs", "folders", "secrets", "findings" → pass `--export-ai-details`
+
+An empty or absent key passes nothing. A name that is no category is refused when the service starts. `install.sh` writes the key once the option is given, and a re-run without it keeps it as it is.
+
+**Usage statistics and crash reports (2.4.3):**
+- `usage_statistics`: "on" or "off" → "off" passes `--no-usage-statistics`
+- `crash_reports`: "on" or "off" → "off" passes `--no-crash-reports`
+
+An empty or absent key, or "on", passes nothing: both are sent unless they were turned off elsewhere. Any other value is refused when the service starts. `install.sh` writes the two keys once one of the options is given, and a re-run without them keeps them as they are. In a file written by an earlier version, add the two lines yourself and restart the service.
+
 All parameters passed to `install.sh` via flags are written to this file, and the daemon script reads them to construct the appropriate `edamame_posture` command.
 
 #### Service Management
@@ -439,7 +466,12 @@ on failure, reading the same configuration format as `/etc/edamame_posture.conf`
 | Linux (raw binary, systemd) | `sudo edamame_posture install-service` | `/etc/systemd/system/edamame_posture.service` | `/etc/edamame_posture.conf` |
 
 - A missing configuration is created from the packaged template (disconnected,
-  AI assistant disabled). Edit it, then restart the service
+  AI assistant disabled). Disconnected here means that the service reports to no
+  Hub: it still downloads the published detection models and lists, and sends
+  usage statistics and crash reports, unless `usage_statistics` and
+  `crash_reports` are "off". `edamame_posture
+  background-start-disconnected` is the daemon that does none of it. Edit the
+  configuration, then restart the service
   (`sudo launchctl kickstart -k system/com.edamametechnologies.edamame-posture`,
   `Restart-Service edamame_posture`, `sudo systemctl restart edamame_posture`).
 - The service runs `edamame_posture service-run --conf <path>`: the PIN and
@@ -450,7 +482,11 @@ on failure, reading the same configuration format as `/etc/edamame_posture.conf`
   `llm_base_url` (API base URL, or the Ollama URL), `bedrock_api_key` with
   `llm_region` (Amazon Bedrock), and `mistral_api_key` (Mistral AI). On macOS/Linux the service refuses a configuration that is not
   owned by root or is writable by other users, and refuses to register a binary
-  that a non-root user could replace.
+  that a non-root user could replace. On Windows it refuses a configuration, and
+  `install-service` a folder in `%ProgramData%\EDAMAME`, that SYSTEM or the
+  Administrators do not own or that is a link; the message gives the path and
+  the `icacls` commands that repair it, and a service that already runs is left
+  running.
 - `--conf <path>` selects another configuration, `--no-start` registers without
   starting. `uninstall-service [--purge]` removes the service (and the
   configuration with `--purge`).
@@ -459,6 +495,11 @@ on failure, reading the same configuration format as `/etc/edamame_posture.conf`
   `install-service` refuses to replace it.
 - Stop any daemon started with `edamame_posture start` before installing the
   service: both would serve the same local RPC endpoint.
+- The service answers the administrators of the computer only: on macOS and
+  Linux run its commands with `sudo`, or as a member of the `admin` (macOS),
+  `sudo` or `wheel` group; on Windows from a window opened with "Run as
+  administrator". Another account can read the version and the score (README,
+  "Who May Command the Daemon").
 - Service start errors (bad configuration) are logged to
   `edamame_posture_service.log` in the service's working directory
   (`/Library/Application Support/EDAMAME/EDAMAME-Posture`,
@@ -582,6 +623,9 @@ cancel_on_violation → --cancel-on-violation
 include_local_traffic → --include-local-traffic
 agent_kill_switch_policy → --agent-kill-switch-policy (only when set)
 agent_kill_switch_attacks → --agent-kill-switch-attacks (only when set)
+export_ai_details → --export-ai-details (only when set)
+usage_statistics → --usage-statistics (only when set)
+crash_reports → --crash-reports (only when set)
 ```
 
 **Workflow:**

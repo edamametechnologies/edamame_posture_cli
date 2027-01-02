@@ -37,10 +37,12 @@ on:
       - 'linux/**'
       - 'tests/installer/**'
       - 'tests/release/**'
+      - 'debian/**'
       - 'chocolatey/**'
       - '.github/scripts/**'
       - '.github/workflows/install_compat.yml'
       - '.github/workflows/publish_channels.yml'
+      - '.github/workflows/release_apks.yml'
       - '.github/workflows/release_debs.yml'
       - '.github/workflows/attack_simulator.yml'
       - 'ci/rehearsal_common.sh'
@@ -52,10 +54,12 @@ on:
       - 'linux/**'
       - 'tests/installer/**'
       - 'tests/release/**'
+      - 'debian/**'
       - 'chocolatey/**'
       - '.github/scripts/**'
       - '.github/workflows/install_compat.yml'
       - '.github/workflows/publish_channels.yml'
+      - '.github/workflows/release_apks.yml'
       - '.github/workflows/release_debs.yml'
       - '.github/workflows/attack_simulator.yml'
       - 'ci/rehearsal_common.sh'
@@ -101,7 +105,7 @@ jobs:
             shells="bash dash"
           fi
           for shell in $shells; do
-            for suite in install_conf_test.sh install_repo_test.sh install_callsite_test.sh install_repo_faults_test.sh install_repo_apt_check_test.sh install_repo_signature_test.sh; do
+            for suite in install_conf_test.sh install_repo_test.sh install_callsite_test.sh install_repo_faults_test.sh install_repo_apt_check_test.sh install_repo_signature_test.sh install_truncated_test.sh repository_keys_file_test.sh; do
               echo "::group::$suite ($shell)"
               "$shell" "tests/installer/$suite"
               echo "::endgroup::"

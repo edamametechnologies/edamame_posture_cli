@@ -59,6 +59,9 @@ reset_run() {
     CONFIG_FAIL_ON_WHITELIST="false"; CONFIG_FAIL_ON_BLACKLIST="false"; CONFIG_FAIL_ON_FINDINGS="false"
     CONFIG_CANCEL_ON_VIOLATION="false"; CONFIG_INCLUDE_LOCAL_TRAFFIC="false"
     CONFIG_AGENT_KILL_SWITCH_POLICY=""; CONFIG_AGENT_KILL_SWITCH_ATTACKS=""
+    CONFIG_EXPORT_AI_DETAILS=""
+    CONFIG_NAME_LOOKUP=""
+    CONFIG_USAGE_STATISTICS=""; CONFIG_CRASH_REPORTS=""
 }
 
 # One configure pass: merge over $1, write it back 0600.
@@ -788,12 +791,312 @@ PATH="$WORK/prerm_bin:$PATH" sh "$WORK/prerm" remove
 assert_eq "quarantine: prerm remove goes on when the release fails" "$?" "0"
 assert_eq "quarantine: prerm remove releases every quarantine" "$(cat "$WORK/prerm.calls")" "agent-quarantine-release-all"
 
+# A purge removes what the service kept in root's home; the installer's own
+# purge of a package that did not install does not, and neither does a removal.
+POSTRM="$(dirname "$INSTALL_SH")/debian/postrm"
+mkdir -p "$WORK/postrm_bin" "$WORK/roothome"
+printf '#!/bin/sh\necho "root:x:0:0:root:%s:/bin/sh"\n' "$WORK/roothome" > "$WORK/postrm_bin/getent"
+chmod +x "$WORK/postrm_bin/getent"
+sed "s#/etc/edamame_posture.conf#$WORK/postrm.conf#g; s#/var/lib/edamame_posture#$WORK/postrm.lib#g" "$POSTRM" > "$WORK/postrm"
+postrm_state() {
+    mkdir -p "$WORK/roothome/.edamame/secrets" "$WORK/roothome/.edamame/agent-quarantine" "$WORK/postrm.lib"
+    : > "$WORK/roothome/.edamame/secrets/llm"
+    : > "$WORK/roothome/.edamame/core.json"
+    : > "$WORK/postrm.conf"
+}
+for action in remove upgrade abort-install; do
+    postrm_state
+    PATH="$WORK/postrm_bin:$PATH" sh "$WORK/postrm" "$action"
+    assert_eq "purge: postrm $action keeps the state and the conf" \
+        "$(ls "$WORK/roothome/.edamame/secrets/llm" "$WORK/postrm.conf" "$WORK/postrm.lib" >/dev/null 2>&1; echo $?)" "0"
+done
+EDAMAME_PURGE_KEEPS_STATE=yes PATH="$WORK/postrm_bin:$PATH" sh "$WORK/postrm" purge
+assert_eq "purge: the installer's own purge keeps the state" \
+    "$(ls "$WORK/roothome/.edamame/secrets/llm" >/dev/null 2>&1; echo $?)" "0"
+if [ -e "$WORK/postrm.conf" ]; then not_ok "purge: the conf goes"; else ok "purge: the conf goes"; fi
+assert_eq "purge: the installer tells both of its purges to keep the state" \
+    "$(grep -A1 -E '^    \$SUDO env EDAMAME_PURGE_KEEPS_STATE=yes \\$' "$INSTALL_SH" | grep -cE -- '--purge')" "2"
+assert_eq "purge: the installer has no other purge" "$(grep -vE '^[[:space:]]*#' "$INSTALL_SH" | grep -cE -- '--purge')" "2"
+PATH="$WORK/postrm_bin:$PATH" sh "$WORK/postrm" purge
+assert_eq "purge: the credentials, the settings and the working folder go" \
+    "$(ls -d "$WORK/roothome/.edamame" "$WORK/postrm.lib" 2>/dev/null)" ""
+postrm_state
+: > "$WORK/roothome/.edamame/agent-quarantine/ledger.json"
+PATH="$WORK/postrm_bin:$PATH" sh "$WORK/postrm" purge > "$WORK/postrm.out"
+assert_eq "purge: the record of a program still locked stays, alone" "$(ls -A "$WORK/roothome/.edamame")" "agent-quarantine"
+assert_eq "purge: it is said" "$(grep -c 'still locked' "$WORK/postrm.out")" "1"
+rm -rf "$WORK/roothome/.edamame"
+mkdir -p "$WORK/elsewhere"
+: > "$WORK/elsewhere/kept"
+ln -s "$WORK/elsewhere" "$WORK/roothome/.edamame"
+PATH="$WORK/postrm_bin:$PATH" sh "$WORK/postrm" purge
+assert_eq "purge: a link in its place is not followed" "$(ls "$WORK/elsewhere")" "kept"
+rm -f "$WORK/roothome/.edamame"
+PATH="$WORK/postrm_bin:$PATH" sh "$WORK/postrm" purge
+assert_eq "purge: nothing to remove is no failure" "$?" "0"
+
 # The flags reach a command line only in the direct start, and that start
 # checks the binary first.
 KS_DIRECT="$(grep -cE 'set -- "\$@" --agent-kill-switch-(policy|attacks) "\$CONFIG_AGENT_KILL_SWITCH_' "$INSTALL_SH")"
 assert_eq "kill switch: the installer passes each flag to the daemon it starts" "$KS_DIRECT" "2"
 KS_GUARD="$(grep -cE '^[[:space:]]+if ! binary_has_agent_kill_switch "\$RESOLVED_BINARY_PATH"; then' "$INSTALL_SH")"
 assert_eq "kill switch: the direct start checks the binary first" "$KS_GUARD" "1"
+
+# --- 10b. the AI details shared with the Hub ------------------------------
+for list in none agents folders agents,mcp,programs,folders,secrets,findings; do
+    if ai_details_valid "$list"; then ok "ai details: [$list] is taken"; else not_ok "ai details: [$list] is taken"; fi
+done
+for list in "" all agents,folder "agents,," ",agents" none,agents 'agents;id' '*'; do
+    if ai_details_valid "$list"; then not_ok "ai details: [$list] is refused"; else ok "ai details: [$list] is refused"; fi
+done
+
+AI_CONF="$WORK/ai_details.conf"
+cp "$PACKAGED_CONF" "$AI_CONF"
+case "$(ks_args "$AI_CONF")" in
+    *export-ai-details*) not_ok "ai details: the packaged conf passes no flag: $(ks_args "$AI_CONF")" ;;
+    ARGS:*) ok "ai details: the packaged conf passes no flag" ;;
+    *) not_ok "ai details: the wrapper starts the binary with the packaged conf: $(ks_wrapper "$AI_CONF")" ;;
+esac
+reset_run
+run_configure "$AI_CONF"
+assert_eq "ai details: a run without the option writes no key" "$(grep -c '^export_ai_details:' "$AI_CONF")" "0"
+assert_eq "ai details: a run without the option changes nothing" "$SVC_AGENTIC_CHANGED" "false"
+CONFIG_EXPORT_AI_DETAILS="agents,folders"
+if service_conf_requested; then ok "ai details: the option counts as configuration"; else not_ok "ai details: the option counts as configuration"; fi
+run_configure "$AI_CONF"
+assert_eq "ai details: the list is written" "$(conf_yaml_value "$AI_CONF" export_ai_details)" "agents,folders"
+assert_eq "ai details: a new list restarts the service" "$SVC_AGENTIC_CHANGED" "true"
+case "$(ks_args "$AI_CONF")" in
+    *"--export-ai-details agents,folders"*) ok "ai details: the service passes the list" ;;
+    *) not_ok "ai details: the service passes the list: $(ks_wrapper "$AI_CONF")" ;;
+esac
+reset_run
+run_configure "$AI_CONF"
+assert_eq "ai details: a run without the option keeps the list" "$(conf_yaml_value "$AI_CONF" export_ai_details)" "agents,folders"
+assert_eq "ai details: a run without the option leaves the conf untouched" "$CONF_CHANGED" "false"
+CONFIG_EXPORT_AI_DETAILS="none"
+run_configure "$AI_CONF"
+assert_eq "ai details: none removes the key" "$(grep -c '^export_ai_details:' "$AI_CONF")" "0"
+assert_eq "ai details: none is a change" "$SVC_AGENTIC_CHANGED" "true"
+run_configure "$AI_CONF"
+assert_eq "ai details: none again changes nothing" "$SVC_AGENTIC_CHANGED" "false"
+
+printf '%s\n' 'export_ai_details: " Agents, MCP "  # ours' > "$AI_CONF"
+case "$(ks_args "$AI_CONF")" in
+    *"--export-ai-details agents,mcp") ok "ai details: a hand-written list is read without its case and blanks" ;;
+    *) not_ok "ai details: a hand-written list is read without its case and blanks: $(ks_wrapper "$AI_CONF")" ;;
+esac
+for wrong in folder "agents,all" "agents folders"; do
+    printf 'export_ai_details: "%s"\n' "$wrong" > "$AI_CONF"
+    AI_OUT="$(ks_wrapper "$AI_CONF")"
+    case "$AI_OUT" in
+        *ARGS:*) not_ok "ai details: [$wrong] is refused before the binary runs: $AI_OUT" ;;
+        *"is not one of agents, mcp, programs, folders, secrets, findings"*) ok "ai details: [$wrong] is refused before the binary runs" ;;
+        *) not_ok "ai details: [$wrong] is refused with the names it takes: $AI_OUT" ;;
+    esac
+done
+
+if binary_has_ai_details "$WORK/posture_kill_switch"; then
+    not_ok "ai details: a binary without the flag is told apart"
+else
+    ok "ai details: a binary without the flag is told apart"
+fi
+cat > "$WORK/posture_ai_details" <<'STUB'
+#!/bin/sh
+printf '%s\n' "Usage: edamame_posture background-start-disconnected [OPTIONS]" "      --export-ai-details <CATEGORIES>"
+STUB
+chmod +x "$WORK/posture_ai_details"
+if binary_has_ai_details "$WORK/posture_ai_details"; then
+    ok "ai details: a binary with the flag is recognized"
+else
+    not_ok "ai details: a binary with the flag is recognized"
+fi
+assert_eq "ai details: the installer passes the list to the daemon it starts" "$(grep -cE 'set -- "\$@" --export-ai-details "\$CONFIG_EXPORT_AI_DETAILS"' "$INSTALL_SH")" "1"
+assert_eq "ai details: the direct start checks the binary first" "$(grep -cE '^[[:space:]]+if ! binary_has_ai_details "\$RESOLVED_BINARY_PATH"; then' "$INSTALL_SH")" "1"
+
+# --- 10c. who names the network addresses ---------------------------------
+for who in public system none; do
+    if name_lookup_valid "$who"; then ok "name lookup: [$who] is taken"; else not_ok "name lookup: [$who] is taken"; fi
+done
+for who in "" off quad9 "public,system" 'none;id' '*'; do
+    if name_lookup_valid "$who"; then not_ok "name lookup: [$who] is refused"; else ok "name lookup: [$who] is refused"; fi
+done
+
+NL_CONF="$WORK/name_lookup.conf"
+cp "$PACKAGED_CONF" "$NL_CONF"
+case "$(ks_args "$NL_CONF")" in
+    *name-lookup*) not_ok "name lookup: the packaged conf passes no flag: $(ks_args "$NL_CONF")" ;;
+    ARGS:*) ok "name lookup: the packaged conf passes no flag" ;;
+    *) not_ok "name lookup: the wrapper starts the binary with the packaged conf: $(ks_wrapper "$NL_CONF")" ;;
+esac
+reset_run
+run_configure "$NL_CONF"
+assert_eq "name lookup: a run without the option writes no key" "$(grep -c '^name_lookup:' "$NL_CONF")" "0"
+assert_eq "name lookup: a run without the option changes nothing" "$SVC_AGENTIC_CHANGED" "false"
+CONFIG_NAME_LOOKUP="none"
+if service_conf_requested; then ok "name lookup: the option counts as configuration"; else not_ok "name lookup: the option counts as configuration"; fi
+run_configure "$NL_CONF"
+assert_eq "name lookup: none is a value, and written" "$(conf_yaml_value "$NL_CONF" name_lookup)" "none"
+assert_eq "name lookup: a new value restarts the service" "$SVC_AGENTIC_CHANGED" "true"
+case "$(ks_args "$NL_CONF")" in
+    *"--name-lookup none"*) ok "name lookup: the service passes the value" ;;
+    *) not_ok "name lookup: the service passes the value: $(ks_wrapper "$NL_CONF")" ;;
+esac
+reset_run
+run_configure "$NL_CONF"
+assert_eq "name lookup: a run without the option keeps the value" "$(conf_yaml_value "$NL_CONF" name_lookup)" "none"
+assert_eq "name lookup: a run without the option leaves the conf untouched" "$CONF_CHANGED" "false"
+
+printf '%s\n' 'name_lookup: " System "  # ours' > "$NL_CONF"
+case "$(ks_args "$NL_CONF")" in
+    *"--name-lookup system") ok "name lookup: a hand-written value is read without its case and blanks" ;;
+    *) not_ok "name lookup: a hand-written value is read without its case and blanks: $(ks_wrapper "$NL_CONF")" ;;
+esac
+printf '%s\n' 'name_lookup: "off"' > "$NL_CONF"
+NL_OUT="$(ks_wrapper "$NL_CONF")"
+case "$NL_OUT" in
+    *ARGS:*) not_ok "name lookup: another value is refused before the binary runs: $NL_OUT" ;;
+    *"is not one of public, system, none"*) ok "name lookup: another value is refused before the binary runs" ;;
+    *) not_ok "name lookup: another value is refused with the values it takes: $NL_OUT" ;;
+esac
+
+if binary_has_name_lookup "$WORK/posture_ai_details"; then
+    not_ok "name lookup: a binary without the flag is told apart"
+else
+    ok "name lookup: a binary without the flag is told apart"
+fi
+cat > "$WORK/posture_name_lookup" <<'STUB'
+#!/bin/sh
+printf '%s\n' "Usage: edamame_posture background-start-disconnected [OPTIONS]" "      --name-lookup <WHO>"
+STUB
+chmod +x "$WORK/posture_name_lookup"
+if binary_has_name_lookup "$WORK/posture_name_lookup"; then
+    ok "name lookup: a binary with the flag is recognized"
+else
+    not_ok "name lookup: a binary with the flag is recognized"
+fi
+assert_eq "name lookup: the installer passes the value to the daemon it starts" "$(grep -cE 'set -- "\$@" --name-lookup "\$CONFIG_NAME_LOOKUP"' "$INSTALL_SH")" "1"
+assert_eq "name lookup: the direct start checks the binary first" "$(grep -cE '^[[:space:]]+if ! binary_has_name_lookup "\$RESOLVED_BINARY_PATH"; then' "$INSTALL_SH")" "1"
+
+# --- 10d. usage statistics and crash reports turned off --------------------
+for said in on On " true " yes 1; do
+    assert_eq "reports: [$said] is on" "$(on_or_off "$said")" "on"
+done
+for said in off OFF " false " no 0; do
+    assert_eq "reports: [$said] is off" "$(on_or_off "$said")" "off"
+done
+for said in "" of never 'off;id' '*' 2; do
+    if on_or_off "$said" >/dev/null; then not_ok "reports: [$said] is refused"; else ok "reports: [$said] is refused"; fi
+done
+
+RO_CONF="$WORK/reports.conf"
+cp "$PACKAGED_CONF" "$RO_CONF"
+case "$(ks_args "$RO_CONF")" in
+    *--no-*) not_ok "reports: the packaged conf passes no flag: $(ks_args "$RO_CONF")" ;;
+    ARGS:*) ok "reports: the packaged conf passes no flag" ;;
+    *) not_ok "reports: the wrapper starts the binary with the packaged conf: $(ks_wrapper "$RO_CONF")" ;;
+esac
+reset_run
+run_configure "$RO_CONF"
+assert_eq "reports: a run without the options writes no key" "$(grep -cE '^(usage_statistics|crash_reports):' "$RO_CONF")" "0"
+assert_eq "reports: a run without the options changes nothing" "$SVC_AGENTIC_CHANGED" "false"
+CONFIG_USAGE_STATISTICS="off"
+if service_conf_requested; then ok "reports: --no-usage-statistics counts as configuration"; else not_ok "reports: --no-usage-statistics counts as configuration"; fi
+run_configure "$RO_CONF"
+assert_eq "reports: usage statistics off is written" "$(conf_yaml_value "$RO_CONF" usage_statistics)" "off"
+assert_eq "reports: the crash reports stay not set" "$(conf_yaml_value "$RO_CONF" crash_reports)" ""
+assert_eq "reports: a new value restarts the service" "$SVC_AGENTIC_CHANGED" "true"
+case "$(ks_args "$RO_CONF")" in
+    *--no-crash-reports*) not_ok "reports: the service passes one flag: $(ks_args "$RO_CONF")" ;;
+    *--no-usage-statistics*) ok "reports: the service passes one flag" ;;
+    *) not_ok "reports: the service passes one flag: $(ks_wrapper "$RO_CONF")" ;;
+esac
+reset_run
+CONFIG_CRASH_REPORTS="off"
+if service_conf_requested; then ok "reports: --no-crash-reports counts as configuration"; else not_ok "reports: --no-crash-reports counts as configuration"; fi
+run_configure "$RO_CONF"
+assert_eq "reports: crash reports off is written" "$(conf_yaml_value "$RO_CONF" crash_reports)" "off"
+assert_eq "reports: a run with one option keeps the other" "$(conf_yaml_value "$RO_CONF" usage_statistics)" "off"
+case "$(ks_args "$RO_CONF")" in
+    *"--no-usage-statistics --no-crash-reports"*) ok "reports: the service passes both flags" ;;
+    *) not_ok "reports: the service passes both flags: $(ks_wrapper "$RO_CONF")" ;;
+esac
+reset_run
+run_configure "$RO_CONF"
+assert_eq "reports: an upgrade without the options keeps both off" \
+    "$(conf_yaml_value "$RO_CONF" usage_statistics) $(conf_yaml_value "$RO_CONF" crash_reports)" "off off"
+assert_eq "reports: an upgrade without the options leaves the conf untouched" "$CONF_CHANGED" "false"
+CONFIG_USAGE_STATISTICS="on"
+run_configure "$RO_CONF"
+case "$(ks_args "$RO_CONF")" in
+    *--no-usage-statistics*) not_ok "reports: on passes no flag: $(ks_args "$RO_CONF")" ;;
+    *--no-crash-reports*) ok "reports: on passes no flag" ;;
+    *) not_ok "reports: on passes no flag: $(ks_wrapper "$RO_CONF")" ;;
+esac
+
+printf '%s\n' 'usage_statistics: " Off "  # ours' 'crash_reports: No' > "$RO_CONF"
+case "$(ks_args "$RO_CONF")" in
+    *"--no-usage-statistics --no-crash-reports") ok "reports: hand-written values are read without their case and blanks" ;;
+    *) not_ok "reports: hand-written values are read without their case and blanks: $(ks_wrapper "$RO_CONF")" ;;
+esac
+for key in usage_statistics crash_reports; do
+    printf '%s: "never"\n' "$key" > "$RO_CONF"
+    RO_OUT="$(ks_wrapper "$RO_CONF")"
+    case "$RO_OUT" in
+        *ARGS:*) not_ok "reports: another value of $key is refused before the binary runs: $RO_OUT" ;;
+        *"$key 'never' in "*" is not one of on, off"*) ok "reports: another value of $key is refused before the binary runs" ;;
+        *) not_ok "reports: another value of $key is refused with the values it takes: $RO_OUT" ;;
+    esac
+done
+
+# What the posture commands the installer runs itself find in their
+# environment: "<usage statistics>,<crash reports>", - when it is not set.
+# set -e as in the installer: a missing value must not end it.
+ro_exported() {
+    (
+        set -e
+        unset EDAMAME_USAGE_STATISTICS EDAMAME_CRASH_REPORTS
+        CONFIG_USAGE_STATISTICS="$2"; CONFIG_CRASH_REPORTS="$3"
+        export_report_opt_outs "$1"
+        sh -c 'printf "%s,%s" "${EDAMAME_USAGE_STATISTICS--}" "${EDAMAME_CRASH_REPORTS--}"'
+    )
+}
+rm -f "$RO_CONF"
+assert_eq "reports: nothing said, nothing exported" "$(ro_exported "$RO_CONF" "" "")" "-,-"
+assert_eq "reports: an option reaches the installer's own commands" "$(ro_exported "$RO_CONF" off "")" "off,-"
+cp "$PACKAGED_CONF" "$RO_CONF"
+assert_eq "reports: the packaged conf exports nothing" "$(ro_exported "$RO_CONF" "" "")" "-,-"
+printf '%s\n' 'usage_statistics: "on"' 'crash_reports: "off"' > "$RO_CONF"
+assert_eq "reports: the service's off reaches the installer's own commands" "$(ro_exported "$RO_CONF" "" "")" "-,off"
+assert_eq "reports: this run's option comes before the conf" "$(ro_exported "$RO_CONF" off on)" "off,-"
+printf '%s\n' 'usage_statistics: "never"' > "$RO_CONF"
+assert_eq "reports: a value that cannot be read counts as off" "$(ro_exported "$RO_CONF" "" "")" "off,-"
+assert_eq "reports: the variables cross sudo by name" "$(grep -c '^DAEMON_ENV_NAMES=.*EDAMAME_USAGE_STATISTICS,EDAMAME_CRASH_REPORTS' "$INSTALL_SH")" "1"
+RO_EXPORT_LINE="$(grep -n 'export_report_opt_outs /etc/edamame_posture.conf' "$INSTALL_SH" | cut -d: -f1)"
+RO_STATUS_LINE="$(grep -n 'check_existing_installation || true' "$INSTALL_SH" | cut -d: -f1)"
+if [ "${RO_EXPORT_LINE:-999999}" -lt "${RO_STATUS_LINE:-0}" ]; then
+    ok "reports: the installer exports them before it runs the installed binary"
+else
+    not_ok "reports: the installer exports them before it runs the installed binary"
+fi
+
+if binary_has_report_opt_outs "$WORK/posture_name_lookup"; then
+    not_ok "reports: a binary without the flags is told apart"
+else
+    ok "reports: a binary without the flags is told apart"
+fi
+cat > "$WORK/posture_reports" <<'STUB'
+#!/bin/sh
+printf '%s\n' "Usage: edamame_posture background-start-disconnected [OPTIONS]" "      --no-usage-statistics" "      --no-crash-reports"
+STUB
+chmod +x "$WORK/posture_reports"
+if binary_has_report_opt_outs "$WORK/posture_reports"; then
+    ok "reports: a binary with the flags is recognized"
+else
+    not_ok "reports: a binary with the flags is recognized"
+fi
+assert_eq "reports: the installer passes the flags to the daemon it starts" "$(grep -cE '\[ "\$CONFIG_(USAGE_STATISTICS|CRASH_REPORTS)" = "off" \] && set -- "\$@" --no-(usage-statistics|crash-reports)$' "$INSTALL_SH")" "2"
+assert_eq "reports: the direct start checks the binary first" "$(grep -cE '^[[:space:]]+if ! binary_has_report_opt_outs "\$RESOLVED_BINARY_PATH"; then' "$INSTALL_SH")" "1"
 
 # --- 11. the installer never prints the key or the PIN --------------------
 # Every place install.sh logs a credential-bearing variable would show up as
@@ -862,6 +1165,42 @@ case "$(cat "$APT_ARGS_LOG")" in
         ok "the package install keeps a locally modified conf without prompting" ;;
     *) not_ok "the package install keeps a locally modified conf without prompting (got: $(cat "$APT_ARGS_LOG"))" ;;
 esac
+
+# --version below what the installed desktop app depends on: apt would remove
+# the app, so the installer stops before it changes anything.
+cat > "$MOCK_BIN/dpkg-query" <<'STUB'
+#!/bin/sh
+[ -n "$APP_PACKAGE" ] || exit 1
+printf '%s\n' "$APP_PACKAGE"
+STUB
+cat > "$MOCK_BIN/dpkg" <<'STUB'
+#!/bin/sh
+# Versions of the form X.Y.Z-1, one digit each.
+case "$1:$3" in
+    --compare-versions:lt) [ "$(printf '%s\n' "$2" "$4" | sort | head -n 1)" = "$2" ] && [ "$2" != "$4" ]; exit $? ;;
+esac
+case "$*" in *--purge*) rm -f "$SERVICE_CONF_PATH" ;; esac
+exit 0
+STUB
+chmod +x "$MOCK_BIN/dpkg-query" "$MOCK_BIN/dpkg"
+export APP_PACKAGE
+APP_PACKAGE="install ok installed|edamame-posture (>= 2.4.3), libgtk-3-0"
+if [ "$(app_needs_newer_posture 2.4.2-1)" = 2.4.3 ]; then ok "the app needs a later version than --version"; else not_ok "the app needs a later version than --version"; fi
+if app_needs_newer_posture 2.4.3-1 > /dev/null; then not_ok "the app runs with its own version"; else ok "the app runs with its own version"; fi
+if app_needs_newer_posture 2.4.4-1 > /dev/null; then not_ok "the app runs with a later version"; else ok "the app runs with a later version"; fi
+: > "$APT_ARGS_LOG"
+rc=0
+said=$( (CONFIG_VERSION=2.4.2; install_linux_via_apt) 2>&1) || rc=$?
+case "$rc:$(cat "$APT_ARGS_LOG"):$said" in
+    1::*"needs edamame-posture 2.4.3 or later"*"Nothing was changed"*) ok "--version below what the app needs: refused, apt not called" ;;
+    *) not_ok "--version below what the app needs: refused, apt not called (got: $rc, $(cat "$APT_ARGS_LOG"), $said)" ;;
+esac
+APP_PACKAGE="install ok installed|edamame-posture, libgtk-3-0"
+if app_needs_newer_posture 2.4.0-1 > /dev/null; then not_ok "a released app (no version in its dependency): any version"; else ok "a released app (no version in its dependency): any version"; fi
+APP_PACKAGE="deinstall ok config-files|edamame-posture (>= 2.4.3)"
+if app_needs_newer_posture 2.4.2-1 > /dev/null; then not_ok "an app that was removed: any version"; else ok "an app that was removed: any version"; fi
+APP_PACKAGE=""
+if app_needs_newer_posture 2.4.2-1 > /dev/null; then not_ok "no app: any version"; else ok "no app: any version"; fi
 
 # --version of a version the APT repository does not hold yet: the release
 # pipeline tests a version before it is published, and the repository gets
@@ -1579,8 +1918,8 @@ done
 
 reset_net; MOCK_NO_SUMS="2.0.3"; MOCK_API=nodigest
 net_run install_binary_release linux gnu
-check_verified "a release that publishes no checksum at all: installs, and says so" 0 "WARN]*Release v2.0.3 publishes no checksum for ${BIN} (no SHA256SUMS, no GitHub asset digest): installing it unverified."
-assert_eq "no checksum published: installed" "$(installed_version)" "edamame_posture 2.0.3"
+check_verified "a release that publishes no checksum at all: stops, and says so" 1 "ERROR]*Cannot verify ${BIN} of v2.0.3: v2.0.3 publishes no SHA256SUMS; the GitHub releases API reports no digest for it. Not installing a download that cannot be checked against the checksum its release publishes; that release is too old to publish one: install a later version."
+assert_eq "no checksum published: nothing installed" "$(installed_version)" ""
 
 reset_net; MOCK_MISSING="2.0.3"; MOCK_NO_SUMS="2.0.2"
 net_run install_binary_release linux gnu
@@ -1607,6 +1946,142 @@ reset_net; MOCK_NO_SUMS="2.0.3"; MOCK_API=403
 net_run install_macos_via_pkg
 check_verified "macOS PKG with no checksum to check against: this path fails, with the reason" 1 "MACOS_PKG_ERROR=Cannot verify edamame-posture-macos-2.0.3.pkg of v2.0.3: v2.0.3 publishes no SHA256SUMS; the GitHub releases API did not answer."
 if grep -q '^installer ' "$MOCK_LOG"; then not_ok "macOS PKG with no checksum: installer never runs"; else ok "macOS PKG with no checksum: installer never runs"; fi
+
+# -- What may be started as root --
+# A program that was on the host before the run is started only when it is the
+# one the release publishes, or when root alone can have put it there. The
+# stand-in notes every start in RAN_LOG.
+RAN_LOG="$WORK/ran"
+earlier_program() {
+    mkdir -p "$1"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\necho "edamame_posture 1.0.0"\n' "$RAN_LOG" > "$1/edamame_posture"
+    chmod +x "$1/edamame_posture"
+    : > "$RAN_LOG"
+}
+reset_net
+earlier_program "$WORK/earlier"
+# net_run empties its install directory: the program is put there by the case.
+with_earlier() { cp "$WORK/earlier/edamame_posture" "$INSTALL_DIR/edamame_posture"; pkill() { :; }; PATH="$INSTALL_DIR:$PATH"; "$@"; }
+net_run with_earlier install_binary_release linux gnu
+check_verified "a binary that is not the release's: replaced by the verified download" 0 "Existing binary differs from release; refreshing with new binary."
+assert_eq "a binary that is not the release's: it was never started" "$(cat "$RAN_LOG")" ""
+assert_eq "a binary that is not the release's: the release's is installed" "$(installed_version)" "edamame_posture 2.0.3"
+
+# only_root_can_change, on what every host has and on a directory of this run.
+if [ "$(id -u)" -ne 0 ]; then
+    if only_root_can_change "$WORK/earlier/edamame_posture"; then not_ok "a program of this account: not root's alone"; else ok "a program of this account: not root's alone"; fi
+fi
+if only_root_can_change "/bin/sh" || only_root_can_change "$(readlink -f /bin/sh 2>/dev/null)"; then ok "/bin/sh: root's alone"; else not_ok "/bin/sh: root's alone"; fi
+if only_root_can_change "/tmp/none" || only_root_can_change "bin/sh" || only_root_can_change ""; then not_ok "a file that is not there, a relative path, no path: no"; else ok "a file that is not there, a relative path, no path: no"; fi
+# The modes, with a stand-in for ls: owner, group and others of the file and
+# of the directory above it.
+mode_case() {
+    ls() {
+        case "$2" in
+            /d/p) echo "$FILE_LINE" ;;
+            /d) echo "$DIR_LINE" ;;
+            /) echo "drwxr-xr-x 20 0 0 4096 Jan  1 00:00 /" ;;
+        esac
+    }
+    FILE_LINE="$2"
+    DIR_LINE="$3"
+    if only_root_can_change /d/p; then _answer=yes; else _answer=no; fi
+    unset -f ls
+    assert_eq "root's alone, $1" "$_answer" "$4"
+}
+mode_case "0755 of root in 0755 of root" "-rwxr-xr-x 1 0 0 9 Jan  1 00:00 /d/p" "drwxr-xr-x 2 0 0 9 Jan  1 00:00 /d" yes
+mode_case "0755 of root:staff in 0755 of root" "-rwxr-xr-x 1 0 50 9 Jan  1 00:00 /d/p" "drwxr-xr-x 2 0 50 9 Jan  1 00:00 /d" yes
+mode_case "the file is another account's" "-rwxr-xr-x 1 1000 0 9 Jan  1 00:00 /d/p" "drwxr-xr-x 2 0 0 9 Jan  1 00:00 /d" no
+mode_case "the file is writable by its group" "-rwxrwxr-x 1 0 0 9 Jan  1 00:00 /d/p" "drwxr-xr-x 2 0 0 9 Jan  1 00:00 /d" no
+mode_case "the file is writable by all" "-rwxr-xrwx 1 0 0 9 Jan  1 00:00 /d/p" "drwxr-xr-x 2 0 0 9 Jan  1 00:00 /d" no
+mode_case "the folder is another account's" "-rwxr-xr-x 1 0 0 9 Jan  1 00:00 /d/p" "drwxr-xr-x 2 1000 0 9 Jan  1 00:00 /d" no
+mode_case "the folder is writable by its group" "-rwxr-xr-x 1 0 0 9 Jan  1 00:00 /d/p" "drwxrwsr-x 2 0 50 9 Jan  1 00:00 /d" no
+mode_case "the folder is writable by all (sticky)" "-rwxr-xr-x 1 0 0 9 Jan  1 00:00 /d/p" "drwxrwxrwt 2 0 0 9 Jan  1 00:00 /d" no
+mode_case "a symbolic link" "lrwxrwxrwx 1 0 0 9 Jan  1 00:00 /d/p -> /e" "drwxr-xr-x 2 0 0 9 Jan  1 00:00 /d" no
+
+# binary_fit_for_root: the checksum decides first; Windows raises no rights.
+only_root_can_change() { [ -n "${ROOTS_ALONE:-}" ]; }
+fit_case() {
+    PLATFORM="$2"
+    ROOTS_ALONE="$3"
+    if binary_fit_for_root "$WORK/earlier/edamame_posture" "$4"; then _answer=yes; else _answer=no; fi
+    assert_eq "fit to be started as root, $1" "$_answer" "$5"
+}
+EARLIER_SUM="$(compute_sha256 "$WORK/earlier/edamame_posture")"
+OTHER_SUM="0000000000000000000000000000000000000000000000000000000000000000"
+fit_case "the release's checksum" linux "" "$EARLIER_SUM" yes
+fit_case "another checksum, a folder others can change" linux "" "$OTHER_SUM" no
+fit_case "no checksum, a folder others can change" linux-musl "" "" no
+fit_case "no checksum, root's alone" linux 1 "" yes
+fit_case "Windows" windows "" "" yes
+if [ -x /usr/bin/codesign ]; then
+    fit_case "macOS, a program EDAMAME did not sign" macos 1 "" no
+fi
+unset -f only_root_can_change
+# shellcheck disable=SC1090
+EDAMAME_INSTALL_SH_LIB=1 . "$INSTALL_SH"
+set +e
+
+# stop_existing_posture before this run has a program of its own: the one on
+# PATH stops the daemon when it is fit, else the daemon is stopped by name.
+stop_case() {
+    : > "$RAN_LOG"
+    (
+        PATH="$WORK/earlier:$PATH"; SUDO=""; PLATFORM=linux; RESOLVED_BINARY_PATH=""; ARTIFACT_DIGEST="$1"
+        pkill() { printf 'pkill %s\n' "$*" >> "$RAN_LOG"; }
+        stop_existing_posture
+    ) >/dev/null 2>&1
+    sort "$RAN_LOG" | uniq | tr '\n' ';'
+}
+assert_eq "stopping the daemon: the program on PATH is the release's" "$(stop_case "$EARLIER_SUM")" "pkill -x edamame_posture;stop;"
+if [ "$(id -u)" -ne 0 ]; then
+    assert_eq "stopping the daemon: the program on PATH cannot be checked, it is not started" "$(stop_case "")" "pkill -x edamame_posture;"
+fi
+
+# -- A Linux there is no program for --
+for _pair in "armv7:musl" "i686:musl" "riscv64:gnu"; do
+    reset_net
+    _arch="${_pair%%:*}"
+    on_arch() { LINUX_ARCH_NORMALIZED="$_arch"; "$@"; }
+    net_run on_arch install_binary_release linux "${_pair#*:}"
+    check_verified "$_pair: stops and says there is none" 1 "ERROR]*There is no EDAMAME Posture for this computer: *${_arch}. Nothing was installed."
+    assert_eq "$_pair: nothing is downloaded" "$(grep -c 'releases/download' "$MOCK_LOG")" "0"
+done
+# The glibc program needs Debian's libpcap.so.0.8: installed with it on the
+# distributions the installer knows, taken as found on the others.
+starts_case() {
+    if (ID="$1"; eval "debian_libpcap_present() { return $2; }"; glibc_program_can_start); then echo glibc; else echo static; fi
+}
+for _id in ubuntu debian raspbian pop linuxmint elementary zorin; do
+    assert_eq "$_id without libpcap yet: the glibc program" "$(starts_case "$_id" 1)" "glibc"
+done
+for _id in fedora rhel opensuse-leap arch kali; do
+    assert_eq "$_id without libpcap.so.0.8: the static program" "$(starts_case "$_id" 1)" "static"
+    assert_eq "$_id with libpcap.so.0.8: the glibc program, as before" "$(starts_case "$_id" 0)" "glibc"
+done
+if [ ! -e /usr/lib/x86_64-linux-gnu/libpcap.so.0.8 ] && [ ! -e /usr/lib/aarch64-linux-gnu/libpcap.so.0.8 ]; then
+    ldconfig() { printf '\tlibpcap.so.1 (libc6,x86-64) => /lib64/libpcap.so.1\n'; }
+    assert_eq "libpcap.so.1 is not the name the program asks for" "$(debian_libpcap_present && echo yes || echo no)" "no"
+fi
+ldconfig() { printf '\tlibpcap.so.0.8 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpcap.so.0.8\n'; }
+assert_eq "libpcap.so.0.8 is" "$(debian_libpcap_present && echo yes || echo no)" "yes"
+unset -f ldconfig
+
+dir_case() { (PLATFORM="$1"; HOME="$2"; default_install_dir); }
+_home="$(mktemp -d)"
+assert_eq "linux: the program's folder" "$(dir_case linux "$_home")" "/usr/local/bin"
+assert_eq "macos: the program's folder" "$(dir_case macos "$_home")" "/usr/local/bin"
+assert_eq "the static program goes there too" "$(dir_case linux-musl "$_home")" "/usr/local/bin"
+assert_eq "windows: the home folder" "$(dir_case windows "$_home")" "$_home"
+: > "$_home/edamame_posture"
+assert_eq "the static program an earlier run left in the home folder is replaced there" \
+    "$(dir_case linux-musl "$_home")" "$_home"
+rm "$_home/edamame_posture"
+rmdir "$_home"
+
+assert_eq "the two musl programs and the four glibc ones" \
+    "$(for _pair in x86_64:musl aarch64:musl x86_64:gnu aarch64:gnu i686:gnu armv7:gnu; do determine_linux_suffix "${_pair%%:*}" "${_pair#*:}"; done | tr '\n' ' ')" \
+    "x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf "
 
 unset -f installer
 PATH="$NET_SAVED_PATH"
@@ -1652,6 +2127,40 @@ assert_eq "state file: a Windows binary path survives being sourced" \
     "$(binary_path=; . "$STATE_FILE"; printf '%s' "$binary_path")" "C:/ProgramData/chocolatey/bin/edamame_posture.exe"
 PATH="$STATE_SAVED_PATH"
 hash -r 2>/dev/null || true
+
+# The lock of the service configuration. Everybody may write in its folder on
+# Debian and Ubuntu: what somebody else left there is not followed, and a file
+# of another user is good enough to lock on (root may not open it for writing).
+flock() { return 0; }
+EDAMAME_INSTALL_LOCK="$WORK/lock/install.lock"
+lock_case() { # label, held, lines of warning
+    _lc_said=$(acquire_install_lock 2>&1; printf 'held=%s' "$INSTALL_LOCK_HELD"; release_install_lock)
+    assert_eq "install lock: $1" "${_lc_said##*held=} $(printf '%s' "$_lc_said" | grep -c 'is not a file')" "$2 $3"
+}
+lock_case "a new file" true 0
+LOCK_BUSY=2
+flock() { [ "$1" = "-n" ] || return 0; LOCK_BUSY=$((LOCK_BUSY - 1)); [ "$LOCK_BUSY" -lt 0 ]; }
+sleep() { :; }
+lock_case "another run holds it for a while" true 0
+EDAMAME_INSTALL_LOCK_WAIT=1
+assert_eq "install lock: another run keeps it" "$(acquire_install_lock | grep -c 'Timed out')" "1"
+unset EDAMAME_INSTALL_LOCK_WAIT
+unset -f sleep
+flock() { return 0; }
+assert_eq "install lock: the new file is not one everybody can write" "$(file_mode "$EDAMAME_INSTALL_LOCK")" "644"
+chmod 444 "$EDAMAME_INSTALL_LOCK"
+lock_case "a file this user cannot write" true 0
+rm -f "$EDAMAME_INSTALL_LOCK"
+ln -s "$WORK/lock/chosen" "$EDAMAME_INSTALL_LOCK"
+lock_case "a link to a missing file" false 1
+if [ -e "$WORK/lock/chosen" ]; then not_ok "install lock: a link is not followed"; else ok "install lock: a link is not followed"; fi
+: >"$WORK/lock/chosen"
+lock_case "a link to a file" false 1
+rm -f "$EDAMAME_INSTALL_LOCK"
+mkfifo "$EDAMAME_INSTALL_LOCK"
+lock_case "a pipe" false 1
+rm -f "$EDAMAME_INSTALL_LOCK"
+unset -f flock
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

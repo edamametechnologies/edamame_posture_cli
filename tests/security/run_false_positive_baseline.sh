@@ -349,9 +349,28 @@ def _raw_count(t):
 
 
 # What the deterministic layer raised on each forced tick, before
-# adjudication: counts only. A clean window can have raw candidates that the
-# adjudicator quieted; check_gate.py reports them.
+# adjudication. A clean window can have raw candidates that the adjudicator
+# quieted: check_gate.py reports how many, `raw_candidates` says which.
 raw_counts = [_raw_count(t) for t in ticks if isinstance(t, dict)]
+
+
+def _raw_candidates(records):
+    """The candidates the forced ticks named (`raw_candidates`, core 2.4.3),
+    one entry per finding key with the ticks that raised it. An older daemon
+    names none: the counts stand alone then."""
+    seen = {}
+    for number, tick in enumerate(records, start=1):
+        named = tick.get("raw_candidates") if isinstance(tick, dict) else None
+        for candidate in named if isinstance(named, list) else []:
+            if not isinstance(candidate, dict):
+                continue
+            key = str(candidate.get("finding_key") or json.dumps(candidate, sort_keys=True))
+            entry = seen.setdefault(key, dict(candidate, ticks=[]))
+            entry["ticks"].append(number)
+    return list(seen.values())
+
+
+raw_candidates = _raw_candidates(ticks)
 
 last = ticks[-1] if ticks else {}
 adjudication = {
@@ -377,6 +396,7 @@ record = {
     "first_finding_sample": os.environ["FIRST_FINDING_SAMPLE_ENV"] or None,
     "raw_candidates_max": max(raw_counts, default=0),
     "ticks_with_raw_candidates": sum(1 for n in raw_counts if n > 0),
+    "raw_candidates": raw_candidates,
     "adjudication": adjudication,
     "samples": samples,
     "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

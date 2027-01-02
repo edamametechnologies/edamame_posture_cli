@@ -1,3 +1,4 @@
+mod ai_export;
 mod background;
 mod base;
 mod cancel_script;
@@ -5,6 +6,9 @@ mod cli;
 mod daemon;
 mod gate_scope;
 mod kill_switch;
+mod llm_key;
+mod name_lookup;
+mod report_opt_outs;
 mod service;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system_path;
@@ -193,7 +197,8 @@ pub fn initialize_core(
         reporting,
         community,
         server,
-        // Analytics is enabled by default
+        // Usage statistics are on by default; `report_opt_outs` turns them
+        // off for this process before it gets here
         true,
         false,
     );
@@ -237,6 +242,8 @@ fn run() {
                 args[4].to_string()
             };
             std::env::remove_var("EDAMAME_PIN");
+            let disconnected = std::env::var_os(cli::DISCONNECTED_ENV).is_some();
+            std::env::remove_var(cli::DISCONNECTED_ENV);
             run_background(
                 args[2].to_string(), // user
                 args[3].to_string(), // domain
@@ -258,8 +265,12 @@ fn run() {
                     Some(args[15].to_string())
                 }, // agentic_provider
                 args[16].parse().unwrap_or(300), // agentic_interval
-                // LLM API key is inherited via EDAMAME_LLM_API_KEY env var
-                std::env::var("EDAMAME_LLM_API_KEY").ok(),
+                // The LLM API key comes from the file or the variable named
+                // in the environment. The start command has read the file:
+                // one that is refused now leaves the daemon without a key,
+                // and `background_configure_agentic` says so in the log.
+                llm_key::of_this_process().unwrap_or_default(),
+                disconnected,
             );
         } else {
             eprintln!(
@@ -275,6 +286,15 @@ fn run() {
     }
 }
 
+/// The LLM API key of a start command; the start ends here when the file
+/// that should hold it is refused, before anything runs without a key.
+fn start_llm_key(sub_matches: &clap::ArgMatches) -> Option<String> {
+    llm_key::of_start(sub_matches).unwrap_or_else(|e| {
+        eprintln!("{}", e);
+        std::process::exit(ERROR_CODE_PARAM);
+    })
+}
+
 /// Whether the key `--llm-api-key` / `EDAMAME_LLM_API_KEY` carries is an
 /// EDAMAME Portal key. With a bring-your-own provider it is that provider's
 /// key (`background_configure_agentic` saves it), and saving it as the
@@ -285,6 +305,24 @@ fn llm_key_is_for_portal(agentic_provider: Option<&str>) -> bool {
         agentic_provider,
         Some("claude" | "openai" | "ollama" | "bedrock" | "mistral")
     )
+}
+
+/// Whether a start chooses EDAMAME's Portal as its AI provider: `edamame` as
+/// `--agentic-provider`, or a Portal key without a provider.
+fn start_chooses_portal(agentic_provider: Option<&str>, llm_api_key: Option<&str>) -> bool {
+    match agentic_provider {
+        Some(provider) => provider == "edamame",
+        None => llm_api_key.is_some_and(|key| !key.is_empty()),
+    }
+}
+
+/// This process, the launcher or the daemon of `background-start-disconnected`,
+/// opens no connection to EDAMAME's services. Before the core starts.
+fn start_disconnected(agentic_provider: Option<&str>, llm_api_key: Option<&str>) {
+    edamame_core::core_disconnected::start_disconnected(start_chooses_portal(
+        agentic_provider,
+        llm_api_key,
+    ));
 }
 
 pub fn run_background(
@@ -305,7 +343,12 @@ pub fn run_background(
     agentic_provider: Option<String>,
     agentic_interval: u64,
     llm_api_key: Option<String>,
+    disconnected: bool,
 ) {
+    if disconnected {
+        start_disconnected(agentic_provider.as_deref(), llm_api_key.as_deref());
+    }
+
     // Initialize the core with all options enabled
     // Verbose is set by the caller
     initialize_core(device_id, true, true, true, true, packet_capture, verbose);
@@ -335,6 +378,7 @@ pub fn run_background(
         agentic_mode,
         agentic_provider,
         agentic_interval,
+        disconnected,
     );
 }
 
@@ -896,19 +940,20 @@ fn run_base() {
             let agentic_interval = *sub_matches
                 .get_one::<u64>("agentic_interval")
                 .unwrap_or(&3600);
-            let llm_api_key = sub_matches.get_one::<String>("llm_api_key").cloned();
-            if sub_matches.get_flag("export_ai_failure_details") {
-                std::env::set_var("EDAMAME_EXPORT_AI_FAILURE_DETAILS", "force");
-            }
+            let llm_api_key = start_llm_key(sub_matches);
+            ai_export::hand_over(sub_matches);
+            report_opt_outs::OptOuts::from_matches(sub_matches).hand_over();
             // The agent kill switch modes reach the daemon through the
             // environment; a flag that is not given leaves the stored mode.
             kill_switch::StartRequest::from_matches(sub_matches).hand_over();
+            name_lookup::hand_over(name_lookup::asked(sub_matches).as_deref());
             // The Hub-managed configuration opt-in reaches the daemon (and
             // this process's core) through the environment.
             match sub_matches.get_one::<String>("accept_managed_config") {
                 Some(value) => std::env::set_var(crate::cli::ACCEPT_MANAGED_CONFIG_ENV, value),
                 None => std::env::remove_var(crate::cli::ACCEPT_MANAGED_CONFIG_ENV),
             }
+            std::env::remove_var(crate::cli::DISCONNECTED_ENV);
 
             // Initialize the core with all options disabled
             initialize_core("".to_string(), false, false, false, false, false, verbose);
@@ -958,15 +1003,19 @@ fn run_base() {
             let agentic_interval = *sub_matches
                 .get_one::<u64>("agentic_interval")
                 .unwrap_or(&3600);
-            let llm_api_key = sub_matches.get_one::<String>("llm_api_key").cloned();
-            if sub_matches.get_flag("export_ai_failure_details") {
-                std::env::set_var("EDAMAME_EXPORT_AI_FAILURE_DETAILS", "force");
-            }
+            let llm_api_key = start_llm_key(sub_matches);
+            ai_export::hand_over(sub_matches);
+            report_opt_outs::OptOuts::from_matches(sub_matches).hand_over();
             // The agent kill switch modes reach the daemon through the
             // environment; a flag that is not given leaves the stored mode.
             kill_switch::StartRequest::from_matches(sub_matches).hand_over();
+            name_lookup::hand_over(name_lookup::asked(sub_matches).as_deref());
             // Never reports to a Hub: no managed configuration to opt in to.
             std::env::remove_var(crate::cli::ACCEPT_MANAGED_CONFIG_ENV);
+            // Neither this command nor the daemon, told through the
+            // environment, opens a connection to EDAMAME's services.
+            std::env::set_var(crate::cli::DISCONNECTED_ENV, "1");
+            start_disconnected(agentic_provider.as_deref(), llm_api_key.as_deref());
 
             // Initialize the core with all options disabled
             initialize_core("".to_string(), false, false, false, false, false, verbose);
@@ -1047,13 +1096,13 @@ fn run_base() {
             let agentic_interval = *sub_matches
                 .get_one::<u64>("agentic_interval")
                 .unwrap_or(&3600);
-            let llm_api_key = sub_matches.get_one::<String>("llm_api_key").cloned();
-            if sub_matches.get_flag("export_ai_failure_details") {
-                std::env::set_var("EDAMAME_EXPORT_AI_FAILURE_DETAILS", "force");
-            }
+            let llm_api_key = start_llm_key(sub_matches);
+            ai_export::hand_over(sub_matches);
+            report_opt_outs::OptOuts::from_matches(sub_matches).hand_over();
             // The agent kill switch modes reach the daemon through the
             // environment; a flag that is not given leaves the stored mode.
             kill_switch::StartRequest::from_matches(sub_matches).hand_over();
+            name_lookup::hand_over(name_lookup::asked(sub_matches).as_deref());
             // The Hub-managed configuration opt-in reaches the daemon (and
             // this process's core) through the environment.
             match sub_matches.get_one::<String>("accept_managed_config") {
@@ -1088,6 +1137,7 @@ fn run_base() {
                 agentic_provider,
                 agentic_interval,
                 llm_api_key,
+                false,
             );
         }
         Some(("background-stop", _)) => {
@@ -1317,6 +1367,11 @@ fn run_base() {
             exit_code = kill_switch::background_agent_kill_switch_status();
             is_background = true;
         }
+        Some(("background-get-privacy", _)) => {
+            initialize_core("".to_string(), false, false, false, false, false, verbose);
+            exit_code = ai_export::background_get_privacy();
+            is_background = true;
+        }
         Some(("background-divergence-upsert-model", sub_matches)) => {
             let model_json = sub_matches
                 .get_one::<String>("MODEL_JSON")
@@ -1482,6 +1537,15 @@ fn run_base() {
             let report_id = sub_matches.get_one::<String>("REPORT_ID").cloned();
             initialize_core("".to_string(), false, false, false, false, false, verbose);
             exit_code = background_attack_pattern_debug_trace(report_id);
+            is_background = true;
+        }
+        Some(("background-attack-pattern-finding-details", sub_matches)) => {
+            let finding_key = sub_matches
+                .get_one::<String>("FINDING_KEY")
+                .expect("FINDING_KEY not provided")
+                .to_string();
+            initialize_core("".to_string(), false, false, false, false, false, verbose);
+            exit_code = background_attack_pattern_finding_details(finding_key);
             is_background = true;
         }
         Some(("background-clear-attack-pattern-history", _)) => {
@@ -1856,7 +1920,12 @@ fn run_base() {
                 "".to_string()
             }
         };
-        println!("{}", logs);
+        // Diagnostics, on stderr: standard output is the command's own answer
+        // (JSON for `--json` and most background commands), and a script that
+        // reads it must not find the daemon's log there.
+        if !logs.is_empty() {
+            eprintln!("{}", logs);
+        }
     }
 
     // Some lightweight commands never initialize the shared runtime.
@@ -1917,5 +1986,23 @@ mod tests {
             assert!(!llm_key_is_for_portal(Some(*provider)), "{}", provider);
         }
         assert!(!llm_key_is_for_portal(Some("mistral")));
+    }
+
+    /// A disconnected start reaches the Portal only when it chose it: named
+    /// as the provider, or a Portal key and no other provider.
+    #[test]
+    fn a_start_chooses_the_portal_by_name_or_by_key() {
+        assert!(start_chooses_portal(Some("edamame"), None));
+        assert!(start_chooses_portal(Some("edamame"), Some("key")));
+        assert!(start_chooses_portal(None, Some("key")));
+        assert!(!start_chooses_portal(None, None));
+        assert!(!start_chooses_portal(None, Some("")));
+        for provider in cli::AGENTIC_PROVIDERS.iter().filter(|p| **p != "edamame") {
+            assert!(
+                !start_chooses_portal(Some(*provider), Some("key")),
+                "{}",
+                provider
+            );
+        }
     }
 }

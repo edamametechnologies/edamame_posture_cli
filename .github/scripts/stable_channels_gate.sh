@@ -18,7 +18,8 @@
 #   still a prerelease or a draft (an earlier run assembled it, and it waits
 #   for its verification).
 #
-# Exit 1 when the release cannot be read: the run fails rather than guess.
+# Exit 1 when the release cannot be read, or its state is none of these: the
+# run fails rather than guess.
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
@@ -39,9 +40,18 @@ if ! STATE=$(gh api "repos/${REPO}/releases/tags/${TAG}" \
   echo "::error::Cannot read release ${TAG} of ${REPO}: not deciding whether the stable package channels move." >&2
   exit 1
 fi
-if [ "$STATE" = "published" ]; then
-  echo "stable=true"
-  exit 0
-fi
+# A Windows runner's gh may end the line with a carriage return.
+STATE="${STATE//$'\r'/}"
+case "$STATE" in
+  published)
+    echo "stable=true"
+    exit 0
+    ;;
+  prerelease | draft) ;;
+  *)
+    echo "::error::Release ${TAG} of ${REPO} answers an unknown state (${STATE:-nothing}): not deciding whether the stable package channels move." >&2
+    exit 1
+    ;;
+esac
 echo "::warning::${REPO} ${TAG} is a ${STATE}: this run moves no stable package channel (a release reaches them once it is published, through publish_channels.yml)." >&2
 echo "stable=false"

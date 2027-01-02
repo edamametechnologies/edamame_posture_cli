@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# deploy_owned_posture_windows.sh -- the Windows (shiawase) leg of
+# deploy_owned_posture_windows.sh -- the Windows leg of
 # deploy_owned_posture.sh: run the FP lab against a posture we own (the
-# signed CI exe of the release candidate) on a dogfood PC that normally runs
+# signed CI exe of the release candidate) on a PC that normally runs
 # the released app and helper, then put the PC back exactly as it was.
 #
 #   deploy_owned_posture_windows.sh <command> [args]    (called by deploy_owned_posture.sh)
 #
-# The window, in order (Frank, 2026-10-05: "disable the helper, kill the app
-# during your test and re-enable the helper and relaunch the app after, and
-# disable your posture"):
+# The window, in order (the released helper and app are off while the owned
+# posture runs, and back afterwards):
 #   fetch            download posture-binary-windows-x64 (signed exe) of CI run $FP_LAB_RUN_ID
 #   push             copy the exe and the lab harness to C:\Users\<profile>\fp-lab
 #   keys             copy the approved provider and Portal keys (owner-only ACL, never printed)
@@ -25,8 +24,9 @@
 #                    delivered no case or was not seen: not a clean leg),
 #                    2 without a summary or verdict, else 0
 #   collect <run>    copy the run back and shape attack-pattern candidates here
-#   stop             stop and remove posture, re-enable the helper and its
-#                    recovery, relaunch the app, delete the keys, verify
+#   stop             stop posture (the pushed exe stays for another window),
+#                    re-enable the helper and its recovery, relaunch the app,
+#                    delete the keys, verify
 #
 # Why each step:
 # - The app hosts its own core on 40152 and the helper (40151) runs its own
@@ -52,8 +52,10 @@ WORKSPACE="$(cd "$REPO/.." && pwd)"
 RUN_ID="${FP_LAB_RUN_ID:?FP_LAB_RUN_ID: the tests.yml run that built posture-binary-windows-x64}"
 GH_REPO="${FP_LAB_GH_REPO:-edamametechnologies/edamame_posture_cli}"
 CACHE="${FP_LAB_CACHE:-$HOME/Library/Caches/edamame-agents/fp-lab}"
-TARGET="${FP_LAB_WIN_TARGET:-flyonnet@172.30.81.81}"
-ACCOUNT="${FP_LAB_WIN_ACCOUNT:-flyonnet}"
+TARGET="${FP_LAB_WIN_TARGET:?FP_LAB_WIN_TARGET: run deploy_owned_posture.sh <host> (it reads the hosts file)}"
+ACCOUNT="${FP_LAB_WIN_ACCOUNT:-${TARGET%%@*}}"
+# The name the state files and runs of this host get here.
+HOST_NAME="${FP_LAB_HOST_NAME:-windows}"
 SECRETS="${FP_LAB_SECRETS:-$WORKSPACE/secrets}"
 LABEL="windows-x64"
 APP_AUMID="EDAMAMETechnologies.EDAMAMESecurity_rx2dyyqk4mc6r!edamame"
@@ -76,7 +78,7 @@ leg_verdict() {
     exit 3
   fi
 }
-CMD="${1:-}"; [[ -n "$CMD" ]] || { sed -n '2,41p' "$0"; exit 2; }
+CMD="${1:-}"; [[ -n "$CMD" ]] || { sed -n '2,28p' "$0"; exit 2; }
 shift
 
 # The owned build's version: FP_LAB_OWNED_VERSION, else the candidate run's
@@ -127,7 +129,7 @@ function Show-State {
 }
 # The running processes of these images: a crash can leave a same-named
 # process with no threads and no image path behind, which a lookup by name
-# alone took for the app (a 0 MB reference sample, shiawase 2026-10-28).
+# alone took for the app (a 0 MB reference sample, 2026-10-28).
 function Live([string[]]$names) {
   Get-Process $names -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Threads.Count -gt 0 }
 }
@@ -246,6 +248,21 @@ $data = [Console]::In.ReadToEnd()
 icacls $path /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
 (Get-Content $path) -replace "=.*","=<set>"
 '
+# The Portal key (stdin, the value alone) into the file the daemon reads
+# itself: owned by the Administrators, for them and SYSTEM only, which is what
+# posture accepts. Never written to the output, whole or in part.
+read -r -d '' SAVE_PORTAL_KEY <<'PS' || true
+$path = Join-Path $Lab "secrets\portal.key"
+New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
+Remove-Item -Force $path,"$Lab\secrets\portal.env" -ErrorAction SilentlyContinue
+$data = [Console]::In.ReadToEnd().Trim()
+if (-not $data) { "no Portal key"; exit 1 }
+[IO.File]::WriteAllText($path, $data)
+icacls $path /setowner *S-1-5-32-544 | Out-Null; $failed = $LASTEXITCODE
+icacls $path /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F | Out-Null; $failed += $LASTEXITCODE
+if ($failed) { Remove-Item -Force $path; "the access of portal.key could not be set"; exit 1 }
+"portal.key: set (not shown)"
+PS
 
 
 case "$CMD" in
@@ -308,8 +325,8 @@ PS
     keys=$("$HERE/provider_keys.sh" "$SECRETS" claude.env openai.env cursor.env) || die "provider keys"
     printf '%s\n' "$keys" \
       | ps_run_input "$PRE; \$SecretFile = 'providers.env'" "$SAVE_SECRET"
-    grep -hE '^(export )?EDAMAME_LLM_API_KEY=' "$SECRETS/agentic.env" | sed 's/^export //' \
-      | ps_run_input "$PRE; \$SecretFile = 'portal.env'" "$SAVE_SECRET"
+    sed -nE 's/^(export )?EDAMAME_LLM_API_KEY=//p' "$SECRETS/agentic.env" | tail -n 1 | tr -d '\r"'"'" \
+      | ps_run_input "$PRE" "$SAVE_PORTAL_KEY" || die "Portal key"
     ;;
 
   agents)
@@ -317,8 +334,7 @@ PS
     # agent_versions.env pins, user-level through npm.cmd (npm.ps1 is blocked
     # by the execution policy and failed silently) into npm's global bin
     # (%APPDATA%\npm), which the lab PATH puts first: a native claude.exe
-    # under ~\.local\bin or a stub claude.cmd (shiawase's July smoke-test
-    # stub) is shadowed for the window, not touched. Then each CLI must
+    # under ~\.local\bin or a stub claude.cmd is shadowed for the window, not touched. Then each CLI must
     # answer with its pin and answer one turn within 90 s, launched as the
     # cases launch it (Probe-Agent, with the window's keys), or this step
     # fails instead of ten cases ending in SKIP later. Each failure line says
@@ -388,7 +404,7 @@ PS
     # before and after a window, the owned posture inside it), to the state
     # directory the Linux leg writes to (README: `record pre-lab` / `post-lab`).
     TAG="${1:-state}"
-    OUT="$CACHE/state/shiawase-$(date +%Y%m%d-%H%M%S)-$TAG.txt"; mkdir -p "$(dirname "$OUT")"
+    OUT="$CACHE/state/$HOST_NAME-$(date +%Y%m%d-%H%M%S)-$TAG.txt"; mkdir -p "$(dirname "$OUT")"
     ps_run "$PRE" <<'PS' | tee "$OUT"
 "$((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC"
 $svc = Get-CimInstance Win32_Service -Filter "Name='edamame_helper'"
@@ -409,9 +425,13 @@ PS
 PS
 )
     [[ "$WANT_SHA" == "$HOST_SHA" ]] || die "host exe $HOST_SHA is not run $RUN_ID's $WANT_SHA (push again)"
-    ps_run "$PRE" <<'PS' | tee "$CACHE/state/shiawase-$(date +%Y%m%d-%H%M%S)-pre.txt"
+    ps_run "$PRE" <<'PS' | tee "$CACHE/state/$HOST_NAME-$(date +%Y%m%d-%H%M%S)-pre.txt"
 if (-not (Test-Path "$Lab\bin\edamame_posture.exe")) { "push first"; exit 1 }
-if (-not (Test-Path "$Lab\secrets\portal.env")) { "keys first"; exit 1 }
+if (-not (Test-Path "$Lab\secrets\portal.key")) { "keys first"; exit 1 }
+# A build that does not know the file would run without a key and find nothing.
+if ("$(& "$Lab\bin\edamame_posture.exe" foreground-start --help 2>&1)" -notmatch "--llm-api-key-file") {
+  "this build reads the Portal key from its environment only (before 2.4.3): use the lab scripts of its own version"; exit 1
+}
 $svc = Get-CimInstance Win32_Service -Filter "Name='edamame_helper'"
 $app = Live edamame
 $state = [ordered]@{ app = [bool]$app; helper_state = $svc.State; helper_start = $svc.StartMode;
@@ -466,7 +486,7 @@ $launcher = @"
 @echo off
 set APPDATA=$Lab\state\AppData\Roaming
 set LOCALAPPDATA=$Lab\state\AppData\Local
-for /f "usebackq tokens=1,* delims==" %%a in ("$Lab\secrets\portal.env") do set "%%a=%%b"
+set "EDAMAME_LLM_API_KEY_FILE=$Lab\secrets\portal.key"
 "$Lab\bin\edamame_posture.exe" foreground-start -v --packet-capture --agentic-mode analyze --agentic-provider edamame > "$Lab\state\posture.log" 2>&1
 "@
 Set-Content -Encoding ascii "$Lab\bin\start-posture.cmd" $launcher
@@ -488,7 +508,7 @@ PS
     ;;
 
   run)
-    NAME="shiawase-$(date +%Y%m%d-%H%M%S)"
+    NAME="$HOST_NAME-$(date +%Y%m%d-%H%M%S)"
     ARGS=""; for a in "$@"; do ARGS="$ARGS $a"; done
     # Only in an open window (owned posture task running, app stopped): after
     # a failed start the runner's preflight was the only guard (2026-10-09).
@@ -498,11 +518,12 @@ PS
 PS
 )
     [[ "$WINDOW" == "task=Running app=False" ]] || die "no lab window ($WINDOW): run start first"
-    ps_run "$PRE; \$Name = '$NAME'; \$Args2 = '$ARGS'" <<'PS'
+    ps_run "$PRE; \$Name = '$NAME'; \$Args2 = '$ARGS'; \$LanSsh = '${FP_LAB_LAN_SSH_HOST:-}'" <<'PS'
 $runner = @"
 @echo off
 for /f "usebackq tokens=1,* delims==" %%a in ("$Lab\secrets\providers.env") do set "%%a=%%b"
 set EDAMAME_CLI_BIN=$Cli
+set FP_LAB_LAN_SSH_HOST=$LanSsh
 rem npm's global bin first: the pinned agent CLIs (agents) ahead of a native claude.exe
 set PATH=%APPDATA%\npm;%PATH%;C:\Program Files\Git\bin;%USERPROFILE%\.cargo\bin;%USERPROFILE%\.local\bin
 cd /d "$Lab\harness"
@@ -525,7 +546,7 @@ PS
       if ! OUT=$(ps_run "$PRE; \$Name = '$NAME'" <<'PS'
 if (Test-Path "$Lab\runs\$Name\summary.md") { "DONE"; Get-Content "$Lab\runs\$Name\summary.md"; exit 0 }
 # State is an enum (Ready / Running); schtasks' CSV Status is localized
-# ("Prêt" on shiawase), so it never read "Ready" there.
+# ("Prêt" on a French Windows), so it never read "Ready" there.
 $t = (Get-ScheduledTask -TaskName EdamameFpLabRun -ErrorAction SilentlyContinue).State
 "STATE $t"; Get-Content "$Lab\runs\$Name.log" -Tail 2 -ErrorAction SilentlyContinue
 PS
@@ -587,8 +608,10 @@ for ($i = 0; $i -lt 30 -and (Test-Path $log); $i++) {
   catch { $held = $true; Start-Sleep 1 }
 }
 "posture.log: $(if ($held) { 'STILL HELD by a process outside the daemon tree (the next start cannot open it)' } else { 'free' })"
-"removing the owned posture"
-Remove-Item -Force "$Lab\bin\edamame_posture.exe","$Lab\bin\start-posture.cmd","$Lab\bin\run-lab.cmd" -ErrorAction SilentlyContinue
+# The pushed exe stays, as on Linux and macOS: the second window of a candidate
+# starts without another push, and start checks its hash. Nothing runs it.
+"removing the owned posture's launchers"
+Remove-Item -Force "$Lab\bin\start-posture.cmd","$Lab\bin\run-lab.cmd" -ErrorAction SilentlyContinue
 $pre = Get-Content "$Lab\state\pre-state.json" -Raw | ConvertFrom-Json
 "re-enabling the helper (start mode $($pre.helper_start), recovery restart/0)"
 $mode = if ($pre.helper_start -eq "Auto") { "Automatic" } elseif ($pre.helper_start -eq "Manual") { "Manual" } else { "Automatic" }
@@ -607,7 +630,7 @@ if ($pre.app) {
 }
 "app: $([bool](Live edamame))"; Port-Owner 40151; Port-Owner 40152
 "deleting the lab keys"
-Remove-Item -Force "$Lab\secrets\*.env" -ErrorAction SilentlyContinue
+Remove-Item -Force "$Lab\secrets\*.env","$Lab\secrets\portal.key" -ErrorAction SilentlyContinue
 Rename-Item "$Lab\state\pre-state.json" "pre-state-$(Get-Date -Format yyyyMMddHHmmss).json"
 PS
     ;;

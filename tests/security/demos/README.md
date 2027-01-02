@@ -177,7 +177,7 @@ tree; the corpus tool only takes passed scenarios unless `--include-failed`.
 | `helper state is ...` | anything that starts with `Enabled` is fine (`EnabledFullDisk` on a macOS helper with Full Disk Access) |
 | `agentic protection is off` | the protection button in the app, or `agentic_set_protection true` |
 | `adjudication is llm with no model configured` | connect a model, or pin `advisory` / `deterministic` for the demo |
-| `the agentic ticker is stalled` | `running: true` is configuration, not liveness; restart the daemon and read `last_run` again |
+| `the agentic ticker is stalled` | `running: true` is configuration, not liveness. Read `ticker_lane` in the detector's status: `aborting` means that its runs are cut off because they take too long (a helper that answers late, a busy computer), and a restart does not cure that. Otherwise restart the daemon and read `last_run` again |
 | `Claude is not running` | start it and sign in before the operator step |
 | the picker refuses the decoy | `--suffix .txt`; the directory label still classifies the read |
 | nothing in 10 minutes | check `get_file_monitor_status` and `is_capturing` again, that demo mode is off (it pauses the detector ticks), and that the chat really sent; then keep the exports |

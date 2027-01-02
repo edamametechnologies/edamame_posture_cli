@@ -23,7 +23,10 @@ permissions:
     
 jobs:
   build:
-    timeout-minutes: 90
+    # The armhf leg (its cross image made under QEMU, then both profiles) took
+    # 43, 67 and 77 minutes in the last three releases. The same limit as
+    # release_apks.yml.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -227,11 +230,13 @@ jobs:
               fi
               
               # Try the apt command
-              if $PREFIX apt-get "$@"; then
+              # `$?` after an `if` is the status of the `if`, 0: keep the command's own.
+              RC=0
+              $PREFIX apt-get "$@" || RC=$?
+              if [ "$RC" -eq 0 ]; then
                 return 0
               fi
               
-              RC=$?
               echo "apt-get $* failed (rc=$RC)"
               
               # Check if dpkg was interrupted
@@ -404,6 +409,7 @@ jobs:
           # and a build script that runs from there is what the job's security gate
           # reports.
           cargo install cargo-deb --version 3.8.0 --locked --target-dir "$HOME/.cache/edamame-ci/cargo-deb-target"
+          bash .github/scripts/repository_keys_file.sh target/repository/repository_keys.sh
           echo "Packaging .deb with cargo deb..."
           variant=()
           if [[ "${MATRIX_TARGET}" == "aarch64-unknown-linux-gnu" ]]; then
@@ -652,8 +658,12 @@ jobs:
           (umask 077 && printf '%s' "$GPG_PASSPHRASE" > "$GPG_PASSPHRASE_FILE")
           echo "$GPG_PRIVATE_KEY_B64" | base64 -d | gpg --batch --yes --passphrase-file "$GPG_PASSPHRASE_FILE" --import
 
-          # Get the key ID (last 16 characters of the fingerprint)
-          KEY_ID=$(gpg --list-secret-keys --keyid-format LONG | grep sec | awk '{print $2}' | cut -d'/' -f2)
+          # The key ID (last 16 characters of the fingerprint). The secret
+          # holds two keys while the repository changes its key.
+          SIGN=()
+          for id in $(gpg --list-secret-keys --keyid-format LONG | grep sec | awk '{print $2}' | cut -d'/' -f2); do
+            SIGN+=("--sign=$id")
+          done
 
           # Install deb-s3 (a pinned version: this step holds the repository signing key)
           sudo gem install deb-s3 -v 26.1.0
@@ -676,7 +686,7 @@ jobs:
           # Upload .deb files to S3 with explicit GPG signing
           deb-s3 upload --bucket edamame --prefix repo \
             "$DEB_PATH" \
-            --sign=$KEY_ID \
+            "${SIGN[@]}" \
             --gpg-options="--batch --pinentry-mode loopback --passphrase-file $GPG_PASSPHRASE_FILE" \
             --suite stable \
             --origin edamame.tech

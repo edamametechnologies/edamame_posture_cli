@@ -331,7 +331,7 @@ jobs:
           arch="ARCH_PLACEHOLDER"
           license="Apache-2.0 AND LicenseRef-EDAMAME"
           options="!check"
-          install="$pkgname.post-install $pkgname.pre-deinstall"
+          install="$pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall"
           
           package() {
               install -Dm755 "$startdir/edamame_posture" "$pkgdir/usr/bin/edamame_posture"
@@ -339,15 +339,28 @@ jobs:
               install -Dm755 "$startdir/edamame_posture.init" "$pkgdir/etc/init.d/edamame_posture"
               install -Dm600 "$startdir/edamame_posture.conf" "$pkgdir/etc/edamame_posture.conf"
               install -Dm644 "$startdir/third-party-notices.txt" "$pkgdir/usr/share/licenses/$pkgname/third-party-notices.txt"
+              install -Dm644 "$startdir/repository_keys.sh" "$pkgdir/usr/share/edamame_posture/repository_keys.sh"
           }
           EOF
           
+          # First, in both: the signing keys of the package repositories on
+          # this host.
           cat > edamame-posture.post-install << 'EOF'
           #!/bin/sh
+          sh /usr/share/edamame_posture/repository_keys.sh || true
           if ! rc-update show default 2>/dev/null | grep -q "edamame_posture"; then
               rc-update add edamame_posture default 2>/dev/null || true
           fi
           rc-service edamame_posture start 2>/dev/null || true
+          exit 0
+          EOF
+
+          # apk replaces the program and leaves the daemon running: without
+          # the restart the host answers with the version it had.
+          cat > edamame-posture.post-upgrade << 'EOF'
+          #!/bin/sh
+          sh /usr/share/edamame_posture/repository_keys.sh || true
+          rc-service --ifstarted edamame_posture restart 2>/dev/null || true
           exit 0
           EOF
 
@@ -372,6 +385,7 @@ jobs:
           cp "$WORKSPACE_PATH/alpine/edamame_posture.init" ./edamame_posture.init
           cp "$WORKSPACE_PATH/linux/edamame_posture.conf" ./edamame_posture.conf
           cp "$WORKSPACE_PATH/target/notices/third-party-notices.txt" ./third-party-notices.txt
+          bash "$WORKSPACE_PATH/.github/scripts/repository_keys_file.sh" "$PWD/repository_keys.sh"
           
           # Setup abuild key
           mkdir -p "$HOME/.abuild"

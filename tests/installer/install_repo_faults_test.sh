@@ -11,8 +11,7 @@
 # where install.sh has check_existing_installation.
 #
 # The cases are numbered. Those named R assert what the block must do in a
-# fault; those named G pin a state install_repo_test.sh does not assert. R6
-# is a known limitation: it is reported and not counted as a failure.
+# fault; those named G pin a state install_repo_test.sh does not assert.
 #
 # The cases that run the block (R4, R5, G1, G2, G4) run twice: once with
 # $SUDO empty, as the installer runs as root, once through a stand-in for
@@ -40,7 +39,6 @@ PIPE_SH="${PIPE_SH:-sh}"
 
 PASS=0
 FAIL=0
-LIMITS=0
 # PASS_LABEL names the second run of the cases. An assertion that comes after
 # two privileged commands were alive at once fails, and names them
 # (ONE_AT_A_TIME_SUDO).
@@ -62,7 +60,6 @@ not_ok() {
     fi
     printf 'FAIL - %s%s\n' "$PASS_LABEL" "$1"
 }
-known_limit() { LIMITS=$((LIMITS + 1)); printf 'limit - %s%s (a known limitation, not counted as a failure)\n' "$PASS_LABEL" "$1"; }
 assert_eq() {
     if [ "$2" = "$3" ]; then ok "$1"; else not_ok "$1 (expected [$3], got [$2])"; fi
 }
@@ -401,8 +398,7 @@ SUDO=""
 #     inside a function is a syntax error and nothing runs. A cut between two
 #     functions is a complete script that does nothing: it must not end with
 #     status 0, or the caller believes the product is installed.
-#     R6 is a known limitation, until the whole script is one function
-#     called on its last line, which is not a change of the block.
+#     install_truncated_test.sh cuts the installer everywhere else.
 # =============================================================================
 _doc_start=$(grep -n "base64 -d <<'EDAMAME_EMBEDDED_KEY'" "$INSTALL_SH" | cut -d: -f1)
 _fn_end=$(awk -v s="$_doc_start" 'NR > s && /^}$/ { print NR; exit }' "$INSTALL_SH")
@@ -422,16 +418,8 @@ assert_ne "G6 cut after the here-document's last line ($PIPE_SH): the shell refu
 head -n "$_fn_end" "$INSTALL_SH" > "$CUT"
 (cd "$WORK" && "$PIPE_SH" < "$CUT" > "$OUT" 2>&1)
 RC=$?
-if [ "$RC" -ne 0 ]; then
-    ok "R6 cut between two functions of the block ($PIPE_SH): the run does not end with status 0"
-else
-    known_limit "R6 cut between two functions of the block ($PIPE_SH): the run ends with status 0"
-fi
-if [ -s "$OUT" ]; then
-    ok "R6 cut between two functions of the block ($PIPE_SH): and it says so"
-else
-    known_limit "R6 cut between two functions of the block ($PIPE_SH): and nothing is said"
-fi
+assert_ne "R6 cut between two functions of the block ($PIPE_SH): the run does not end with status 0" "$RC" "0"
+assert_eq "R6 cut between two functions of the block ($PIPE_SH): and it says so" "$(grep -c 'is not complete (the download was cut)' "$OUT")" "1"
 
 # =============================================================================
 # G5. The embedded text and its delimiter: the delimiter is not a line of
@@ -442,7 +430,7 @@ _body="$WORK/body"
 sed -n "$((_doc_start + 1)),$((_fn_end - 2))p" "$INSTALL_SH" > "$_body"
 assert_eq "G5 the base64 body: 31 lines, none longer than 76, only the alphabet" \
     "$(wc -l < "$_body" | tr -d ' '):$(awk 'length($0) > 76' "$_body" | wc -l | tr -d ' '):$(tr -d 'A-Za-z0-9+/=\n' < "$_body" | wc -c | tr -d ' ')" "31:0:0"
-assert_eq "G5 the delimiter closes each here-document once" "$(grep -c -x 'EDAMAME_EMBEDDED_KEY' "$BLOCK")" "2"
+assert_eq "G5 the delimiter closes each here-document once" "$(grep -c -x 'EDAMAME_EMBEDDED_KEY' "$BLOCK")" "3"
 assert_eq "G5 install.sh has no carriage return" "$(tr -cd '\r' < "$INSTALL_SH" | wc -c | tr -d ' ')" "0"
 
 assert_eq "no case reached a package manager, a download tool or gpg" "$(cat "$CALL_LOG")" ""
@@ -483,6 +471,8 @@ if grep -q '^check_existing_installation() {$' "$INSTALL_SH"; then
     credentials_provided() { return 1; }
     service_agentic_update_pending() { return 1; }
     agentic_requested() { return 1; }
+    PACKAGED_BIN="$MOCK_BIN/edamame_posture"
+    binary_fit_for_root() { [ "$1" = "$PACKAGED_BIN" ]; }
     call() {
         if "$@" > "$OUT" 2>&1; then RC=0; else RC=$?; fi
         set +e
@@ -521,5 +511,5 @@ if grep -q '^check_existing_installation() {$' "$INSTALL_SH"; then
     assert_absent "G8 repository in a stanza that is switched off: nothing is written" "$EDAMAME_APT_LIST"
 fi
 
-printf '\n%d passed, %d failed, %d known limitations\n' "$PASS" "$FAIL" "$LIMITS"
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

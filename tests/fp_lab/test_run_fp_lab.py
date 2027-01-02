@@ -14,6 +14,8 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -235,6 +237,43 @@ class Verdict(unittest.TestCase):
         verdict, _code, undelivered = lab.run_verdict(cases)
         self.assertEqual(lab.result_line(verdict, cases, undelivered),
                          "RESULT: INCOMPLETE (no claude_code or codex case was delivered)")
+
+
+class LanSshHost(unittest.TestCase):
+    """The host the LAN SSH scenario looks at: without one it never ran."""
+
+    HOSTS = ("# name leg target key\n"
+             "one linux lab@192.0.2.11 ~/.ssh/a key\n"
+             "two macos lab@two.example\n")
+
+    def ask(self, name, hosts=HOSTS, given=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hosts"
+            if hosts is not None:
+                path.write_text(hosts)
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "FP_LAB_HOSTS": str(path)}
+            if given is not None:
+                env["FP_LAB_LAN_SSH_HOST"] = given
+            done = subprocess.run(["bash", "-euc", 'source "$1"; lab_lan_ssh_host "$2"', "-",
+                                   str(HERE / "lab_hosts.sh"), name],
+                                  env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_another_host_of_the_file_is_taken(self):
+        self.assertEqual(self.ask("one"), "two.example")
+        self.assertEqual(self.ask("two"), "192.0.2.11")
+
+    def test_the_operators_choice_comes_first(self):
+        self.assertEqual(self.ask("one", given="nas.example"), "nas.example")
+
+    def test_no_other_host_leaves_the_scenario_out(self):
+        self.assertEqual(self.ask("one", hosts="one linux lab@192.0.2.11\n"), "")
+        self.assertEqual(self.ask("one", hosts=None), "")
+
+    def test_only_an_address_reaches_the_remote_script(self):
+        self.assertEqual(self.ask("one", given="x; touch /tmp/y"), "")
+        self.assertEqual(self.ask("one", given="-oProxyCommand=x"), "")
 
 
 class PlannedAgents(unittest.TestCase):

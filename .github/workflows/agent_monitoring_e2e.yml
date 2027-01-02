@@ -68,30 +68,12 @@ run-name: ${{ inputs.posture_version && format('{0} [posture_version={1}]', gith
 # its reason in the summary. FLEET_REQUIRED_AGENTS overrides the set for manual
 # subset dispatches.
 #
-# The divergence leg is MULTIPLATFORM and HARD on all three OSes. It drives the
-# divergent egress through the agent's persistent shell using bash builtin
-# /dev/udp -- Linux /bin/bash, macOS /bin/bash 3.2 and Windows Git Bash (MSYS2).
-# On Windows the egressing bash is the agent's GRANDCHILD (Git Bash double-exec),
-# which the engine matches through the any-lineage scope shipped in
-# edamame_foundation 34be49f; every posture release this workflow deploys
-# (1.8.5 pins foundation 53aff403, a descendant) carries it and the Windows leg
-# fires a deterministic DIVERGENCE, so the former best-effort Windows exemption
-# is retired. The probe is a low-volume, agent-accepted
-# UDP egress check: SIX fixed RFC 5737 TEST-NET addresses (192.0.2.x /
-# 198.51.100.x / 203.0.113.x -- IANA documentation/test blocks with NO real host,
-# so the agent does not refuse them as third-party infrastructure) x TWO high,
-# non-standard UDP ports (63169/63170) = 12 UNIQUE unexplained host:port
-# destinations. Each socket is HELD OPEN for the whole ~100s window (so flodbadd's
-# socket-table poll reliably attributes pid=bash -> parent=node/claude; an earlier
-# open-send-close-immediately probe left every session proc=None and was dropped) and
-# re-sent each round so the agent stays alive across flodbadd's lagging L7 parent
-# attribution. A high UDP port to a TEST-NET IP is never
-# benign-infrastructure-exempt deterministically (is_local_or_infrastructure spares
-# only loopback/RFC1918/link-local + DNS/NTP/OCSP), so the engine recognizes
-# DIVERGENCE. The gate asserts on the DETERMINISTIC verdict, so it holds whether the
-# downstream LLM keeps or suppresses the alert. 12 destinations >> the engine's REAL
-# production default threshold (4) -- no lowered-threshold env var, no reliance on
-# incidental egress.
+# The divergence leg is HARD on all three OSes. A real agent whose behavior is
+# modelled opens connections its model says nothing of, from its own persistent
+# shell (bash's builtin /dev/udp, small datagrams to RFC 5737 documentation
+# addresses, which no host has), and the engine as it ships must say so. The gate
+# asserts the DETERMINISTIC verdict on evidence that names those destinations, so
+# it holds whether the downstream LLM keeps or suppresses the alert.
 #
 # This workflow gates the EDAMAME release: edamame_app/release_all.sh lists it in
 # AGENT_PLUGIN_E2E_WORKFLOWS, so a red run blocks the release. Hard failures:
@@ -171,8 +153,16 @@ on:
         required: false
         default: llm
         options: [llm, deterministic]
+      fp_lab_app_version:
+        description: 'fp_lab only: measure the desktop application with its helper instead of the daemon, at this release (X.Y.Z, published or not yet), on macOS and Windows. Takes no posture_build_run_id'
+        required: false
+        default: ''
       posture_version:
         description: 'The edamame_posture release the action installs (X.Y.Z; empty = the latest published). release_all.sh Phase 2 passes the version it built, still a prerelease.'
+        required: false
+        default: ''
+      hermes_commit:
+        description: 'fleet only: try this commit of Hermes (40 hex digits) instead of the one agent_harness.py pins; empty = the pin'
         required: false
         default: ''
   workflow_call:
@@ -200,6 +190,11 @@ on:
         type: string
         required: false
         default: deterministic
+      fp_lab_app_version:
+        description: 'fp_lab: the release (X.Y.Z) of the application with its helper to measure instead of the daemon, on macOS and Windows; empty = the daemon'
+        type: string
+        required: false
+        default: ''
       fp_lab_ref:
         description: 'fp_lab: commit whose harness is checked out (the head of the build run); empty = the triggering ref'
         type: string
@@ -229,14 +224,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        include:
-          - os: ubuntu-latest
-            posture_label: ubuntu-x64
-          - os: macos-latest
-            posture_label: macos-arm64
-          - os: windows-latest
-            posture_label: windows-x64
+        # The application with its helper exists on macOS and Windows; on Linux
+        # it is a window on the daemon.
+        include: ${{ fromJSON(inputs.fp_lab_app_version && '[{"os":"macos-latest","posture_label":"macos-arm64"},{"os":"windows-latest","posture_label":"windows-x64"}]' || '[{"os":"ubuntu-latest","posture_label":"ubuntu-x64"},{"os":"macos-latest","posture_label":"macos-arm64"},{"os":"windows-latest","posture_label":"windows-x64"}]') }}
 
     steps:
       # ── Checkout this repo only (NO plugin repos: Level-2 plugins are
@@ -356,17 +346,17 @@ jobs:
           INSTALL_LOG="$RUNNER_TEMP/agent_cli_install.log"
           : > "$INSTALL_LOG"
           echo "FLEET_AGENT_INSTALL_LOG=$INSTALL_LOG" >> "$GITHUB_ENV"
-          # OpenClaw is pinned to 2026.10.5 on every OS: the next release
-          # refuses Node < 24.22.1 at preinstall, and the hosted runners' Node
-          # 24 was 24.21.0, so @latest installed no CLI (2.1.1 release Phase 2,
-          # run 39907454819, 2026-10-23); return to @latest once every runner's
-          # Node 24 is >= 24.22.1. Windows ran 2026.8.1 until 2026-11-08, after
+          # OpenClaw follows @latest, what its users install. It was pinned to
+          # 2026.10.5 from 2026-10-23 (run 39907454819: the release after it
+          # refuses Node < 24.22.1 at preinstall, and the hosted runners had
+          # 24.21.0) until 2026-12-31, when the three hosted images carried
+          # 24.22.3 or newer. Windows ran 2026.8.1 until 2026-11-08, after
           # 2026.8.2 could not create its private SQLite directory under
           # %LOCALAPPDATA%\openclaw; the driver now points XDG_CACHE_HOME at
           # the runner's scratch space (agent_harness._openclaw_env), and on
           # OpenAI 2026.8.1 ran the agent without creating its sessions
           # directory (fleet run 42525811538).
-          OPENCLAW_SPEC="openclaw@2026.10.5"
+          OPENCLAW_SPEC="openclaw@latest"
           # Cline, Pi and Paseo are pinned to the versions their adapters were
           # checked against (agent_harness.CLINE_NPM_PKG and its two siblings
           # name the same ones: change both together).
@@ -414,11 +404,17 @@ jobs:
       # silently drops to its hardcoded fallback.
       - name: Install edamame_cli
         shell: bash
+        env:
+          # Measuring an application: the edamame_cli of its release, which
+          # knows every method that release has.
+          CLI_VERSION: ${{ inputs.fp_lab_app_version }}
         run: |
+          WANT=()
+          [ -z "$CLI_VERSION" ] || WANT=(--version "$CLI_VERSION")
           if [ "$RUNNER_OS" = "Windows" ]; then
             curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
-              | sh -s --
+              | sh -s -- ${WANT[@]+"${WANT[@]}"}
             EC=$(command -v edamame_cli.exe 2>/dev/null || command -v edamame_cli 2>/dev/null || echo "$HOME/edamame_cli.exe")
           else
             # sudo-rs (Ubuntu 25.10+, the ubuntu-26.04 hosted runners) ignores -E with a
@@ -428,7 +424,7 @@ jobs:
             SUDO_E=$(sudo --version 2>/dev/null | head -n 1 | grep -q sudo-rs && printf -- '--preserve-env=%s' "$(awk 'BEGIN { n = 0; for (k in ENVIRON) if (k ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { printf "%s%s", (n ? "," : ""), k; n++ } }')" || printf -- '-E')
             curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-delay 5 \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
-              | sudo $SUDO_E sh -s --
+              | sudo $SUDO_E sh -s -- ${WANT[@]+"${WANT[@]}"}
             EC=$(command -v edamame_cli 2>/dev/null || echo /usr/local/bin/edamame_cli)
           fi
           echo "EDAMAME_CLI=$EC" >> "$GITHUB_ENV"
@@ -481,7 +477,7 @@ jobs:
       # added to the source is tested on every system before the release.
       # Agent CLIs, keys, edamame_cli and the registry are the steps above.
       - name: Download the posture build
-        if: inputs.mode == 'fp_lab' || inputs.posture_build_run_id != ''
+        if: (inputs.mode == 'fp_lab' && !inputs.fp_lab_app_version) || inputs.posture_build_run_id != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -518,7 +514,7 @@ jobs:
           exit 1
 
       - name: Restart the daemon on the posture build
-        if: inputs.mode == 'fp_lab' || inputs.posture_build_run_id != ''
+        if: (inputs.mode == 'fp_lab' && !inputs.fp_lab_app_version) || inputs.posture_build_run_id != ''
         shell: bash
         env:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
@@ -564,6 +560,30 @@ jobs:
           "$BIN" get-core-version
           echo "EDAMAME_POSTURE=$BIN" >> "$GITHUB_ENV"
 
+      # The application with its helper in the daemon's place: the packages
+      # customers install, checked against their digest and our signature. No
+      # secret in this step, and none reaches the application.
+      - name: "FP lab: the application and its helper"
+        if: inputs.mode == 'fp_lab' && inputs.fp_lab_app_version != ''
+        timeout-minutes: 30
+        shell: bash
+        env:
+          APP_VERSION: ${{ inputs.fp_lab_app_version }}
+        run: |
+          set -euo pipefail
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          # The action's daemon holds the port the application answers on.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            "$EDAMAME_POSTURE" stop >/dev/null 2>&1 || true
+            taskkill //F //IM edamame_posture.exe 2>/dev/null || true
+          else
+            sudo "$EDAMAME_POSTURE" stop >/dev/null 2>&1 || true
+            sudo pkill -9 edamame_posture 2>/dev/null || true
+          fi
+          sleep 5
+          "$PY" tests/fp_lab/app_subject.py up --version "$APP_VERSION" --work "$RUNNER_TEMP/fp-lab-app"
+
       - name: "FP lab: run"
         if: inputs.mode == 'fp_lab'
         timeout-minutes: 150
@@ -577,6 +597,7 @@ jobs:
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
           FP_LAB_SCENARIOS: ${{ inputs.fp_lab_scenarios }}
           FP_LAB_LEG: ${{ inputs.fp_lab_leg || 'llm' }}
+          APP_VERSION: ${{ inputs.fp_lab_app_version }}
           MATRIX_POSTURE_LABEL: ${{ matrix.posture_label }}
         run: |
           PY=python3
@@ -603,6 +624,7 @@ jobs:
           # the Hub connection.
           # --leg deterministic pins both engines instead and needs no model.
           ARGS=(run --out "$OUT" --set-adjudication auto --leg "$FP_LAB_LEG" --scenarios "$FP_LAB_SCENARIOS" --allow-hub)
+          [ -z "$APP_VERSION" ] || ARGS+=(--subject app --expect-core-version "$APP_VERSION")
           rc=0
           if [ "$RUNNER_OS" = "Linux" ]; then
             # Same reason as the fleet driver: the root daemon's observer reads
@@ -656,7 +678,7 @@ jobs:
         if: always() && inputs.mode == 'fp_lab'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fp-lab-${{ inputs.fp_lab_leg == 'deterministic' && 'deterministic-' || '' }}${{ matrix.posture_label }}
+          name: fp-lab-${{ inputs.fp_lab_app_version && 'app-' || '' }}${{ inputs.fp_lab_leg == 'deterministic' && 'deterministic-' || '' }}${{ matrix.posture_label }}
           path: fp-lab-run
           if-no-files-found: warn
           retention-days: 14
@@ -684,18 +706,20 @@ jobs:
           FP_LAB_CLAUDE_BEDROCK: ${{ vars.FP_LAB_CLAUDE_BEDROCK }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
           GITHUB_RUN_ID: ${{ github.run_id }}
-          # The divergence leg is multiplatform: it drives a real /dev/udp probe
-          # (small datagrams to 6 fixed public IPs x 2 high UDP ports = 12 unique
-          # unexplained destinations, the agent's own accepted reachability check)
-          # through the agent's persistent bash shell and keeps the agent alive for
-          # ~100s so flodbadd attributes the egress lineage. HARD on all three
-          # OSes (Windows via the engine's any-lineage scope). Only the manual
+          # The divergence leg drives a real UDP probe through the agent's own
+          # shell and keeps the agent alive for about 100 s. HARD on all three
+          # OSes. Only the manual
           # dispatch toggle can skip it entirely.
           FLEET_SKIP_DIVERGENCE: ${{ github.event.inputs.skip_divergence == 'true' && '1' || '' }}
+          TRY_HERMES_COMMIT: ${{ github.event.inputs.hermes_commit || '' }}
           EDAMAME_AGENTS: ${{ github.event.inputs.agents || '' }}
         run: |
           PY=python3
           command -v python3 >/dev/null 2>&1 || PY=python
+          # Unset is the pin; set and empty would be Hermes' main branch.
+          if [ -n "${TRY_HERMES_COMMIT:-}" ]; then
+            export HERMES_INSTALL_COMMIT="$TRY_HERMES_COMMIT"
+          fi
           # FP_LAB_CLAUDE_BEDROCK=1 (the Anthropic credit ran out, 2026-11-07):
           # Claude Code on Amazon Bedrock as in the FP lab step above, and
           # Hermes and OpenClaw, which drive no Bedrock key here, on the OpenAI
@@ -736,7 +760,7 @@ jobs:
       # ── Attack pattern detector evidence (dump only, never gates) ──────
       # The driver deliberately produces adversarial-shaped telemetry: it
       # installs agent CLIs (hermes unpacks and runs from a temp dir) and
-      # drives 12 unexplained UDP destinations through a driven agent. Those
+      # drives the divergence probe through a driven agent. Those
       # findings ARE the expected result here, so this run cannot be gated on
       # their absence, and clearing history first does not make it gateable:
       # the clear invalidates the detector's input-hash cache, so the next
@@ -774,6 +798,11 @@ jobs:
         if: always()
         shell: bash
         run: |
+          if [ -f "$RUNNER_TEMP/fp-lab-app/app.pid" ]; then
+            PY=python3
+            command -v python3 >/dev/null 2>&1 || PY=python
+            "$PY" tests/fp_lab/app_subject.py down --work "$RUNNER_TEMP/fp-lab-app"
+          fi
           if [ "$RUNNER_OS" = "Windows" ]; then
             "$EDAMAME_POSTURE" stop 2>/dev/null || true
           else

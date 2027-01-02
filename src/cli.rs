@@ -364,6 +364,11 @@ pub fn build_cli() -> Command {
             .about("Print the agent kill switch status of the running daemon as JSON: the two modes as set and as in force, who holds them, the agents the AI policy names and the recent stops"),
     )
     .subcommand(
+        Command::new("background-get-privacy")
+            .alias("get-privacy")
+            .about("Show what the running daemon shares with EDAMAME and with the Hub: usage statistics, crash reports, and which details of the AI checks, with who decided it"),
+    )
+    .subcommand(
         Command::new(crate::kill_switch::RELEASE_ALL_COMMAND)
             .about("Make every AI agent program the agent kill switch quarantined runnable again; requires admin privileges. The package's removal runs it. A running daemon whose policy trigger is at quarantine applies it again: stop it first, or change the mode"),
     )
@@ -587,6 +592,19 @@ pub fn build_cli() -> Command {
             .arg(
                 arg!([REPORT_ID] "Explicit report_id to fetch (overrides --latest)")
                     .required(false)
+                    .value_parser(clap::value_parser!(String)),
+            ),
+    )
+    .subcommand(
+        Command::new("background-attack-pattern-finding-details")
+            .alias("attack-pattern-finding-details")
+            .about(
+                "Print one attack pattern finding with the detector input it was graded from \
+                 (JSON, credentials redacted), whichever pass raised it",
+            )
+            .arg(
+                arg!(<FINDING_KEY> "Finding key, as attack-pattern-findings lists it")
+                    .required(true)
                     .value_parser(clap::value_parser!(String)),
             ),
     )
@@ -1281,8 +1299,16 @@ pub fn read_pin_file(path: &std::path::Path) -> Result<String, String> {
 /// environment (`--accept-managed-config`).
 pub const ACCEPT_MANAGED_CONFIG_ENV: &str = "EDAMAME_ACCEPT_MANAGED_CONFIG";
 
+/// The file that holds the LLM API key, read by the daemon itself, so that the
+/// key is not in its environment (`--llm-api-key-file`, `llm_key`).
+pub const LLM_API_KEY_FILE_ENV: &str = "EDAMAME_LLM_API_KEY_FILE";
+
 /// Environment variable carrying a Hub enrollment token (MDM deployment).
 pub const ENROLLMENT_TOKEN_ENV: &str = "EDAMAME_ENROLLMENT_TOKEN";
+/// How `background-start-disconnected` tells the daemon it starts to open no
+/// connection to EDAMAME's services: set by that command only, removed by the
+/// other starts and by the daemon once read.
+pub const DISCONNECTED_ENV: &str = "EDAMAME_POSTURE_DISCONNECTED";
 
 /// The Hub enrollment token of a start command, from
 /// `--enrollment-token-file`, `EDAMAME_ENROLLMENT_TOKEN` or
@@ -1338,6 +1364,15 @@ fn read_secret_file(path: &std::path::Path, what: &str) -> Result<String, String
     Ok(value)
 }
 
+fn llm_api_key_file_arg() -> Arg {
+    Arg::new("llm_api_key_file")
+        .long("llm-api-key-file")
+        .value_name("PATH")
+        .help("Read the LLM API key from this file (first line), which keeps it out of the daemon's environment; the file is used also when EDAMAME_LLM_API_KEY is set. Only the daemon's account may have access to it (chmod 600; on Windows, SYSTEM and the Administrators): any other file is refused. A systemd credential works")
+        .env(LLM_API_KEY_FILE_ENV)
+        .value_parser(clap::value_parser!(std::ffi::OsString))
+}
+
 fn start_common_args() -> Vec<Arg> {
     let mut args = vec![
         Arg::new("user")
@@ -1389,6 +1424,7 @@ fn start_common_args() -> Vec<Arg> {
             .help("EDAMAME Portal LLM API key for the security assistant (edamame provider)")
             .env("EDAMAME_LLM_API_KEY")
             .value_parser(clap::value_parser!(String)),
+        llm_api_key_file_arg(),
         Arg::new("accept_managed_config")
             .long("accept-managed-config")
             .value_name("always|sha256:FINGERPRINT")
@@ -1463,14 +1499,12 @@ fn start_common_args() -> Vec<Arg> {
             .help("Export agentic action history to EDAMAME Portal")
             .env("EDAMAME_EXPORT_TO_PORTAL")
             .action(ArgAction::SetTrue),
-        Arg::new("export_ai_failure_details")
-            .long("export-ai-failure-details")
-            .help("Force export of structured AI check failure details to Hub (Intune/managed fleets)")
-            .env("EDAMAME_EXPORT_AI_FAILURE_DETAILS")
-            .action(ArgAction::SetTrue),
     ];
+    args.extend(crate::ai_export::start_args());
+    args.extend(crate::report_opt_outs::start_args());
     // The agent kill switch: the same two flags on every start command.
     args.extend(crate::kill_switch::start_args());
+    args.push(crate::name_lookup::start_arg());
     args
 }
 
@@ -1483,6 +1517,7 @@ fn disconnected_start_args() -> Vec<Arg> {
             .help("EDAMAME Portal LLM API key for the security assistant (edamame provider)")
             .env("EDAMAME_LLM_API_KEY")
             .value_parser(clap::value_parser!(String)),
+        llm_api_key_file_arg(),
         Arg::new("network_scan")
             .long("network-scan")
             .alias("lan-scan")
@@ -1544,14 +1579,12 @@ fn disconnected_start_args() -> Vec<Arg> {
             .help("Export agentic action history to EDAMAME Portal")
             .env("EDAMAME_EXPORT_TO_PORTAL")
             .action(ArgAction::SetTrue),
-        Arg::new("export_ai_failure_details")
-            .long("export-ai-failure-details")
-            .help("Force export of structured AI check failure details to Hub (Intune/managed fleets)")
-            .env("EDAMAME_EXPORT_AI_FAILURE_DETAILS")
-            .action(ArgAction::SetTrue),
     ];
+    args.extend(crate::ai_export::start_args());
+    args.extend(crate::report_opt_outs::start_args());
     // The agent kill switch: the same two flags on every start command.
     args.extend(crate::kill_switch::start_args());
+    args.push(crate::name_lookup::start_arg());
     args
 }
 
@@ -1782,6 +1815,24 @@ mod tests {
                 .map(String::as_str),
             Some("edm_live_test123abc")
         );
+    }
+
+    #[test]
+    #[serial_test::serial(process_env)]
+    fn a_findings_details_are_asked_by_key() {
+        let matches = build_cli()
+            .try_get_matches_from([
+                "edamame_posture",
+                "attack-pattern-finding-details",
+                "vuln:abc",
+            ])
+            .expect("the short name parses");
+        let (name, sub) = matches.subcommand().unwrap();
+        assert_eq!(name, "background-attack-pattern-finding-details");
+        assert_eq!(sub.get_one::<String>("FINDING_KEY").unwrap(), "vuln:abc");
+        assert!(build_cli()
+            .try_get_matches_from(["edamame_posture", "attack-pattern-finding-details"])
+            .is_err());
     }
 
     #[test]

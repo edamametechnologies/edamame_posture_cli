@@ -435,6 +435,107 @@ class Floor(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+class Environments(unittest.TestCase):
+    """An agent CLI finds its own key in its environment and no other secret."""
+
+    SECRETS = {
+        "EDAMAME_LLM_API_KEY": "s1",
+        "OPENAI_API_KEY": "s2",
+        "ANTHROPIC_API_KEY": "s3",
+        "AWS_BEARER_TOKEN_BEDROCK": "s4",
+        "GITHUB_TOKEN": "s5",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "s6",
+        "AWS_ACCESS_KEY_ID": "s7",
+        "EDAMAME_POSTURE_PIN": "s8",
+        "GITHUB_ENV": "s9",
+    }
+    def test_only_a_commit_reaches_the_installer_s_command(self):
+        pin = agent_harness.HERMES_PINNED_COMMIT
+        self.assertEqual(agent_harness.hermes_commit({}), pin)
+        self.assertEqual(agent_harness.hermes_commit({"HERMES_INSTALL_COMMIT": ""}), "")
+        self.assertEqual(agent_harness.hermes_commit({"HERMES_INSTALL_COMMIT": "a" * 40}), "a" * 40)
+        for bad in ("main", "v1.1.2", "a" * 39, pin + "; id", "$(id)"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                agent_harness.hermes_commit({"HERMES_INSTALL_COMMIT": bad})
+
+    KEPT = {"AWS_REGION": "k1", "HERMES_PROVIDER": "k2", "CLAUDE_CODE_USE_BEDROCK": "1"}
+
+    def environment_of(self, env: dict | None) -> dict:
+        code = "import json, os; print(json.dumps(dict(os.environ)))"
+        with mock.patch.dict(os.environ, {**self.SECRETS, **self.KEPT}):
+            with mock.patch.object(agent_harness, "log"), contextlib.redirect_stdout(io.StringIO()) as said:
+                agent_harness.run_cmd([sys.executable, "-c", code], None, env, 30)
+        return json.loads(said.getvalue())
+
+    def test_a_program_gets_no_secret_of_the_job(self) -> None:
+        seen = self.environment_of(None)
+        self.assertEqual({name for name in self.SECRETS if name in seen}, set())
+        self.assertEqual({name: seen.get(name) for name in self.KEPT}, self.KEPT)
+        self.assertIn("PATH", {name.upper() for name in seen})
+
+    def test_a_driver_gives_its_agent_its_key(self) -> None:
+        seen = self.environment_of({"OPENAI_API_KEY": "own"})
+        self.assertEqual({n: seen[n] for n in self.SECRETS if n in seen}, {"OPENAI_API_KEY": "own"})
+
+    def test_every_claude_driver_names_the_key_it_needs(self) -> None:
+        for bedrock, wanted in (("1", "AWS_BEARER_TOKEN_BEDROCK"), ("", "ANTHROPIC_API_KEY")):
+            with mock.patch.dict(os.environ, {**self.SECRETS, "CLAUDE_CODE_USE_BEDROCK": bedrock}):
+                with mock.patch.object(agent_harness, "cli_path", return_value="claude"), mock.patch.object(
+                    agent_harness, "run_cmd", return_value=0
+                ) as run:
+                    agent_harness.drive_claude_code(Path("/tmp"), "p", 1, False, None)
+                    given = run.call_args.args[2]
+                paseo = agent_harness._claude_env() or {}
+            for env in (given, paseo):
+                self.assertEqual({n for n in self.SECRETS if n in env}, {wanted})
+
+    def test_the_portal_key_is_on_no_command_line(self) -> None:
+        import _edamame_cli
+
+        answer = mock.Mock(returncode=0, stdout="> Result: true\n> ", stderr="")
+        with mock.patch.dict(os.environ, {"EDAMAME_LLM_API_KEY": "edm_secret"}), mock.patch.object(
+            _edamame_cli, "find_cli_binary", return_value="edamame_cli"
+        ), mock.patch.object(_edamame_cli.subprocess, "run", return_value=answer) as run, mock.patch.object(
+            agent_harness, "log"
+        ) as log:
+            agent_harness.ensure_daemon_llm_provider()
+        self.assertIn("edm_secret", " ".join(str(c.kwargs.get("input")) for c in run.call_args_list))
+        self.assertNotIn("edm_secret", str([c.args for c in run.call_args_list]) + str(log.call_args_list))
+
+
+class Divergence(unittest.TestCase):
+    """The divergence leg passes on the probe, never on something else."""
+
+    @staticmethod
+    def verdict(*rows: tuple[str, str], final: str = "Divergence", deterministic: str = "Divergence") -> dict:
+        return {
+            "verdict": final,
+            "deterministic_verdict": deterministic,
+            "evidence": [{"category": c, "description": d} for c, d in rows],
+        }
+
+    def test_the_probe_in_the_evidence_passes(self) -> None:
+        for category in fleet.DIVERGENCE_OK_CATEGORIES:
+            row = (category, f"{fleet.PROBE_IPS[0]}:{fleet.PROBE_PORTS[0]}")
+            for final in ("Divergence", "Clean"):
+                fired, categories, named = fleet.divergence_on_probe(self.verdict(row, final=final))
+                self.assertEqual((fired, categories, named), (True, {category}, {row[1]}))
+
+    def test_a_divergence_on_something_else_does_not(self) -> None:
+        for row in (
+            ("correlation:not_expected", "api.example.com:443"),
+            ("correlation:unexplained", "192.0.2.11:63169"),
+            ("correlation:unexplained", "192.0.2.1:631690"),
+            ("policy:no_network", "192.0.2.1:63169"),
+        ):
+            self.assertFalse(fleet.divergence_on_probe(self.verdict(row))[0], row)
+
+    def test_a_clean_verdict_does_not(self) -> None:
+        row = ("correlation:unexplained", "192.0.2.1:63169")
+        self.assertFalse(fleet.divergence_on_probe(self.verdict(row, final="Clean", deterministic="Clean"))[0])
+        self.assertFalse(fleet.divergence_on_probe({})[0])
+
+
 class Prompts(unittest.TestCase):
     def test_a_prompt_survives_a_command_file_of_windows(self) -> None:
         for prompt in (agent_harness.WORK_PROMPT, agent_harness.FOLLOW_UP_PROMPT):

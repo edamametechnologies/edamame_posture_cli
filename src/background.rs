@@ -163,8 +163,14 @@ pub(crate) trait SessionGateReads {
 pub(crate) enum AnomalyModel {
     /// Still warming up (about 180 s and 200 samples after the capture
     /// starts, or after a filter change resets it): no session was judged
-    /// anomalous or normal yet. How far it is, as the daemon reports it.
-    WarmingUp(String),
+    /// anomalous or normal yet.
+    WarmingUp {
+        /// How far it is, as the daemon reports it.
+        progress: String,
+        /// Until when it learns, as far as that can be told
+        /// (`learning_until`).
+        until: String,
+    },
     /// Trained: the sessions are judged.
     Ready,
 }
@@ -176,6 +182,7 @@ impl AnomalyModel {
         is_running: bool,
         warm_up_active: bool,
         progress: &WarmUpProgressAPI,
+        now: crate::gate_scope::UtcTime,
     ) -> Result<Self, String> {
         if !is_running {
             return Err("the daemon reports that its session analyzer is not running".to_string());
@@ -183,14 +190,36 @@ impl AnomalyModel {
         if !warm_up_active {
             return Ok(AnomalyModel::Ready);
         }
-        Ok(AnomalyModel::WarmingUp(format!(
-            "{:.0}%: {} s of {} s, {} of {} samples",
-            progress.progress_percentage,
-            progress.elapsed_seconds,
-            progress.target_duration_seconds,
-            progress.unique_samples_collected,
-            progress.min_samples_required
-        )))
+        Ok(AnomalyModel::WarmingUp {
+            progress: format!(
+                "{:.0}%: {} s of {} s, {} of {} samples",
+                progress.progress_percentage,
+                progress.elapsed_seconds,
+                progress.target_duration_seconds,
+                progress.unique_samples_collected,
+                progress.min_samples_required
+            ),
+            until: learning_until(progress, now),
+        })
+    }
+}
+
+/// Until when the anomaly model learns: its duration and its number of
+/// samples must both be reached. The end of the duration is a time; when the
+/// missing samples come depends on the traffic.
+fn learning_until(progress: &WarmUpProgressAPI, now: crate::gate_scope::UtcTime) -> String {
+    let seconds = progress
+        .target_duration_seconds
+        .saturating_sub(progress.elapsed_seconds);
+    let samples = progress.min_samples_required;
+    let ends = now
+        .plus_secs(i64::try_from(seconds).unwrap_or(0))
+        .to_rfc3339();
+    match (seconds, progress.unique_samples_collected >= samples) {
+        (0, true) => "until its next pass, within a minute or so".to_string(),
+        (0, false) => format!("until it has {} samples", samples),
+        (_, true) => format!("until about {}", ends),
+        (_, false) => format!("until about {} and until it has {} samples", ends, samples),
     }
 }
 
@@ -271,6 +300,7 @@ impl SessionGateReads for DaemonSessionReads {
             stats.is_running,
             stats.warm_up_active,
             &stats.warm_up_progress,
+            crate::gate_scope::UtcTime::now(),
         )
     }
 
@@ -428,19 +458,21 @@ pub(crate) fn get_sessions_report_noting(
 
 /// What `--fail-on-anomalous` adds to a pass: while the anomaly model warms
 /// up it judges no session, so "no anomalous session" says nothing yet; the
-/// gate still passes (exit 0) and says so. A model whose state cannot be
-/// read is said too, with the same exit. A ready model adds nothing. A held
+/// gate still passes (exit 0) with a warning that names until when. A model
+/// whose state cannot be read is said too, with the same exit. The GitHub
+/// action finds the line by its start, up to "the anomaly model", and makes
+/// it a warning of the job. A ready model adds nothing. A held
 /// anomalous session fails the gate whatever the model, and "none" with the
 /// capture off still refuses: neither adds the line.
 fn anomaly_warm_up_note(model: Result<AnomalyModel, String>) -> Option<String> {
     match model {
         Ok(AnomalyModel::Ready) => None,
-        Ok(AnomalyModel::WarmingUp(progress)) => Some(format!(
-            "--fail-on-anomalous: the anomaly model was still warming up ({}): no session was judged anomalous or normal yet, so passing this gate says nothing about anomalies",
-            progress
+        Ok(AnomalyModel::WarmingUp { progress, until }) => Some(format!(
+            "Warning: --fail-on-anomalous: the anomaly model is still warming up, {} ({}): no session was judged anomalous or normal yet, so passing this gate says nothing about anomalies",
+            until, progress
         )),
         Err(e) => Some(format!(
-            "--fail-on-anomalous: the anomaly model's warm-up state is unknown ({}): sessions may not have been judged yet",
+            "Warning: --fail-on-anomalous: the anomaly model's warm-up state is unknown ({}): sessions may not have been judged yet",
             e
         )),
     }
@@ -730,7 +762,8 @@ pub(crate) fn whitelist_envelope(answer: &str) -> Result<serde_json::Value, Stri
 }
 
 /// A daemon older than 2.0.3 answers `()` (JSON `null`) to the whitelist
-/// setters, which the typed client cannot read as the newer envelope.
+/// setters, one older than 2.4.3 to the blacklist setter, which the typed
+/// client cannot read as the newer envelope.
 fn is_legacy_unit_answer(error: &anyhow::Error) -> bool {
     let text = error.to_string();
     text.contains("Failed to deserialize return value") && text.trim_end().ends_with("null")
@@ -841,6 +874,21 @@ pub fn background_get_threats_info() -> i32 {
     }
 }
 
+/// Why the connection status could not be read. A refused connection is a
+/// background process that does not run; any other error keeps its text.
+fn connection_status_error(error: &anyhow::Error) -> String {
+    let refused = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+    });
+    if refused {
+        "No background process is running.".to_string()
+    } else {
+        format!("Error getting connection status: {}", error)
+    }
+}
+
 pub fn background_get_status() -> i32 {
     use std::io::{self, Write};
 
@@ -899,7 +947,7 @@ pub fn background_get_status() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("Error getting connection status: {}", e);
+            eprintln!("{}", connection_status_error(&e));
             return ERROR_CODE_SERVER_ERROR;
         }
     }
@@ -940,6 +988,45 @@ pub fn background_get_device_info() -> i32 {
     0
 }
 
+/// What the Hub's last answer to a report means for a wait for the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportAnswer {
+    /// No error: connected and reporting.
+    Accepted,
+    /// A later report can pass with nothing changed on this device.
+    Retry,
+    /// The same report is refused again until something changes.
+    Refused,
+}
+
+/// Reads the connection status's error code and reason.
+///
+/// - `InvalidSignature`, `NonExistentDevice`: the Hub has not caught up with
+///   the device yet.
+/// - `InputValidationFailed` names the field the Hub refused, as
+///   `InputValidationFailed (field)`. `headers/signature` is the time of the
+///   request, outside the Hub's window: the clock of a CI runner, and each
+///   report is signed again. Any other field is the report's content, which
+///   the next report repeats. Without a field it can be either: retried.
+/// - Every other code needs a person.
+fn report_answer(error_code: &str, error_reason: &str) -> ReportAnswer {
+    match error_code {
+        "None" | "" => ReportAnswer::Accepted,
+        "InvalidSignature" | "NonExistentDevice" => ReportAnswer::Retry,
+        "InputValidationFailed" => {
+            let field = error_reason
+                .split_once("InputValidationFailed (")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(field, _)| field);
+            match field {
+                None | Some("headers/signature") => ReportAnswer::Retry,
+                Some(_) => ReportAnswer::Refused,
+            }
+        }
+        _ => ReportAnswer::Refused,
+    }
+}
+
 pub fn background_wait_for_connection(timeout: u64) -> i32 {
     // Display device and system info
     background_get_device_info();
@@ -967,18 +1054,9 @@ pub fn background_wait_for_connection(timeout: u64) -> i32 {
 
     // Wait until the daemon reports that it is connected, or until we time out.
     //
-    // Once connected, the daemon can transiently surface Hub-side errors on the
-    // report_score path that MUST NOT fatally abort the wait:
-    //   - InvalidSignature / NonExistentDevice: the DynamoDB history-stream
-    //     propagation race (report_score writes DEVICE_REPORTS synchronously, but
-    //     the policy/history lookup reads HISTORY_DEVICE_REPORTS which is projected
-    //     asynchronously; see edamame_core/HUB_POLICY_SIGNATURE.md).
-    //   - InputValidationFailed (backend E01): a report HMAC timestamp that fell
-    //     outside the Hub's +/-300s validity window, i.e. CI runner clock drift.
-    //     report_score re-signs each cycle, so a clock resync recovers.
-    // These are the same classes base.rs::check_policy_for_domain already retries.
-    // They are retried within the timeout budget here; every other backend error
-    // code stays fast-fail.
+    // Once connected, the daemon can surface Hub-side errors on the report path
+    // that pass by themselves (`report_answer`): they are retried within the
+    // timeout. Any other ends the wait at once with the Hub's reason.
     while timeout > 0 {
         sleep(Duration::from_secs(5));
         timeout = timeout.saturating_sub(5);
@@ -991,7 +1069,7 @@ pub fn background_wait_for_connection(timeout: u64) -> i32 {
         ) {
             Ok(status) => status,
             Err(e) => {
-                eprintln!("Error getting connection status: {}", e);
+                eprintln!("{}", connection_status_error(&e));
                 return ERROR_CODE_SERVER_ERROR;
             }
         };
@@ -999,24 +1077,21 @@ pub fn background_wait_for_connection(timeout: u64) -> i32 {
         // The backend error code won't reflect an actual error until communication
         // with the backend occurs, i.e. the connection is established.
         if connection_status.is_connected {
-            let error_code = connection_status.backend_error_code.as_str();
-            if error_code == "None" || error_code.is_empty() {
-                // Connected and reporting cleanly.
-                break;
-            }
-
-            let is_transient = matches!(
-                error_code,
-                "InvalidSignature" | "NonExistentDevice" | "InputValidationFailed"
-            );
-            if is_transient {
-                eprintln!(
-                    "[WARN] Transient backend error while reporting (retrying, {}s left): {}, {}",
-                    timeout,
-                    connection_status.backend_error_code,
-                    connection_status.backend_error_reason
-                );
-                continue;
+            match report_answer(
+                &connection_status.backend_error_code,
+                &connection_status.backend_error_reason,
+            ) {
+                ReportAnswer::Accepted => break,
+                ReportAnswer::Retry => {
+                    eprintln!(
+                        "[WARN] Transient backend error while reporting (retrying, {}s left): {}, {}",
+                        timeout,
+                        connection_status.backend_error_code,
+                        connection_status.backend_error_reason
+                    );
+                    continue;
+                }
+                ReportAnswer::Refused => {}
             }
 
             eprintln!(
@@ -1588,8 +1663,19 @@ pub fn background_set_custom_blacklists(blacklist_json: String) -> i32 {
         &EDAMAME_CLIENT_KEY,
         &EDAMAME_TARGET,
     ) {
-        Ok(_) => {
-            println!("Custom blacklists set successfully.");
+        Ok(answer) => match whitelist_envelope(&answer) {
+            Ok(_) => {
+                println!("Custom blacklists set successfully.");
+                0
+            }
+            Err(e) => {
+                eprintln!("Error setting custom blacklists: {}", e);
+                ERROR_CODE_SERVER_ERROR
+            }
+        },
+        // A daemon before 2.4.3 answers nothing. The lists were read above.
+        Err(e) if is_legacy_unit_answer(&e) => {
+            println!("Custom blacklists sent; this daemon does not say whether it took them.");
             0
         }
         Err(e) => {
@@ -1839,9 +1925,17 @@ pub fn background_configure_agentic(provider: String) {
 
     info!("Configuring AI Assistant provider: {}", provider);
 
-    // Unified API key handling through EDAMAME_LLM_API_KEY for all providers
-    // (Bedrock and Mistral also take their vendor's own variable).
-    let mut api_key = std::env::var("EDAMAME_LLM_API_KEY").unwrap_or_default();
+    // Unified API key handling for all providers: the file
+    // EDAMAME_LLM_API_KEY_FILE names, else EDAMAME_LLM_API_KEY (Bedrock and
+    // Mistral also take their vendor's own variable). A file that is refused
+    // is not replaced with another key.
+    let mut api_key = match crate::llm_key::of_this_process() {
+        Ok(key) => key.unwrap_or_default(),
+        Err(e) => {
+            warn!("AI Assistant provider '{}' not configured: {}", provider, e);
+            return;
+        }
+    };
     if api_key.is_empty() {
         let vendor_key_env = match provider.as_str() {
             "bedrock" => Some(BEDROCK_KEY_ENV),
@@ -1880,7 +1974,9 @@ pub fn background_configure_agentic(provider: String) {
                 status.plan_name, status.usage
             );
         } else {
-            error!("Failed to set EDAMAME API key");
+            // Core refused it (a managed configuration, an organization key)
+            // or could not keep it, and logged which: a state of the device.
+            warn!("AI Assistant not configured: the EDAMAME API key was not taken (the line above says why)");
         }
 
         configure_edamame_notifications();
@@ -2867,19 +2963,24 @@ fn raw_for_print(raw: &str) -> String {
     edamame_foundation::redaction::redact_outbound_json_text(raw)
 }
 
-/// An engine status as posture prints it: the relief counts (`reliefs`,
-/// core 2.3.4) left out. They stay local to the host, where the operator
-/// reads them with `edamame_cli rpc get_detection_relief_log`; what posture
-/// prints reaches CI job logs and artifacts, which are public for public
+/// An engine status as posture prints it, without what stays local to the
+/// host: the relief counts (`reliefs`, core 2.3.4; `relief_identity`, 2.4.3)
+/// and where the credentials of this computer are used
+/// (`credential_destinations`, 2.4.3, which names programs and hosts). The
+/// operator reads them with `edamame_cli rpc get_detection_relief_log` and
+/// `edamame_cli rpc get_attack_pattern_detector_status`; what posture prints
+/// reaches CI job logs and artifacts, which are public for public
 /// repositories.
-fn without_relief_counts(mut status: serde_json::Value) -> serde_json::Value {
+fn without_local_counts(mut status: serde_json::Value) -> serde_json::Value {
     if let Some(object) = status.as_object_mut() {
-        object.remove("reliefs");
+        for local in ["reliefs", "relief_identity", "credential_destinations"] {
+            object.remove(local);
+        }
     }
     status
 }
 
-/// [`print_json_pretty`] for an engine status, without its relief counts.
+/// [`print_json_pretty`] for an engine status, without its local counts.
 fn print_engine_status_pretty(raw_json: &str, context: &str) -> i32 {
     let json_value: serde_json::Value = match serde_json::from_str(raw_json) {
         Ok(value) => value,
@@ -2888,7 +2989,7 @@ fn print_engine_status_pretty(raw_json: &str, context: &str) -> i32 {
             return ERROR_CODE_SERVER_ERROR;
         }
     };
-    match serde_json::to_string_pretty(&for_print(without_relief_counts(json_value))) {
+    match serde_json::to_string_pretty(&for_print(without_local_counts(json_value))) {
         Ok(pretty_json) => {
             println!("{}", pretty_json);
             0
@@ -3654,7 +3755,7 @@ pub fn attack_pattern_gate_refusal(status: &serde_json::Value) -> Option<String>
         .unwrap_or(false)
     {
         return Some(format!(
-            "Attack pattern detector loop is stalled (no ticker iteration since {}); refusing to certify zero findings",
+            "Attack pattern detector loop is stalled (last iteration: {}): its runs hang, or are cut off because they take too long; refusing to certify zero findings",
             status
                 .get("ticker_last_tick_at")
                 .and_then(|value| value.as_str())
@@ -3973,9 +4074,8 @@ pub fn background_attack_pattern_status(
                 }
             };
 
-            match serde_json::to_string_pretty(&for_print(without_relief_counts(
-                json_value.clone(),
-            ))) {
+            match serde_json::to_string_pretty(&for_print(without_local_counts(json_value.clone())))
+            {
                 Ok(pretty_json) => println!("{}", pretty_json),
                 Err(e) => {
                     eprintln!("Error formatting vulnerability detector status JSON: {}", e);
@@ -4259,6 +4359,75 @@ pub fn background_attack_pattern_debug_trace(report_id: Option<String>) -> i32 {
                 resolved_id, e
             );
             ERROR_CODE_SERVER_ERROR
+        }
+    }
+}
+
+/// The export of one finding as posture prints it, or why there is none.
+///
+/// `raw` is the daemon's answer to `export_attack_pattern_finding_details`:
+/// `{"success": true, "details": {...}}`, or `success: false` with a reason
+/// (a key the history does not hold). The envelope is printed whole, redacted
+/// like every other answer ([`for_print`]).
+fn finding_details_output(raw: &str) -> Result<String, (i32, String)> {
+    let answer: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        (
+            ERROR_CODE_SERVER_ERROR,
+            format!(
+                "Error parsing the finding's details: {} -- raw: {}",
+                e,
+                raw_for_print(raw)
+            ),
+        )
+    })?;
+    if answer["success"] != serde_json::Value::Bool(true) {
+        let reason = answer["error"].as_str().unwrap_or("no reason given");
+        return Err((
+            ERROR_CODE_PARAM,
+            format!("No details for this finding: {}", raw_for_print(reason)),
+        ));
+    }
+    serde_json::to_string_pretty(&for_print(answer)).map_err(|e| {
+        (
+            ERROR_CODE_SERVER_ERROR,
+            format!("Error formatting the finding's details: {}", e),
+        )
+    })
+}
+
+/// Print the details of one attack pattern finding: the finding, the detector
+/// input it was graded from and where it was recorded.
+///
+/// The daemon keeps that input with the finding, so this answers for a finding
+/// of any earlier pass, where the debug trace holds the latest pass only.
+///
+/// Exit codes:
+///   0                       -- printed the JSON
+///   ERROR_CODE_PARAM        -- the history holds no finding with this key
+///   ERROR_CODE_SERVER_ERROR -- the daemon did not answer, or not with JSON
+pub fn background_attack_pattern_finding_details(finding_key: String) -> i32 {
+    let request = serde_json::json!({ "finding_key": finding_key }).to_string();
+    let answer = match rpc_export_attack_pattern_finding_details(
+        request,
+        &EDAMAME_CA_PEM,
+        &EDAMAME_CLIENT_PEM,
+        &EDAMAME_CLIENT_KEY,
+        &EDAMAME_TARGET,
+    ) {
+        Ok(answer) => answer,
+        Err(e) => {
+            eprintln!("Error getting the finding's details: {}", e);
+            return ERROR_CODE_SERVER_ERROR;
+        }
+    };
+    match finding_details_output(&answer) {
+        Ok(text) => {
+            println!("{}", text);
+            0
+        }
+        Err((code, message)) => {
+            eprintln!("{}", message);
+            code
         }
     }
 }
@@ -5657,9 +5826,10 @@ mod whitelist_tests {
     }
 
     fn warming_up() -> Option<Result<AnomalyModel, String>> {
-        Some(Ok(AnomalyModel::WarmingUp(
-            "40%: 72 s of 180 s, 80 of 200 samples".to_string(),
-        )))
+        Some(Ok(AnomalyModel::WarmingUp {
+            progress: "40%: 72 s of 180 s, 80 of 200 samples".to_string(),
+            until: "until about 2026-09-29T08:01:48Z".to_string(),
+        }))
     }
 
     /// `--fail-on-anomalous` with the report's lines collected: the exit
@@ -5680,8 +5850,9 @@ mod whitelist_tests {
     }
 
     /// While the anomaly model warms up it judges no session: the gate
-    /// still passes (exit 0) and says, in one line, that no session was
-    /// judged. A model whose state cannot be read is said too, with the same
+    /// still passes (exit 0) with one warning line, that no session was
+    /// judged and until when. A model whose state cannot be read is said too,
+    /// with the same
     /// exit; a trained one adds nothing. A held anomalous session is still
     /// a violation and "none" with the capture off still a refusal, and
     /// neither adds the line. The model is read once, before the status, so
@@ -5702,7 +5873,8 @@ mod whitelist_tests {
         assert_eq!(exit, 0, "a warm-up is not a violation");
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].contains("still warming up")
+            notes[0].starts_with("Warning: --fail-on-anomalous: the anomaly model ")
+                && notes[0].contains("still warming up, until about 2026-09-29T08:01:48Z")
                 && notes[0].contains("40%: 72 s of 180 s, 80 of 200 samples")
                 && notes[0].contains("no session was judged"),
             "{notes:?}"
@@ -5725,7 +5897,8 @@ mod whitelist_tests {
         assert_eq!(exit, 0, "an unknown warm-up keeps the exit code");
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].contains("warm-up state is unknown")
+            notes[0].starts_with("Warning: --fail-on-anomalous: the anomaly model")
+                && notes[0].contains("warm-up state is unknown")
                 && notes[0].contains("connection refused"),
             "{notes:?}"
         );
@@ -5788,18 +5961,53 @@ mod whitelist_tests {
             estimated_completion_seconds: Some(108),
         };
         let stats = |is_running: bool, warm_up_active: bool| {
-            AnomalyModel::from_stats(is_running, warm_up_active, &progress)
+            AnomalyModel::from_stats(
+                is_running,
+                warm_up_active,
+                &progress,
+                at("2026-09-29T08:00:00Z"),
+            )
         };
         assert_eq!(
             stats(true, true),
-            Ok(AnomalyModel::WarmingUp(
-                "40%: 72 s of 180 s, 80 of 200 samples".to_string()
-            ))
+            Ok(AnomalyModel::WarmingUp {
+                progress: "40%: 72 s of 180 s, 80 of 200 samples".to_string(),
+                until: "until about 2026-09-29T08:01:48Z and until it has 200 samples".to_string(),
+            })
         );
         assert_eq!(stats(true, false), Ok(AnomalyModel::Ready));
         for warm_up_active in [true, false] {
             assert!(stats(false, warm_up_active).is_err_and(|e| e.contains("not running")));
         }
+    }
+
+    /// The warning names the time the model's duration ends, and the samples
+    /// it still misses: either one can be the last.
+    #[test]
+    fn the_warm_up_ends_with_its_duration_and_its_samples() {
+        let until = |elapsed_seconds: u64, unique_samples_collected: usize| {
+            learning_until(
+                &WarmUpProgressAPI {
+                    elapsed_seconds,
+                    target_duration_seconds: 180,
+                    unique_samples_collected,
+                    min_samples_required: 200,
+                    progress_percentage: 0.0,
+                    estimated_completion_seconds: None,
+                },
+                at("2026-12-31T23:59:00Z"),
+            )
+        };
+        assert_eq!(until(60, 200), "until about 2027-01-01T00:01:00Z");
+        assert_eq!(
+            until(60, 199),
+            "until about 2027-01-01T00:01:00Z and until it has 200 samples"
+        );
+        assert_eq!(until(500, 20), "until it has 200 samples");
+        assert_eq!(
+            until(180, 300),
+            "until its next pass, within a minute or so"
+        );
     }
 
     /// The gates' refresh asks for a bound core accepts. Core refuses a
@@ -6545,10 +6753,95 @@ mod whitelist_tests {
 mod tests {
     use super::*;
 
-    /// The engine statuses posture prints leave the relief counts out (core
-    /// 2.3.4: they stay local); every other field is printed as before.
+    /// A connection as the RPC client reports it: its own text, and the
+    /// system's error below it.
+    #[derive(Debug)]
+    struct Transport(std::io::Error);
+
+    impl std::fmt::Display for Transport {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "transport error")
+        }
+    }
+
+    impl std::error::Error for Transport {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
     #[test]
-    fn the_printed_engine_status_leaves_the_relief_counts_out() {
+    fn a_refused_connection_reads_as_no_background_process() {
+        // A port nobody listens on any more.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+        assert_eq!(
+            connection_status_error(&anyhow::Error::new(Transport(refused))),
+            "No background process is running."
+        );
+
+        // A process that answers otherwise is there: the error says how.
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            connection_status_error(&anyhow::Error::new(Transport(reset))),
+            "Error getting connection status: transport error"
+        );
+        assert_eq!(
+            connection_status_error(&anyhow::anyhow!("version mismatch")),
+            "Error getting connection status: version mismatch"
+        );
+    }
+
+    /// A report the Hub refuses for its content is refused again at the next
+    /// one: the wait ends with the Hub's reason. What passes by itself is
+    /// waited for, as before.
+    #[test]
+    fn a_wait_ends_at_a_refusal_that_does_not_pass_by_itself() {
+        for (code, reason) in [("None", ""), ("", "")] {
+            assert_eq!(report_answer(code, reason), ReportAnswer::Accepted);
+        }
+        for (code, reason) in [
+            ("InvalidSignature", "InvalidSignature (Unauthorized)"),
+            ("NonExistentDevice", "NonExistentDevice"),
+            (
+                "InputValidationFailed",
+                "InputValidationFailed (headers/signature)",
+            ),
+            ("InputValidationFailed", "InputValidationFailed"),
+            ("InputValidationFailed", ""),
+        ] {
+            assert_eq!(
+                report_answer(code, reason),
+                ReportAnswer::Retry,
+                "{code}, {reason}"
+            );
+        }
+        for (code, reason) in [
+            ("InputValidationFailed", "InputValidationFailed (country)"),
+            ("InputValidationFailed", "InputValidationFailed (osVersion)"),
+            (
+                "InputValidationFailed",
+                "report: InputValidationFailed (deviceId)",
+            ),
+            ("WrongVerificationCode", "WrongVerificationCode"),
+            ("UserDisabled", "UserDisabled"),
+        ] {
+            assert_eq!(
+                report_answer(code, reason),
+                ReportAnswer::Refused,
+                "{code}, {reason}"
+            );
+        }
+    }
+
+    /// The engine statuses posture prints leave out what stays local: the
+    /// relief counts (core 2.3.4) and where credentials are used (2.4.3);
+    /// every other field is printed as before.
+    #[test]
+    fn the_printed_engine_status_leaves_the_local_counts_out() {
         let status = serde_json::json!({
             "running": true,
             "active_alertable_findings": 2,
@@ -6558,15 +6851,22 @@ mod tests {
                 "firings_last_tick": 3,
                 "params_version": "2026-11-28 0123456789abcdef",
                 "counts": [{"relief": "ide_project_config", "effect": "suppress", "check": "sensitive_material_egress", "count": 12}]
+            },
+            "relief_identity": [{"relief": "ide_project_config", "confirmed": 3, "name_only": 1}],
+            "credential_destinations": {
+                "mode": "shadow",
+                "would_have_raised": [{"class": "docker", "process": "tool", "destination": "registry.example"}]
             }
         });
-        let printed = without_relief_counts(status);
-        assert!(printed.get("reliefs").is_none(), "{printed}");
+        let printed = without_local_counts(status);
+        for local in ["reliefs", "relief_identity", "credential_destinations"] {
+            assert!(printed.get(local).is_none(), "{local}: {printed}");
+        }
         assert_eq!(printed["running"], serde_json::json!(true));
         assert_eq!(printed["active_alertable_findings"], serde_json::json!(2));
         // A status without the field (an older daemon) prints unchanged.
         let older = serde_json::json!({"running": false});
-        assert_eq!(without_relief_counts(older.clone()), older);
+        assert_eq!(without_local_counts(older.clone()), older);
     }
 
     /// `attack-pattern-findings` (and every RPC answer posture prints) is
@@ -6623,6 +6923,43 @@ mod tests {
         // An answer posture cannot parse is printed redacted too.
         let raw = raw_for_print("not json: mysql -uroot -pS3CRET-FAKE prod");
         assert!(!raw.contains("S3CRET-FAKE"), "{raw}");
+    }
+
+    /// The details of one finding are printed whole and redacted; a key the
+    /// daemon does not hold, and an answer that is no JSON, are errors with
+    /// different codes, never an empty export.
+    #[test]
+    fn a_findings_details_are_printed_or_refused() {
+        let answer = serde_json::json!({
+            "success": true,
+            "details": {
+                "finding_key": "vuln:abc",
+                "finding": {"finding_key": "vuln:abc", "check": "token_exfiltration",
+                            "severity": "HIGH",
+                            "description": "ran mysql -uroot -pS3CRET-FAKE prod"},
+                "finding_input_slice": {"file_events": [{"path": "/tmp/x"}]},
+                "finding_input_slice_source": "grading_evidence"
+            }
+        });
+        let printed = finding_details_output(&answer.to_string()).expect("a success is printed");
+        assert!(!printed.contains("S3CRET-FAKE"), "{printed}");
+        let printed: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(printed["success"], serde_json::json!(true));
+        assert_eq!(printed["details"]["finding_key"], "vuln:abc");
+        assert_eq!(
+            printed["details"]["finding_input_slice"],
+            answer["details"]["finding_input_slice"]
+        );
+
+        let unknown = r#"{"success": false, "error": "no finding with key vuln:gone"}"#;
+        let (code, message) = finding_details_output(unknown).unwrap_err();
+        assert_eq!(code, ERROR_CODE_PARAM);
+        assert!(message.contains("vuln:gone"), "{message}");
+        let (code, _) = finding_details_output("").unwrap_err();
+        assert_eq!(code, ERROR_CODE_SERVER_ERROR);
+        // An answer without a verdict is no success.
+        let (code, _) = finding_details_output("{}").unwrap_err();
+        assert_eq!(code, ERROR_CODE_PARAM);
     }
 
     fn todo_result(todo_id: &str) -> TodoResultAPI {

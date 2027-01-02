@@ -2671,21 +2671,6 @@ jobs:
           cd "$dest"
           # git CLI, so a refusal carries GitHub's allow-list message.
           allow_list_retry env CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch
-      - name: Make the userspace storage directory writable for the eval
-        # The posture action's daemon runs as root and creates ~/.edamame; the
-        # eval runs as the runner user and persists agentic status there after
-        # every Portal answer. Until edamame_core treats that write as
-        # telemetry (non-fatal), a root-owned directory fails every scenario
-        # with EACCES, so hand the directory to the runner user first.
-        # This step can go once the posture this job installs is >= 2.0.3:
-        # from edamame_core 2.0.3 a root daemon keeps its JSON in root's own
-        # home and moves a root-owned ~/.edamame config there once at start.
-        run: |
-          if [ -d "$HOME/.edamame" ]; then
-            sudo chown -R "$(id -u):$(id -g)" "$HOME/.edamame"
-          fi
-          mkdir -p "$HOME/.edamame"
-          ls -ld "$HOME/.edamame"
       - name: Run the live LLM adjudication eval against the Portal
         env:
           EDAMAME_APP_SENTRY: ${{ secrets.EDAMAME_APP_SENTRY }}

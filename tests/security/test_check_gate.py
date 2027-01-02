@@ -925,7 +925,7 @@ class TestIdleRawCandidates(GateTestCase):
         self.assertEqual(
             raw["platforms"]["ubuntu-x64"],
             {"baseline": "clean", "recorded": True, "ticks": 12,
-             "ticks_with_raw_candidates": 3, "raw_candidates_max": 2},
+             "ticks_with_raw_candidates": 3, "raw_candidates_max": 2, "named": None},
         )
         self.assertEqual(summary["failures"]["idle_raw_candidates"], 0)
 
@@ -996,6 +996,9 @@ if method == "debug_run_attack_pattern_detector_tick":
     out = {{"success": True, "executed": True, "adjudication_status": "adjudicated",
            "adjudication_mode": "llm", "raw_candidate_count": seq[min(n, len(seq) - 1)],
            "active_findings": 0, "active_alertable_findings": 0}}
+    if os.environ.get("STUB_NAMES") == "1":
+        out["raw_candidates"] = [{{"check": "file_system_tampering", "finding_key": "vuln:%d" % i}}
+                                 for i in range(out["raw_candidate_count"])]
 elif method == "get_attack_pattern_findings":
     out = {{"findings": []}}
 elif method == "get_attack_pattern_history":
@@ -1008,7 +1011,7 @@ else:
 print("Result: " + json.dumps(out))
 '''
 
-    def test_quieted_raw_candidates_reach_the_gate(self):
+    def run_baseline(self, raw, names):
         with tempfile.TemporaryDirectory() as tmp:
             cli = os.path.join(tmp, "edamame_cli")
             with open(cli, "w", encoding="utf-8") as fh:
@@ -1019,7 +1022,7 @@ print("Result: " + json.dumps(out))
             shutil.copy(os.path.join(HERE, "triggers", "_edamame_cli.py"), triggers)
             out_dir = os.path.join(tmp, "out")
             env = dict(os.environ, EDAMAME_CLI=cli, PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE="1",
-                       STUB_STATE=os.path.join(tmp, "ticks"), STUB_RAW="0,5,0")
+                       STUB_STATE=os.path.join(tmp, "ticks"), STUB_RAW=raw, STUB_NAMES="1" if names else "0")
             proc = subprocess.run(
                 ["bash", os.path.join(HERE, "run_false_positive_baseline.sh"), "--triggers-dir", triggers,
                  "--output-dir", out_dir, "--duration", "2", "--tick-interval", "1"],
@@ -1027,7 +1030,10 @@ print("Result: " + json.dumps(out))
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             with open(os.path.join(out_dir, "baseline.json"), encoding="utf-8") as fh:
-                baseline = json.load(fh)
+                return json.load(fh)
+
+    def test_quieted_raw_candidates_reach_the_gate(self):
+        baseline = self.run_baseline("0,5,0", names=True)
         # The second tick raised five candidates, the others none; nothing was
         # published, so the window is clean.
         self.assertEqual(baseline["status"], "pass")
@@ -1037,6 +1043,20 @@ print("Result: " + json.dumps(out))
         self.assertEqual(rc, 0, out)
         self.assertIn("at most 5 on one tick", out)
         self.assertIn("NOTE: 1 platform(s) (ubuntu-x64) had raw candidates", out)
+        # Each candidate is named once in the baseline, with the ticks that
+        # raised it; the gate's report says how many and where, not what.
+        self.assertEqual([c["finding_key"] for c in baseline["raw_candidates"]],
+                         ["vuln:%d" % i for i in range(5)])
+        self.assertTrue(all(c["ticks"] == [2] for c in baseline["raw_candidates"]), baseline["raw_candidates"])
+        self.assertIn("5 distinct, named in its baseline.json", out)
+        self.assertNotIn("vuln:0", out)
+
+    def test_a_daemon_that_names_no_candidate_is_said_so(self):
+        baseline = self.run_baseline("1", names=False)
+        self.assertEqual(baseline["raw_candidates"], [])
+        rc, out = self.run_gate({"ubuntu-x64": clean_platform(1, baseline)}, required="cve_token_exfil")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("the baseline does not name them", out)
 
 
 class TestGateInputErrors(GateTestCase):

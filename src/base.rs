@@ -10,7 +10,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde_json;
 use std::thread::sleep;
 use std::time::Duration;
-use sysinfo::{Disks, Networks, System};
+use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
 pub fn base_get_score(progress_bar: bool) {
     // Request a score computation
@@ -42,41 +42,52 @@ pub fn base_get_score(progress_bar: bool) {
 }
 
 pub fn base_get_system_info() {
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    sysinfo::set_open_files_limit(0);
+    // The memory and the CPUs: the only parts of it shown below.
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_memory(MemoryRefreshKind::everything())
+            .with_cpu(CpuRefreshKind::nothing()),
+    );
 
     println!("System information:");
     // RAM and swap information
-    println!("  - Total memory: {} bytes", sys.total_memory());
-    println!("  - Used memory : {} bytes", sys.used_memory());
-    println!("  - Total swap  : {} bytes", sys.total_swap());
-    println!("  - Used swap   : {} bytes", sys.used_swap());
+    if let Ok(sys) = &sys {
+        println!("  - Total memory: {} bytes", sys.total_memory());
+        println!("  - Used memory : {} bytes", sys.used_memory());
+        println!("  - Total swap  : {} bytes", sys.total_swap());
+        println!("  - Used swap   : {} bytes", sys.used_swap());
+    }
 
     // Display system information
-    println!("  - System name:             {:?}", System::name());
+    println!("  - System name:             {:?}", System::name().ok());
     println!(
         "  - System kernel version:   {:?}",
-        System::kernel_version()
+        System::kernel_version().ok()
     );
-    println!("  - System OS version:       {:?}", System::os_version());
-    println!("  - System host name:        {:?}", System::host_name());
+    println!(
+        "  - System OS version:       {:?}",
+        System::os_version().ok()
+    );
+    println!(
+        "  - System host name:        {:?}",
+        System::host_name().ok()
+    );
 
     // Number of CPUs
-    println!("  - NB CPUs: {}", sys.cpus().len());
+    if let Ok(sys) = &sys {
+        println!("  - NB CPUs: {}", sys.cpus().len());
+    }
 
     // We display all disks' information
     println!("  - Disks:");
-    let disks = Disks::new_with_refreshed_list();
-    for disk in &disks {
+    for disk in Disks::new_with_refreshed_list().iter().flatten() {
         println!("    - {disk:?}");
     }
 
     // Network interfaces name
-    let networks = Networks::new_with_refreshed_list();
     println!("  - Networks:");
-    for (interface_name, _data) in &networks {
-        println!("    - {interface_name}",);
+    for (interface_name, _data) in Networks::new_with_refreshed_list().iter().flatten() {
+        println!("    - {}", interface_name.to_string_lossy());
     }
 
     // Platform-specific information

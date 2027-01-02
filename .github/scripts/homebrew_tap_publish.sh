@@ -139,5 +139,19 @@ if git diff --cached --quiet; then
   exit 0
 fi
 git commit -q -m "Update $(basename "$DEST" .rb) to ${VERSION}"
-tap_git push -q origin HEAD
+# Posture and the CLI publish within the same minutes, and a push is refused
+# when another landed since the clone. Each writes its own files: the commit
+# goes on top of the new tip and is sent again. A conflict means that these
+# very files changed meanwhile: refused, never merged.
+attempt=1
+until tap_git push -q origin HEAD; do
+  [ "$attempt" -lt 5 ] || fail "the Homebrew tap refused the push ${attempt} times: ${DEST} was not updated"
+  sleep $((attempt * 2))
+  attempt=$((attempt + 1))
+  tap_git fetch -q origin || continue
+  if ! git rebase -q "@{upstream}" >&2; then
+    git rebase --abort >/dev/null 2>&1 || true
+    fail "the tap's ${DEST} was changed while this run wrote it: run the publication again"
+  fi
+done
 echo "homebrew=written"

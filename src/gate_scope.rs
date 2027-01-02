@@ -178,7 +178,7 @@ impl UtcTime {
         })
     }
 
-    fn plus_secs(self, secs: i64) -> Self {
+    pub fn plus_secs(self, secs: i64) -> Self {
         Self {
             secs: self.secs + secs,
             nanos: self.nanos,

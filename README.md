@@ -20,6 +20,8 @@ Watch: [Gate a GitHub Actions build on its runner's posture, its egress and atta
   - [1. Local Policy Check (check-policy)](#1-local-policy-check-check-policy)
   - [2. Domain-Based Policy Check (check-policy-for-domain)](#2-domain-based-policy-check-check-policy-for-domain)
   - [3. Continuous Monitoring with Access Control (start)](#3-continuous-monitoring-with-access-control-start)
+  - [Usage Statistics and Crash Reports](#usage-statistics-and-crash-reports)
+  - [What is Shared with the Hub about AI Agents](#what-is-shared-with-the-hub-about-ai-agents)
 - [Threat Models and Security Assessment](#threat-models-and-security-assessment)
   - [Threat Dimensions](#threat-dimensions)
   - [Compliance Frameworks](#compliance-frameworks)
@@ -252,10 +254,14 @@ In `analyze` mode, the AI assistant will:
 | `background-start-disconnected` | Run in background without connecting to EDAMAME Hub |
 | `--network-scan` | Enable LAN device discovery (find devices on your network) |
 | `--packet-capture` | Enable network traffic capture (monitor all connections) |
+| `--name-lookup public/system/none` | Who the capture asks for the names of network addresses: see [Who Names the Network Addresses](#who-names-the-network-addresses) |
 | `--agentic-mode auto/analyze/off` | Set AI behavior (see above); `off` turns agentic protection off (before the daemon starts its packet capture, which keeps running), `disabled` (default) leaves it as last set |
 | `--agentic-provider edamame` | Use EDAMAME Portal LLM for AI analysis (or `claude`, `openai`, `ollama`, `bedrock`, `mistral` to bring your own model) |
 | `--agentic-interval 300` | Check for new security todos every 5 minutes |
 | `--export-to-portal` | Export agentic action history to EDAMAME Portal |
+| `--no-usage-statistics`, `--no-crash-reports` | Send EDAMAME no usage statistics, or no crash report: see [Usage Statistics and Crash Reports](#usage-statistics-and-crash-reports) |
+
+With a daemon connected to EDAMAME Hub, `--export-ai-failure-details` and `--export-ai-details` choose which details of the AI checks are shared with it: see [What is Shared with the Hub about AI Agents](#what-is-shared-with-the-hub-about-ai-agents).
 
 ### Step 6: Verify the Daemon is Running
 
@@ -271,7 +277,24 @@ If the daemon is running, `background-status` will return:
 - **Connection status**: user, domain, connection state, last report time
 - **Security assistant status**: mode (disabled/analyze/auto), interval, enabled state, last/next run times
 
-If it fails with "Error getting connection status", the daemon is not running.
+If it answers "No background process is running.", the daemon is not running.
+
+#### Who May Command the Daemon
+
+A daemon that runs as root (SYSTEM on Windows) answers the administrators of the computer and nobody else:
+
+| System | Who is answered |
+|---|---|
+| Linux | root, the members of the `sudo`, `wheel` or `admin` group, and the account that started the daemon with `sudo` or `doas` |
+| macOS | root, the members of the `admin` group, and the account that started the daemon with `sudo` |
+| Windows | SYSTEM, and an administrator's window opened with "Run as administrator" |
+
+- Another account can read the version and the score, with the state of each check but not what it found. Every other command is refused, says so, and ends with an error: run it with `sudo`, or from an elevated window on Windows.
+- An account that may use `sudo` without being in one of these groups runs the commands with `sudo`. The account of GitHub's Ubuntu machines is one: `sudo edamame_posture get-sessions --fail-on-blacklist`. The EDAMAME Posture action and `install.sh` do it themselves.
+- A daemon that runs as an ordinary account answers that account and root (an administrator on Windows).
+- In a container that shares the network of the host (`--network host`), a command that runs as root counts as root.
+- On Linux the EDAMAME Security app is a client of this daemon: it works for the accounts of this table, and tells the others that the service does not answer them.
+- There is no setting for this. An account that is added to one of the groups, or taken out of it, is answered or refused within about two minutes.
 
 ### Step 7: Monitor Agentic Behavior
 
@@ -719,7 +742,7 @@ This command also returns a non-zero exit code when the policy is not met, allow
 The `start` command initiates a background process that continuously monitors the device's security posture and can enable conditional access controls as defined in the EDAMAME Hub:
 
 ```
-edamame_posture start --user <USER> --domain <DOMAIN> --pin <PIN> [--device-id <DEVICE_ID>] [--network-scan] [--packet-capture] [--whitelist <NAME>] [--fail-on-whitelist] [--fail-on-blacklist] [--fail-on-findings] [--include-local-traffic] [--cancel-on-violation] [--agentic-mode MODE] [--agentic-provider PROVIDER] [--agentic-interval SECONDS] [--agent-kill-switch-policy MODE] [--agent-kill-switch-attacks MODE] [--export-to-portal]
+edamame_posture start --user <USER> --domain <DOMAIN> --pin <PIN> [--device-id <DEVICE_ID>] [--network-scan] [--packet-capture] [--whitelist <NAME>] [--fail-on-whitelist] [--fail-on-blacklist] [--fail-on-findings] [--include-local-traffic] [--cancel-on-violation] [--agentic-mode MODE] [--agentic-provider PROVIDER] [--agentic-interval SECONDS] [--agent-kill-switch-policy MODE] [--agent-kill-switch-attacks MODE] [--name-lookup WHO] [--no-usage-statistics] [--no-crash-reports] [--export-to-portal] [--export-ai-failure-details] [--export-ai-details CATEGORIES]
 ```
 
 Example:
@@ -751,6 +774,69 @@ This mode runs persistently (until stopped) and enforces policies in real-time, 
 > Tip: combine `--fail-on-whitelist` (and related checks) with `--cancel-on-violation` to automatically cancel CI pipelines whenever policy violations are detected.
 
 > Using EDAMAME Posture inside managed or cloud AI agents (Cursor background agents, Claude Code sandboxes, CI runners) to gate private-repository access and monitor the agent's environment is covered in [CLOUD_AGENTS.md](CLOUD_AGENTS.md).
+
+### Usage Statistics and Crash Reports
+
+`edamame_posture` sends EDAMAME usage statistics (which features are used) and crash reports (its crashes and errors). Both are on by default, and a daemon started with `background-start-disconnected` sends neither. From EDAMAME Posture 2.4.3 you can turn each of them off where you start it:
+
+| | Usage statistics | Crash reports |
+|-|------------------|---------------|
+| Option of every start command | `--no-usage-statistics` | `--no-crash-reports` |
+| Environment variable, for every command | `EDAMAME_USAGE_STATISTICS=off` | `EDAMAME_CRASH_REPORTS=off` |
+| Service configuration | `usage_statistics: "off"` | `crash_reports: "off"` |
+| `install.sh` | `--no-usage-statistics` | `--no-crash-reports` |
+
+```bash
+# The daemon
+sudo -E edamame_posture start --user <USER> --domain <DOMAIN> \
+  --no-usage-statistics --no-crash-reports
+
+# A command that starts no daemon
+sudo EDAMAME_USAGE_STATISTICS=off EDAMAME_CRASH_REPORTS=off edamame_posture score
+```
+
+- What is off is off from the start of the program: nothing is sent before it, not even for a crash during the start.
+- "Off" always wins: an option, the service configuration, the environment or the stored setting, whichever says it. `on` in the environment or in the configuration does not turn back on what was turned off elsewhere.
+- The options, the variables and the service configuration hold for that run and are not stored. To store the choice for the account the daemon runs under, turn it off in the running daemon: `sudo edamame_cli rpc set_analytics_enabled '[false]'` and `sudo edamame_cli rpc set_crash_reports_enabled '[false]'`.
+- The daemon and your other `edamame_posture` commands are separate programs: the daemon's options and its configuration do not reach a command you run yourself. Set the variables where you run it. `sudo` does not pass them on unless they are on its command line, as above, or you use `sudo -E`.
+- The variables take `on` or `off` (also `true`, `false`, `yes`, `no`, `1`, `0`, in any case). Another value counts as off. In the service configuration another value stops the start with an error.
+- `install.sh` writes its options to the service configuration, and an upgrade without them keeps what is there. `--usage-statistics on` and `--crash-reports on` set it back. Where the installer starts the daemon without a service, give the options each time.
+- The daemon says both at start, on the terminal and in its log, when one of them is off. `edamame_posture get-privacy` shows both for the running daemon, and says when its start options decided.
+
+### What is Shared with the Hub about AI Agents
+
+A connected device reports its score and which checks fail. The details behind the AI checks (which agent, which MCP server) stay on the device unless you share them:
+
+| Flag | Environment variable | What it does |
+|------|----------------------|--------------|
+| `--export-ai-failure-details` | `EDAMAME_EXPORT_AI_FAILURE_DETAILS` | Shares every category below. The variable alone leaves out `folders` |
+| `--export-ai-details CATEGORIES` | `EDAMAME_EXPORT_AI_DETAILS` | Shares only the categories of this comma-separated list. It turns the sharing on by itself, and narrows the flag above |
+
+| Category | What is sent |
+|----------|--------------|
+| `agents` | The AI agents on the device |
+| `mcp` | The MCP servers they use |
+| `programs` | The critical programs the agents started, by name |
+| `folders` | The names of the folders each agent used in the last 30 days, such as `~/Clients/acme`, with when, and whether files were read or changed. From EDAMAME Posture 2.4.3 |
+| `secrets` | The kinds of secrets the agents can reach, never a secret |
+| `findings` | The attack and divergence findings about the agents, with the names of the programs and sensitive files they concern and their public destinations, also when `programs` and `secrets` are left out |
+
+The content of a file is never sent, and neither are the names of the files in a folder. EDAMAME Hub keeps the list of folders for 30 days. The folders a list refuses, up to 20 per agent, are also named in the access history of your organization and in its e-mails, which are kept longer.
+
+```bash
+# Everything but the folders
+sudo -E edamame_posture start --user <USER> --domain <DOMAIN> \
+  --export-ai-details agents,mcp,programs,secrets,findings
+```
+
+- As a service, set `export_ai_details` in the service configuration, or give `--export-ai-details` to `install.sh`.
+- A name that is no category is refused when the command line is read.
+- The daemon says at start, on the terminal and in its log, what is shared and that folder names are when they are.
+- `edamame_posture get-privacy` shows what the running daemon shares, category by category, and who decided it: this command line, the person, or the organization.
+- An organization can set the categories through its device management or EDAMAME Hub (`ShareAIDetailCategories`). Its list and the one of the command line then both apply: a category is shared when both name it.
+- To share folder names through the environment (a service, a container, a CI job), name `folders` in `EDAMAME_EXPORT_AI_DETAILS`.
+- In a CI job the same flags apply. The checkout (`GITHUB_WORKSPACE`, `CI_PROJECT_DIR` or `BUILD_SOURCESDIRECTORY`) counts as one folder, whatever parts of it an agent used.
+- A Hub that does not know folders yet is not sent any.
 
 ## Threat Models and Security Assessment
 EDAMAME Posture's security assessment capabilities are powered by comprehensive threat models that evaluate security across five key dimensions:
@@ -910,22 +996,22 @@ export EDAMAME_AGENTIC_SLACK_ESCALATIONS_CHANNEL="C07654321"
 **Detection Flags**:
 ```bash
 # Fail if traffic doesn't conform to whitelist
-edamame_posture get-sessions --fail-on-whitelist
+sudo edamame_posture get-sessions --fail-on-whitelist
 
 # Fail if blacklisted IPs are contacted
-edamame_posture get-sessions --fail-on-blacklist
+sudo edamame_posture get-sessions --fail-on-blacklist
 
 # Fail if ML detects anomalous connections
-edamame_posture get-sessions --fail-on-anomalous
+sudo edamame_posture get-sessions --fail-on-anomalous
 
 # Combine all checks
-edamame_posture get-sessions \
+sudo edamame_posture get-sessions \
   --fail-on-whitelist \
   --fail-on-blacklist \
   --fail-on-anomalous
 
 # On a runner that outlives jobs: only the sessions active since this job's start fail the checks
-edamame_posture get-sessions --fail-on-blacklist --since 2026-09-29T08:00:00Z
+sudo edamame_posture get-sessions --fail-on-blacklist --since 2026-09-29T08:00:00Z
 ```
 
 **Prevention During Capture**: You can also enable these checks when starting the background process:
@@ -952,7 +1038,7 @@ The checks need the packet capture: without it, the daemon still reports the bla
 
 **A fresh session list (2.3.5)**: with any `--fail-on-*` flag, `get-sessions` first asks the daemon for a capture pass and waits for it, up to 30 s, so the checks read the traffic up to the call: at the end of a CI job, its last minute too, which the daemon's once-a-minute pass may not have taken in yet. A daemon older than 2.3.5, a capture that is not running, demo mode or a pass that does not end within 30 s add one line on stderr, and the checks read the sessions as the daemon's last pass left them; the exit code is the checks' alone.
 
-**`--fail-on-anomalous` during the warm-up (2.3.5)**: the anomaly model judges no session until it has trained, about 180 s and 200 samples after the capture starts (or after a session filter change resets it). A check that finds no anomalous session while the model still warms up passes (exit 0) and says so in one line on stderr, with the model's progress; when the model's state cannot be read, the line says it is unknown, with the same exit code. An anomalous session the daemon holds still fails the check (exit 1), and "none" with the capture off still exits 2.
+**`--fail-on-anomalous` during the warm-up (2.3.5)**: the anomaly model judges no session until it has trained, about 180 s and 200 samples after the capture starts (or after a session filter change resets it). A check that finds no anomalous session while the model still warms up passes (exit 0) with one warning line on stderr: that no session was judged yet, the model's progress and, since 2.4.3, until when it learns (a time, and the samples it needs when some are missing). When the model's state cannot be read, the line says it is unknown, with the same exit code. To have the anomalies of a whole job judged, start the capture at least three minutes before the check. An anomalous session the daemon holds still fails the check (exit 1), and "none" with the capture off still exits 2.
 
 **Scoping to one job (`--since`)**: on a runner that outlives jobs the daemon keeps the sessions of earlier jobs. With `--since <RFC3339>` (the job's start), a check fails only on a session whose last activity is at or after that time; a session that started before and is still active counts. Older sessions are printed as warnings (stderr, at most ten per check) and fail nothing; nothing is dismissed. A session without a readable last activity counts, and so do the sessions behind a positive check when the daemon does not list them. `--since` applies to the `--fail-on-*` flags and needs at least one of them.
 
@@ -973,7 +1059,9 @@ The live whitelist and blacklist checks count every session the daemon holds, wh
 
 The live whitelist check (`--fail-on-whitelist`) checks the whitelist the daemon has loaded at each check: the one `--whitelist` named, or one set later (`set-whitelist`, `set-custom-whitelists`). Since 2.3.5 `--fail-on-whitelist` no longer needs `--whitelist`: without one, there is nothing to check until a list is loaded. The daemon's log says which list the check reads when it first reads one and whenever it changes (a named list, the custom whitelist, or none); `start`, `background-start-disconnected` and `foreground-start` say it on stderr at start, with or without `--cancel-on-violation` (without it no live check runs, and `get-sessions --fail-on-whitelist` checks that list).
 
-**A stop of the capture cancels (2.3.5)**: a daemon started with `--packet-capture` and `--cancel-on-violation` cancels the pipeline when the capture it was running stops or cannot be restarted: once the capture has been seen running, a cycle that finds it not running and no longer wanted (stopped by an operator's `stop_capture`, by agentic protection turned off, or by a managed policy) cancels at once, with the same log lines as the other cancels; a cycle that finds it not running but still wanted (a start or restart of it failed, which the daemon would try again within 5 minutes) cancels at once too, and its line says the capture could not be restarted. A capture restart under way or one that worked (an interface change, a whitelist, blacklist or filter change) never reads as stopped and cancels nothing. A capture that dies under the daemon (the capture layer stops while the daemon's record still says it runs) is seen only when the daemon reconciles its capture, usually within 5 minutes: if starting it again fails, the gate cancels then; if it works, nothing cancels, and the traffic in between was not captured. Nothing cancels on the daemon's own shutdown (`background-stop`, the service stopping), a capture that never started, or a read the daemon does not answer.
+**A stop of the capture cancels (2.3.5)**: a daemon started with `--packet-capture` and `--cancel-on-violation` cancels the pipeline when the capture it was running stops or cannot be restarted: once the capture has been seen running, a cycle that finds it not running and no longer wanted (stopped by an operator's `stop_capture`, by agentic protection turned off, or by a managed policy) cancels at once, with the same log lines as the other cancels; a cycle that finds it not running but still wanted (a start or restart of it failed, which the daemon would try again within 5 minutes) cancels at once too, and its line says the capture could not be restarted. A capture restart under way or one that worked (an interface change, a whitelist, blacklist or filter change) never reads as stopped and cancels nothing. Nothing cancels on the daemon's own shutdown (`background-stop`, the service stopping), a capture that never started, or a read the daemon does not answer.
+
+**A capture that ends by itself cancels (2.4.3)**: with the same options, the gate also reads what of the capture ended without being asked: its task was ended by something else, reading an interface kept failing, or an interface gave no more packets. Such an end cancels at the next check (about 10 seconds), also when the daemon has started the capture again since: the traffic in between was not captured, so the job cannot be certified. The cancel line and the reason given to the CI provider name the interface, the time and the cause. An interface that goes away (a VPN or container tunnel that closes, an adapter that is removed) has no traffic left to miss: it is a warning in the daemon's log and cancels nothing, unless it carried the default route or no interface is left captured. The exit code is the one of the other live cancels. What the capture runs on now, and its last ends with their cause and time: `edamame_cli rpc get_capture_run` on the machine.
 
 ```bash
 # Start with automatic cancellation on violation
@@ -1050,6 +1138,10 @@ fi
 | `--agent-kill-switch-policy MODE` | The organization's AI policy check fails on this device, and a cause of the failure names the agent (the agent itself, or for instance an MCP server it uses). The verdict comes from EDAMAME Hub: this trigger needs a daemon connected to a domain (`start`, `foreground-start`). |
 | `--agent-kill-switch-attacks MODE` | A confirmed Critical attack pattern finding is attributed to the agent. The findings are the attack pattern detector's, and a finding is confirmed by the model that adjudicates them: this trigger needs the detector to run and a model configured (EDAMAME Portal or your own), with an adjudication mode other than `deterministic`. |
 
+**Folders** (from EDAMAME Posture 2.4.3): when an allow list of your organization restricts the folders AI agents may use, an agent that used another one breaks the policy like an agent that is not allowed. This needs the `folders` category to be [shared with the Hub](#what-is-shared-with-the-hub-about-ai-agents). An agent is warned about, stopped or quarantined only for a use this device recorded itself and is certain of, later than the list and later than the day this device first had it: what an agent did last week is never held against it. A folder that is only probably used is shown and stops nothing on this device; EDAMAME Hub counts it as outside the list like any other. The status names the folder (`causes`, `kind` `folder`) and the list (`source`), and tells which folders could not be judged and why (`folders_not_judged`); the log says both without the names of the folders.
+
+A device older than 2.4.3 reports no folder. Until it is updated it does not satisfy a list that restricts folders, so a policy or an access rule that uses the list fails there; no agent is stopped for it. Update your devices before you restrict folders. The same holds for a device that keeps the `folders` category to itself.
+
 **The modes**, in lower case:
 
 | Mode | What the daemon does |
@@ -1096,7 +1188,7 @@ sudo systemctl restart edamame_posture.service
 
 **What happens to an agent**:
 
-- **Policy trigger**: the first time, the agent gets a notice (60 seconds, `notice_secs` in the status), then it is stopped. From then on it is blocked: it is stopped each time it starts, until the cause is fixed and EDAMAME Hub gives a passing verdict. A daemon that cannot reach the Hub lifts no block.
+- **Policy trigger**: the first time, the agent gets a notice (60 seconds, `notice_secs` in the status), then it is stopped. From then on it is blocked: it is stopped each time it starts, until the cause is fixed and EDAMAME Hub gives a passing verdict. A daemon that cannot reach the Hub keeps the block for three days after the last answer that named the agent, then the agent is allowed again: the log and one notification say so, and the agent is blocked again when the Hub says so (from EDAMAME Posture 2.4.3; earlier versions keep the block).
 - **Attacks trigger**: the agent the finding is attributed to is stopped once for that finding, at once, or after the same notice when stopping it closes the application it runs in.
 
 #### Quarantine
@@ -1105,22 +1197,28 @@ sudo systemctl restart edamame_posture.service
 
 - **What is locked**: the agent's own launch programs, as EDAMAME publishes them for each agent. Never a shell, a shared runtime such as Node.js or Python, a program of the system or a program of EDAMAME. Nothing is moved, changed inside or deleted.
 - **Where it acts**: for an agent and a system where EDAMAME has measured it on real installs. Elsewhere `quarantine` acts as `enforce`, and the status says `not_validated`.
-- **On Windows** the service keeps its record of the locks in `%ProgramData%\EDAMAME`, a folder that SYSTEM or the Administrators must own. `install-service` sees to that. When the status says that another account can change the folder, run `edamame_posture install-service` again as an administrator.
+- **On Windows** the service keeps its record of the locks in `%ProgramData%\EDAMAME`, a folder that SYSTEM or the Administrators must own. `install-service` and the service itself see to that when an administrator made the folder. One that another account made is not used, and nothing is locked: look at what is in it, then run `icacls "%ProgramData%\EDAMAME" /setowner *S-1-5-32-544` as an administrator.
 - **It is checked** every 30 seconds, and at once when a process of the agent is seen. A program made runnable again by hand, by a reinstall or by the agent's own update is locked again, and that is reported.
-- **It ends** when the AI policy passes again, when the agent is allowed again (by you, unless your organization locks the setting), when the trigger is set to another mode, or when protection is turned off. The programs get back the permissions they had.
+- **It ends** when the AI policy passes again, when the agent is allowed again (by you, unless your organization locks the setting), when no answer of the Hub has confirmed the block for three days, when the trigger is set to another mode, or when protection is turned off. The programs get back the permissions they had.
 - **It outlives the daemon.** Stopping or restarting the daemon, or upgrading EDAMAME Posture, leaves the quarantine as it is. Removing the package (or `uninstall-service`) ends it. To end it by hand, with the daemon stopped:
 
 ```bash
 sudo edamame_posture agent-quarantine-release-all
 ```
 
-The command says how many programs were released and exits non-zero when one is left or could not be reached. A daemon that runs with the trigger still at `quarantine` locks them again within a minute.
+The command says how many programs were released and exits non-zero when one is left or could not be reached. On Windows it also starts again the background services that ended with a stopped agent. A daemon that runs with the trigger still at `quarantine` locks them again within a minute.
 
 A program in a folder that is not there at that moment (a home directory that is not mounted, for example) stays locked, and removing the package does not change that. The command names the place it had when it was locked. Once the folder is back, any one of these releases it:
 
 - run the command again;
 - if the package is gone, install it again: the daemon releases the program when it starts;
 - by hand, on the file itself. Linux: `chmod a+x FILE`, then `setfattr -x user.edamame.agent-quarantine FILE`. macOS: `chmod a+x FILE`, then `xattr -d com.edamametechnologies.agent-quarantine FILE`. Windows: remove the entry that denies `Everyone` the right to execute the file, in its security settings.
+
+When both the record of the locks and the mark on the file are gone (the folder of the record was deleted and the attributes of the file removed, on Linux or macOS), nothing says that the daemon took the permission away, and no release finds the program. `chmod a+x FILE` gives it back; so does installing the agent again.
+
+Before you go back to a version older than 2.4.2, end the quarantine: set the trigger to another mode and wait for the status to say that nothing is left, or stop the daemon and run the command above. Older versions know nothing of a locked program. The `.deb` package does this itself.
+
+When the EDAMAME application runs on the same machine, both use the same locks. The one that starts can remove a lock the other wants, once; the other applies it again within 30 seconds and reports it as undone.
 
 An administrator of the machine can always undo a quarantine: it keeps an agent out of use and shows who tries to bring it back, it is not a barrier against someone who controls the machine.
 
@@ -1145,12 +1243,13 @@ The two are independent and can be combined; `--cancel-on-violation` and the `--
 | `blocked` | The agents the policy names: `notice`, `blocked`, `quarantined`, or `would_block` in `warn` mode |
 | `blocked[].quarantine`, `blocked[].quarantine_detail` | In `quarantine` mode, the state of the lock: `applied`, or why it is not (fully) in force (`wanted`, `partial`, `failed`, `not_validated`, `unsupported`, `cannot_tell`). An agent whose lock is not in force stays `blocked` |
 | `blocked[].quarantine_files`, `blocked[].quarantine_restored` | The programs locked now, and how many times a lock was undone and applied again |
+| `waiting_stops` | The stops that wait for the end of their notice, the next one first: the agent, the trigger, and the seconds left when the status was read (`remaining_secs`). From EDAMAME Posture 2.4.3 |
 | `quarantine_releases_pending` | Agents that may run again and whose programs are still locked: the removal is tried again until it is done |
 | `recent_stops` | The last stops, with the number of processes and the `outcome`: `stopped`, `forced`, `partly`, `refused`, `failed`, or `would_stop` in `warn` mode |
 
 A `state` of `degraded` or `cannot_tell` means the kill switch could not do its work: do not read it as "nothing to stop".
 
-**In the log**: the daemon's lines about the kill switch start with `Kill switch:` (`edamame_posture logs`). It says the modes in force at start and why they are not in force, a notice, a block, a stop, what `warn` would have stopped, a check that could not tell, and a block lifted. The lines carry agent names and counts, never a command line, a path or an account name.
+**In the log**: the daemon's lines about the kill switch start with `Kill switch:` (`edamame_posture logs`). It says the modes in force at start and why they are not in force, a notice, a block, a stop, what `warn` would have stopped, a check that could not tell, a block lifted, and a block that ended because the Hub did not confirm it. The lines carry agent names and counts, never a command line, a path or an account name.
 
 ```
 Kill switch: in force: policy enforce, attacks warn
@@ -1159,7 +1258,7 @@ Kill switch: violation: claude_code stopped (AI policy check): 3 process(es), ou
 Kill switch: block lifted: claude_code may run again
 ```
 
-**Notifications**: with Slack or Telegram configured (see [Security Assistant](#2-security-assistant-continuous-remediation)), the daemon sends the kill switch's notifications there: a notice, a stop (or a stop that could not be made), what `warn` would have stopped, a kill switch that cannot do its work, and a kill switch that was turned down.
+**Notifications**: with Slack or Telegram configured (see [Security Assistant](#2-security-assistant-continuous-remediation)), the kill switch's notifications go there: a notice, a stop (or a stop that could not be made), what `warn` would have stopped, a quarantine that begins or ends, a block that ended because the Hub did not confirm it, a kill switch that cannot do its work, and a kill switch that was turned down. The EDAMAME Security app sends them too when it is the one that runs the kill switch (from version 2.4.3).
 
 **Managed devices**: your organization can set the two modes, and lock them, through its device management or EDAMAME Hub. A locked mode is not changed by the flags: the daemon logs the refusal, starts as usual, and the status shows `managed` and `locked`.
 
@@ -1167,11 +1266,12 @@ Kill switch: block lifted: claude_code may run again
 
 - The kill switch stops an agent a few seconds after it starts. It does not prevent the start: what the agent did in those seconds is done.
 - On Linux and Windows an agent is identified by its name; on macOS by its name or its code signature. A program that runs under another name is not recognized as the agent.
-- On macOS and Linux the agent's processes are asked to end, and those that still run 5 seconds later are killed (outcome `forced`). On Windows they are terminated at once, without a request to quit. Either way, what the agent had not saved is lost.
-- On Windows, a stop by the policy trigger also ends the background service that Claude Desktop installs (`CoworkVMService`), which would otherwise go on after the application. The daemon starts it again when the agent is allowed again, if the daemon ended it. When EDAMAME Posture is removed while the agent is blocked, the service stays off until Windows starts again or an administrator starts it. Available from EDAMAME Posture 2.4.2.
-- A daemon that does not run as root (as an administrator on Windows) cannot stop an agent that runs under another account. The stop is then recorded with the outcome `refused` and the log says so; it is not reported as stopped.
+- An agent that runs as root or SYSTEM is stopped too (from EDAMAME Posture 2.4.3) when the place of its program or the script it runs identifies it. One that only has the name of an agent is left running, and the outcome says `refused`. A service or a program of the system, and EDAMAME itself, are never stopped.
+- On macOS and Linux the agent's processes are asked to end, and those that still run 5 seconds later are killed (outcome `forced`). On Windows a program with a window is asked to close it and has the same 5 seconds (from EDAMAME Posture 2.4.3), when it runs in the session of the user; a command line program is terminated at once. Either way, what the agent had not saved is lost.
+- On Windows, a stop by the policy trigger also ends the background service that Claude Desktop installs (`CoworkVMService`), which would otherwise go on after the application. The daemon starts it again when the agent is allowed again, if the daemon ended it; a start that fails is tried again every hour. The removal of EDAMAME Posture starts it again too (from EDAMAME Posture 2.4.3). A service that an administrator turned off stays off. Available from EDAMAME Posture 2.4.2.
+- A daemon that does not run as root (as an administrator on Windows) cannot stop an agent that runs under another account. The stop is then recorded with the outcome `refused` or `failed` and the log says so; it is not reported as stopped.
 - When the daemon cannot read the running agents, or the AI policy check gives no verdict, nothing is stopped and no block is lifted. The status and the log say it.
-- With Slack or Telegram, at most 12 notifications of one kind are sent in 10 minutes; when there are more, one message says that the next ones are held back. The status and the log still hold them all. A notification that could not be sent is not sent again.
+- With Slack or Telegram, at most 12 notifications of one kind are sent in 10 minutes; when there are more, one message says that the next ones are held back. The status and the log still hold them all. A notification that certainly did not arrive (no connection, for example) is sent again up to three times, within about six minutes; one that may have arrived is not, so that none arrives twice. A notification that still waits when the daemon ends is not sent later.
 - `warn` stops nothing: it reports.
 
 ### Combining Automation Options
@@ -1204,7 +1304,7 @@ edamame_posture start \
 # ...
 
 # 4. Final verification with network violation detection
-edamame_posture get-sessions \
+sudo edamame_posture get-sessions \
   --fail-on-whitelist \
   --fail-on-blacklist \
   --fail-on-anomalous
@@ -1305,7 +1405,7 @@ edamame_posture start \
 For environments where connecting to a domain or central service isn't possible or desired, you can run the background monitor in disconnected mode:
 
 ```
-edamame_posture background-start-disconnected [--network-scan] [--packet-capture] [--whitelist <NAME>] [--fail-on-whitelist] [--fail-on-blacklist] [--fail-on-findings] [--include-local-traffic] [--cancel-on-violation] [--llm-api-key <KEY>] [--agentic-mode MODE] [--agentic-provider PROVIDER] [--agentic-interval SECONDS] [--agent-kill-switch-policy MODE] [--agent-kill-switch-attacks MODE]
+edamame_posture background-start-disconnected [--network-scan] [--packet-capture] [--whitelist <NAME>] [--fail-on-whitelist] [--fail-on-blacklist] [--fail-on-findings] [--include-local-traffic] [--cancel-on-violation] [--llm-api-key <KEY>] [--agentic-mode MODE] [--agentic-provider PROVIDER] [--agentic-interval SECONDS] [--agent-kill-switch-policy MODE] [--agent-kill-switch-attacks MODE] [--name-lookup WHO] [--no-usage-statistics] [--no-crash-reports]
 ```
 
 This enables all the monitoring and whitelist enforcement capabilities locally without requiring a registered domain:
@@ -1313,6 +1413,22 @@ This enables all the monitoring and whitelist enforcement capabilities locally w
 - Whitelist enforcement without any external connectivity
 - Security assistant support with EDAMAME Portal LLM (`--agentic-provider edamame` + `EDAMAME_LLM_API_KEY` env) or BYOLLM
 - Ideal for sensitive environments or isolated runners where external communication is not allowed
+
+Since 2.4.3 this command and the daemon it starts open no connection to EDAMAME's services:
+- No Hub account is used. An account an earlier start saved is left as it is, for the next connected start, and an enrollment or a connection asked of this daemon is refused.
+- No usage event and no error report is sent, and no service is asked for this computer's public address or location.
+- No published model or list is downloaded: the daemon uses the whitelists, the blacklists and the detection models of its version, or the last ones an earlier connected start downloaded. Update `edamame_posture` to renew them.
+- The breach check of an e-mail address gets no answer in this mode.
+
+What still leaves the computer is what you asked for:
+- The AI provider, when you name one. EDAMAME's Portal is one of them: it is reached with `--agentic-provider edamame`, or with a Portal key and no provider name.
+- Slack or Telegram, when you set their tokens.
+- With `--packet-capture`, reverse DNS lookups of the addresses seen, at public DNS services: `--name-lookup system` asks this computer's own DNS servers instead, and `--name-lookup none` asks nobody. With `--network-scan`, the discovery of the local network. On Windows, the download of Npcap when a capture needs it and it is not installed.
+- On Linux, a check that needs a small program the distribution packages (`virt-what`) may install it with the package manager, from the distribution's repositories.
+
+Other `edamame_posture` commands are programs of their own and connect as they need to.
+
+The installed **service** without an account is another thing, although its log and its configuration file call it disconnected too. It reports to no Hub, but it still connects to EDAMAME's services: it downloads the published detection models, whitelists and blacklists, and it sends usage statistics and crash reports unless you [turn them off](#usage-statistics-and-crash-reports). `sudo edamame_posture get-privacy` shows what the running daemon shares. For a daemon that opens none of these connections, stop the service and use the command above.
 
 ## Preventing Supply Chain Attacks
 EDAMAME Posture provides critical protection against supply chain attacks in CI/CD pipelines:
@@ -1444,13 +1560,13 @@ After build and tests, verify that no unauthorized network connections occurred 
 ```bash
 # Fail the workflow if any network traffic violated the whitelist
 # Also fail if any blacklisted connections are detected (default behaviour)
-edamame_posture get-sessions --fail-on-whitelist --fail-on-blacklist
+sudo edamame_posture get-sessions --fail-on-whitelist --fail-on-blacklist
 
 # To also fail when anomalous connections (machine learning detection) are observed
-edamame_posture get-sessions --fail-on-whitelist --fail-on-blacklist --fail-on-anomalous
+sudo edamame_posture get-sessions --fail-on-whitelist --fail-on-blacklist --fail-on-anomalous
 
 # To check only whitelist conformance and ignore blacklist/anomaly signals
-edamame_posture get-sessions --fail-on-whitelist
+sudo edamame_posture get-sessions --fail-on-whitelist
 ```
 
 Example (GitHub Actions):
@@ -1459,7 +1575,7 @@ Example (GitHub Actions):
   run: |
     # Fail the workflow if any network traffic violated the whitelist
     # or if any blacklisted connections are detected
-    edamame_posture get-sessions --fail-on-whitelist --fail-on-blacklist
+    sudo edamame_posture get-sessions --fail-on-whitelist --fail-on-blacklist
     
     # Optionally check for anomalous connections too
     # edamame_posture get-sessions --fail-on-whitelist --fail-on-blacklist --fail-on-anomalous
@@ -1471,7 +1587,7 @@ verify_network:
   stage: cleanup
   script:
     # Exits non-zero if whitelist was violated or blacklisted traffic detected
-    - edamame_posture get-sessions
+    - sudo edamame_posture get-sessions
 ```
 
 By following this pattern, you maintain a zero-trust security posture for all your CI/CD pipelines, effectively preventing supply chain attacks like the one described in CVE-2025-30066.
@@ -1571,7 +1687,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamamete
 > The installer automatically enables and starts the service (systemd on Debian/Ubuntu, OpenRC on Alpine) as soon as configuration parameters are provided—no extra flag required.
 
 > **How it installs:**  
-> - Linux: prefers APK on Alpine and APT on Debian/Ubuntu-family distros, falling back to the correct GNU/MUSL binary when unavailable.  
+> - Linux: prefers APK on Alpine and APT on Debian/Ubuntu-family distros, falling back to the correct GNU/MUSL binary when unavailable. On other distributions (Fedora, RHEL, openSUSE, Arch) it installs the static program, without a service.  
 > - macOS: installs the notarized `.pkg`, which lays down an app-like bundle with an embedded ES provisioning profile and exposes `/usr/local/bin/edamame_posture`; falls back to Homebrew cask, then bare binary.  
 > - Windows: tries Chocolatey first, otherwise downloads the standalone `.exe`.  
 > See [`INSTALL.md`](INSTALL.md) for the full decision tree, supported flags (e.g., `--state-file`, `--debug-build`), and service-management details.
@@ -1787,7 +1903,7 @@ If you prefer not to add a repository, you can install the Debian package manual
    ```
 
    **Disconnected Mode** (No Hub connection):
-   Leave `edamame_user`, `edamame_domain`, and `edamame_pin` empty. The service will start in disconnected mode.
+   Leave `edamame_user`, `edamame_domain`, and `edamame_pin` empty. The service starts without a Hub account. It still downloads the published detection models and lists, and sends usage statistics and crash reports unless you turn them off with `usage_statistics: "off"` and `crash_reports: "off"`; for a daemon that opens no connection to EDAMAME's services, stop the service and use `background-start-disconnected` (see [Disconnected Background Mode](#4-disconnected-background-mode)).
 
    Keys missing from the file read as their defaults: the package creates the
    file from its template (`/usr/share/edamame_posture/edamame_posture.conf`)
@@ -1797,7 +1913,9 @@ If you prefer not to add a repository, you can install the Debian package manual
    absent until you add them. Since 2.0.3 the file is not a dpkg conffile, so
    an upgrade never stops at dpkg's configuration-file question (up to 2.0.2
    it was, and `apt-get -y` or unattended-upgrades stopped there whenever the
-   packaged file changed). `apt-get purge` removes it. The service wrapper
+   packaged file changed). `apt-get purge` removes it, with what the service
+   keeps in root's home (`/root/.edamame`: the Hub credentials, the LLM key,
+   the settings and the history); `apt-get remove` keeps both. The service wrapper
    hands the PIN to the daemon in `EDAMAME_PIN`, never on its command line.
 
 4. **Start** the service:
@@ -1815,13 +1933,13 @@ If you prefer not to add a repository, you can install the Debian package manual
 #### Manual Linux Binary Installation
 For other Linux distributions or portable installation:
 
-1. **Download Binary**: From the Releases page, download the binary for your architecture:
+1. **Download Binary**: From the Releases page, download the binary for your architecture. The `gnu` ones need `libpcap.so.0.8`, the name Debian and Ubuntu give the library; on Fedora, RHEL, openSUSE, Arch and Alpine take a `musl` one, which needs no library:
    - **x86_64 (64-bit)**: [edamame_posture-2.4.2-x86_64-unknown-linux-gnu](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-x86_64-unknown-linux-gnu)
    - **i686 (32-bit)**: [edamame_posture-2.4.2-i686-unknown-linux-gnu](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-i686-unknown-linux-gnu)
    - **aarch64 (ARM 64-bit)**: [edamame_posture-2.4.2-aarch64-unknown-linux-gnu](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-aarch64-unknown-linux-gnu)
    - **armv7 (ARM 32-bit)**: [edamame_posture-2.4.2-armv7-unknown-linux-gnueabihf](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-armv7-unknown-linux-gnueabihf)
-   - **x86_64 (64-bit) for Alpine Linux (musl)**: [edamame_posture-2.4.2-x86_64-unknown-linux-musl](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-x86_64-unknown-linux-musl)
-   - **aarch64 (ARM 64-bit) for Alpine Linux (musl)**: [edamame_posture-2.4.2-aarch64-unknown-linux-musl](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-aarch64-unknown-linux-musl)
+   - **x86_64 (64-bit), static (musl)**: [edamame_posture-2.4.2-x86_64-unknown-linux-musl](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-x86_64-unknown-linux-musl)
+   - **aarch64 (ARM 64-bit), static (musl)**: [edamame_posture-2.4.2-aarch64-unknown-linux-musl](https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v2.4.2/edamame_posture-2.4.2-aarch64-unknown-linux-musl)
 
 2. **Install Binary**: Extract if needed and place the edamame_posture binary into a directory in your PATH (such as `/usr/local/bin`). For example:
 ```bash
@@ -1915,8 +2033,8 @@ Once installed, EDAMAME Posture is invoked via the `edamame_posture` command. Mo
 - **background-attack-pattern-dismiss** `<FINDING_KEY>` / **background-attack-pattern-undismiss** `<FINDING_KEY>`: Dismiss or restore vulnerability findings by finding key. Same rule semantics as the divergence pair since core 1.9.1: dismiss creates a `Finding`-scope rule, undismiss removes it, and a broader covering rule is named rather than removed.
 - **check-policy** `<min_score>` `"<threat_ids>"` `"[tag_prefixes]"`: Check whether the system meets a specified security policy. You provide a minimum score threshold, a comma-separated list of critical threat IDs to ensure are not present (or have specific states), and optional tag prefixes for compliance frameworks. This command exits with code 0 if the policy is met, or non-zero if not met (making it perfect for CI gating).
 - **check-policy-for-domain** `<domain>` `<policy_name>`: Similar to check-policy, but retrieves the policy requirements from EDAMAME Hub for the given domain and policy name. This allows centralized policies to be enforced on the local machine. Requires that the machine is enrolled (or at least has a policy cached) for that domain.
-- **start** `--user <USER>` `--domain <DOMAIN>` `--pin <PIN>` | `--pin-file <PATH>` | `EDAMAME_PIN` `[--device-id <ID>]` `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key <KEY>]` `[--agentic-mode <MODE>]` `[--agentic-provider <PROVIDER>]` `[--agentic-interval <SECONDS>]` `[--agent-kill-switch-policy <MODE>]` `[--agent-kill-switch-attacks <MODE>]`: Start continuous monitoring and conditional access control. Typically run as a background service or daemon. You must supply your Hub user/email, domain, and one-time PIN (from Hub) to register the device session. Optional flags enable LAN scanning, packet capture, whitelist enforcement, live vulnerability-finding enforcement, local traffic inclusion, AI Assistant automation (with EDAMAME Portal LLM via `--llm-api-key` or BYOLLM), pipeline cancellation on violations, and the agent kill switch (`off`, `warn` or `enforce` for each trigger, see [Agent Kill Switch](#5-agent-kill-switch)). This will keep running until stopped and enforce policy/network rules in real-time (e.g., locking down access if posture degrades or active vulnerability findings appear).
-- **background-start-disconnected** `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key KEY]` `[--agentic-mode MODE]` `[--agentic-provider PROVIDER]` `[--agentic-interval SECONDS]` `[--agent-kill-switch-policy MODE]` `[--agent-kill-switch-attacks MODE]`: Start the background monitoring in a local-only mode (no connection to EDAMAME Hub). Combine `--network-scan` for LAN discovery with `--packet-capture` when you need traffic capture + whitelist enforcement. `--fail-on-whitelist` does not need `--whitelist` (2.3.5): the live check reads the whitelist the daemon has loaded, including one set later. Optional flags enable whitelist/blacklist/vulnerability-finding enforcement with failure conditions, local traffic inclusion, pipeline cancellation on violations, AI Assistant mode (`auto`/`analyze`/`off`/`disabled`), provider selection (`edamame`, `claude`, `openai`, `ollama`, `bedrock`, `mistral`, `none`), and processing interval. For AI, use `--llm-api-key` or set `EDAMAME_LLM_API_KEY` environment variable. This is useful for CI runners or standalone usage where you want monitoring without cloud integration. This process runs until killed; typically you'd run it in a screen/tmux or as a service.
+- **start** `--user <USER>` `--domain <DOMAIN>` `--pin <PIN>` | `--pin-file <PATH>` | `EDAMAME_PIN` `[--device-id <ID>]` `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key <KEY>]` `[--agentic-mode <MODE>]` `[--agentic-provider <PROVIDER>]` `[--agentic-interval <SECONDS>]` `[--agent-kill-switch-policy <MODE>]` `[--agent-kill-switch-attacks <MODE>]` `[--name-lookup <WHO>]` `[--no-usage-statistics]` `[--no-crash-reports]`: Start continuous monitoring and conditional access control. Typically run as a background service or daemon. You must supply your Hub user/email, domain, and one-time PIN (from Hub) to register the device session. Optional flags enable LAN scanning, packet capture, whitelist enforcement, live vulnerability-finding enforcement, local traffic inclusion, AI Assistant automation (with EDAMAME Portal LLM via `--llm-api-key` or BYOLLM), pipeline cancellation on violations, and the agent kill switch (`off`, `warn` or `enforce` for each trigger, see [Agent Kill Switch](#5-agent-kill-switch)). This will keep running until stopped and enforce policy/network rules in real-time (e.g., locking down access if posture degrades or active vulnerability findings appear).
+- **background-start-disconnected** `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key KEY]` `[--agentic-mode MODE]` `[--agentic-provider PROVIDER]` `[--agentic-interval SECONDS]` `[--agent-kill-switch-policy MODE]` `[--agent-kill-switch-attacks MODE]` `[--name-lookup WHO]` `[--no-usage-statistics]` `[--no-crash-reports]`: Start the background monitoring in a local-only mode: no connection to EDAMAME's services (Hub, usage events, error reports, downloads of models and lists), only to the AI provider and the messaging you set (2.4.3; see [Disconnected Background Mode](#4-disconnected-background-mode)). Combine `--network-scan` for LAN discovery with `--packet-capture` when you need traffic capture + whitelist enforcement. `--fail-on-whitelist` does not need `--whitelist` (2.3.5): the live check reads the whitelist the daemon has loaded, including one set later. Optional flags enable whitelist/blacklist/vulnerability-finding enforcement with failure conditions, local traffic inclusion, pipeline cancellation on violations, AI Assistant mode (`auto`/`analyze`/`off`/`disabled`), provider selection (`edamame`, `claude`, `openai`, `ollama`, `bedrock`, `mistral`, `none`), and processing interval. For AI, set the `EDAMAME_LLM_API_KEY` environment variable, or name a file that holds the key with `--llm-api-key-file` (2.4.3; see [The API key in a file](#the-api-key-in-a-file)); `--llm-api-key` works too. This is useful for CI runners or standalone usage where you want monitoring without cloud integration. This process runs until killed; typically you'd run it in a screen/tmux or as a service.
 - **get-sessions** `--fail-on-whitelist` `--fail-on-blacklist` `--fail-on-anomalous` `[--since <RFC3339>]` `--zeek-format` `--include-local-traffic`: Report network sessions from the background process. Use the `--fail-on-*` flags to cause a non-zero exit code when violations are detected, optionally format output as Zeek, and include local traffic if desired. Returns exit code 0 when no fatal violations are detected. `--fail-on-whitelist` checks the whitelist active in the daemon: with none active there is nothing to check, and an active whitelist whose capture is not running exits 2 (its conformance cannot be certified). With any `--fail-on-*` flag the command first asks the daemon for a capture pass (up to 30 s); a daemon that cannot run one adds a line on stderr and the checks read the sessions of its last pass. `--fail-on-anomalous` passes while the anomaly model still warms up and says so on stderr. `--fail-on-blacklist` and `--fail-on-anomalous` read the sessions the daemon holds, including those it saw before the capture stopped, and exit 1 when there is one; with none held, they exit 2 when the capture is not running or the daemon does not answer their check: such sessions cannot be ruled out. When the checks disagree, a violation wins: exit 1 when any check found a violation, else 2 when any check could not be certified. `--since <RFC3339>` (with a `--fail-on-*` flag) scopes the checks to one CI job: only the sessions last active at or after that time fail them; older sessions are printed as warnings, and a session without a readable last activity counts. A `--since` that is not an RFC 3339 date-time, or is in the future, exits 3.
 - **flodbadd**: Perform a quick scan of the local network (LAN) to identify other devices on your subnet. This can reveal potential rogue devices or just provide situational awareness. It lists IP addresses and basic host info for devices it can detect.
 - **request-signature**: Generate a security posture signature for the current device state. The output is a cryptographic signature (token) that represents the current posture (including all threat checks and scores). This signature can be stored or embedded (for example, in a Git commit message) as proof of posture at a point in time.
@@ -1954,13 +2072,14 @@ For completeness, here is a list of EDAMAME Posture CLI subcommands with detaile
 - **check-policy** `<MINIMUM_SCORE>` `"<THREAT_IDS>"` `"[TAG_PREFIXES]"` – Local policy compliance check. *Requires admin privileges*. Returns non-zero exit code if policy not met.
 - **check-policy-for-domain** `<DOMAIN>` `<POLICY_NAME>` – Policy check against a Hub-defined domain policy. *Requires admin privileges*. Returns non-zero exit code if policy not met.
 - **check-policy-for-domain-with-signature** `"<SIGNATURE>"` `<DOMAIN>` `<POLICY_NAME>` – Verify a stored posture signature against a domain policy (for historical verification).
-- **start** (alias for **background-start**) `--user <USER>` `--domain <DOMAIN>` `--pin <PIN>` | `--pin-file <PATH>` | `EDAMAME_PIN` `[--device-id <ID>]` `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key <KEY>]` `[--agentic-mode <MODE>]` `[--agentic-provider <PROVIDER>]` `[--agentic-interval <SECONDS>]` `[--agent-kill-switch-policy <MODE>]` `[--agent-kill-switch-attacks <MODE>]` – Start continuous monitoring and Hub integration as a background daemon. *Requires admin privileges*.
+- **start** (alias for **background-start**) `--user <USER>` `--domain <DOMAIN>` `--pin <PIN>` | `--pin-file <PATH>` | `EDAMAME_PIN` `[--device-id <ID>]` `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key <KEY>]` `[--agentic-mode <MODE>]` `[--agentic-provider <PROVIDER>]` `[--agentic-interval <SECONDS>]` `[--agent-kill-switch-policy <MODE>]` `[--agent-kill-switch-attacks <MODE>]` `[--name-lookup <WHO>]` `[--no-usage-statistics]` `[--no-crash-reports]` – Start continuous monitoring and Hub integration as a background daemon. *Requires admin privileges*.
 - **foreground-start** – Start continuous monitoring in the foreground (used by systemd services). Accepts the same flags as `background-start` for device labeling, network configuration, and AI assistant behavior. *Requires admin privileges*.
-- **background-start-disconnected** `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key <KEY>]` `[--agentic-mode MODE]` `[--agentic-provider PROVIDER]` `[--agentic-interval SECONDS]` `[--agent-kill-switch-policy MODE]` `[--agent-kill-switch-attacks MODE]` – Start continuous monitoring in offline mode without Hub connection. *Requires admin privileges*.
+- **background-start-disconnected** `[--network-scan]` `[--packet-capture]` `[--whitelist <NAME>]` `[--fail-on-whitelist]` `[--fail-on-blacklist]` `[--fail-on-findings]` `[--include-local-traffic]` `[--cancel-on-violation]` `[--llm-api-key <KEY>]` `[--agentic-mode MODE]` `[--agentic-provider PROVIDER]` `[--agentic-interval SECONDS]` `[--agent-kill-switch-policy MODE]` `[--agent-kill-switch-attacks MODE]` `[--name-lookup WHO]` `[--no-usage-statistics]` `[--no-crash-reports]` – Start continuous monitoring in offline mode, without a connection to EDAMAME's services. *Requires admin privileges*.
 - **stop** (alias for **background-stop**) – Stop a running background monitoring process.
 - **status** (alias for **background-status**) – Check the status of the background monitoring process.
 - **agent-kill-switch-status** (alias for **background-agent-kill-switch-status**) – Print the agent kill switch's status from the background process as JSON: the modes as set and in force, the agents the AI policy names, the last stops. Exits 0; non-zero when no background process answers. See [Agent Kill Switch](#5-agent-kill-switch).
-- **agent-quarantine-release-all** – Make every program the agent kill switch quarantined runnable again. Requires admin privileges (an ordinary account releases only what a daemon it runs itself quarantined, and the command then exits non-zero); needs no background process. Exits non-zero when a program is left. See [Quarantine](#quarantine).
+- **get-privacy** (alias for **background-get-privacy**) – Show what the running daemon shares: usage statistics, crash reports, and which details of the AI checks go to EDAMAME Hub, with who decided it. Exits non-zero when no background process answers. See [Usage Statistics and Crash Reports](#usage-statistics-and-crash-reports) and [What is Shared with the Hub about AI Agents](#what-is-shared-with-the-hub-about-ai-agents).
+- **agent-quarantine-release-all** – Make every program the agent kill switch quarantined runnable again, and on Windows start again the background services that ended with a stopped agent. Requires admin privileges (an ordinary account releases only what a daemon it runs itself quarantined, and the command then exits non-zero); needs no background process. Exits non-zero when a program is left. See [Quarantine](#quarantine).
 - **logs** (alias for **background-logs**) – Display logs from the background process.
 - **get-sessions** (alias for **background-get-sessions**) `--fail-on-whitelist` `--fail-on-blacklist` `--fail-on-anomalous` `[--since <RFC3339>]` – Report network sessions and optionally fail the command when violations are detected. Combine with `--zeek-format` or `--include-local-traffic` to adjust output. Returns exit code 0 when no fatal violations are detected, 1 when any selected fail-on condition is met (blacklisted or anomalous sessions the daemon saw before the capture stopped count), 2 when no condition is met and a selected check cannot be certified (`--fail-on-whitelist` with a whitelist active while the capture is not running; `--fail-on-blacklist` or `--fail-on-anomalous` with no such session held while the capture is not running, or when the daemon does not answer their check; a session list the daemon does not answer also exits 2), 3 when `--since` is not an RFC 3339 date-time or is in the future. With `--since`, only the sessions last active at or after it fail a check; older ones are printed as warnings. While the anomaly model still warms up, `--fail-on-anomalous` with no anomalous session held exits 0 and says on stderr that no session was judged yet. With any `--fail-on-*` flag the daemon runs a capture pass first (up to 30 s); when it cannot, one line on stderr says so and the exit code does not change.
 - **get-exceptions** (alias for **background-get-exceptions**) `[ZEEK_FORMAT]` `[LOCAL_TRAFFIC]` – Report network sessions that don't conform to whitelist rules. Exits 0 whatever it finds (use `get-sessions --fail-on-whitelist` as a gate). With the packet capture not running it checks nothing, prints no session and says so on stderr: an empty output then does not mean every session conforms.
@@ -1992,6 +2111,7 @@ For completeness, here is a list of EDAMAME Posture CLI subcommands with detaile
 - **background-attack-pattern-dismiss** (alias **vulnerability-dismiss**) `<FINDING_KEY>` – Dismiss vulnerability finding by finding key.
 - **background-attack-pattern-undismiss** (alias **vulnerability-undismiss**) `<FINDING_KEY>` – Restore previously dismissed vulnerability finding.
 - **background-attack-pattern-reset-suppressions** (alias **vulnerability-reset-suppressions**) – Reset all vulnerability suppressions.
+- **background-attack-pattern-finding-details** (alias **attack-pattern-finding-details**) `<FINDING_KEY>` – Print one finding as JSON with the detector input it was graded from, whichever detector pass raised it; credentials in command lines are redacted. Exits 3 when the daemon holds no finding with this key.
 - **request-signature** – Generate a cryptographic signature of current posture. *Requires admin privileges*.
 - **get-last-report-signature** (alias for **background-last-report-signature**) – Retrieve the last posture signature from the background service.
 - **request-report** `<EMAIL>` `<SIGNATURE>` – Generate a full security report. Returns non-zero exit code for invalid signature parameter.
@@ -2006,7 +2126,7 @@ For completeness, here is a list of EDAMAME Posture CLI subcommands with detaile
 - **compare-custom-whitelists** `<WHITELIST_JSON_1>` `<WHITELIST_JSON_2>` – Compare two custom whitelist JSON strings and output percentage difference. Exits 3 when a whitelist does not parse, and 2 when the comparison fails for another reason.
 - **compare-custom-whitelists-from-files** `<WHITELIST_FILE_1>` `<WHITELIST_FILE_2>` – Compare two custom whitelist JSON files and output percentage difference. Exits 3 when a file does not parse, and 2 when the comparison fails for another reason.
 - **request-pin** `<USER>` `<DOMAIN>` – Request a PIN for domain connection. Returns non-zero exit code for invalid parameters.
-- **wait-for-connection** (alias for **background-wait-for-connection**) `[TIMEOUT]` – Wait for connection of the background process with optional timeout. Returns exit code 4 for timeout.
+- **wait-for-connection** (alias for **background-wait-for-connection**) `[TIMEOUT]` – Wait for connection of the background process with optional timeout. Exits 4 at the timeout, and 3 at once, with the Hub's reason, when the Hub refuses the report for a reason that does not pass by itself.
 - **completion** `<SHELL>` – Generate shell completion scripts for various shells (bash, zsh, fish, etc.).
 - **help** – Show general help or help for a specific subcommand (e.g., `edamame_posture check-policy --help`).
 
@@ -2041,7 +2161,10 @@ edamame_posture start \
   [--agentic-provider PROVIDER] \
   [--agentic-interval SECONDS] \
   [--agent-kill-switch-policy MODE] \
-  [--agent-kill-switch-attacks MODE]
+  [--agent-kill-switch-attacks MODE] \
+  [--name-lookup WHO] \
+  [--no-usage-statistics] \
+  [--no-crash-reports]
 ```
 
 **Agentic Parameters:**
@@ -2049,6 +2172,12 @@ edamame_posture start \
 - `AGENTIC_PROVIDER`: `edamame`, `claude`, `openai`, `ollama`, `bedrock`, `mistral`, or `none`
 - `AGENTIC_INTERVAL`: Interval in seconds between processing runs (default: `3600`)
 - `--agent-kill-switch-policy` / `--agent-kill-switch-attacks` `MODE`: `off`, `warn` or `enforce`, and for the policy trigger also `quarantine` (not given: the stored setting is left as it is). See [Agent Kill Switch](#5-agent-kill-switch)
+
+**Network Parameters:**
+- `--name-lookup` `WHO`: `public`, `system` or `none` (not given: the stored setting is left as it is). See [Who Names the Network Addresses](#who-names-the-network-addresses)
+
+**Privacy Parameters:**
+- `--no-usage-statistics`, `--no-crash-reports`: send EDAMAME no usage statistics, or no crash report (both are sent by default). See [Usage Statistics and Crash Reports](#usage-statistics-and-crash-reports)
 
 **Note:** CLI/daemon context supports `auto` (execute) and `analyze` (analyze & recommend without execution) in addition to `disabled`. The `semi` and `manual` modes still require interactive confirmation and remain exclusive to the GUI app (edamame_security).
 
@@ -2235,12 +2364,13 @@ The AI Assistant configuration is passed to the background daemon through enviro
 
 **Environment Variables:**
 - `EDAMAME_LLM_API_KEY` - Your LLM API key (required for Claude/OpenAI/Bedrock/Mistral, not needed for Ollama)
+- `EDAMAME_LLM_API_KEY_FILE` - A file that holds the LLM API key on its first line, read by the daemon itself (2.4.3). Also available as `--llm-api-key-file PATH`; see [The API key in a file](#the-api-key-in-a-file)
 - `EDAMAME_LLM_MODEL` - Override default model (optional; required for Bedrock)
   - Default for Claude: `claude-4-5-haiku`
   - Default for OpenAI: `gpt-6.1-terra`
   - Default for Ollama: `llama4`
   - Bedrock: no default, the models depend on your account and region
-  - Default for Mistral: `mistral-medium-latest` (when your key's model list has it)
+  - Default for Mistral: `mistral-medium-latest`, or `mistral-large-latest` when your key's model list no longer has it
 - `EDAMAME_LLM_BASE_URL` - Ollama base URL (optional, default: `http://localhost:11434`)
 - `EDAMAME_LLM_REGION` - AWS region of the Bedrock API key (required for Bedrock; `AWS_REGION` / `AWS_DEFAULT_REGION` are read when unset)
 - `EDAMAME_LLM_REASONING_EFFORT` - Reasoning level of the Bedrock or Mistral model (optional, default: the model's own)
@@ -2250,6 +2380,8 @@ The AI Assistant configuration is passed to the background daemon through enviro
 - `EDAMAME_TELEGRAM_BOT_TOKEN` - Telegram bot token for direct EDAMAME notifications (agentic + divergence) (optional)
 - `EDAMAME_TELEGRAM_CHAT_ID` - Telegram chat ID for direct EDAMAME notifications (agentic + divergence) (optional)
 - `EDAMAME_EXPORT_TO_PORTAL` - Export agentic action history to EDAMAME Portal (optional, default: false). Also available as `--export-to-portal` CLI flag.
+- `EDAMAME_EXPORT_AI_FAILURE_DETAILS`, `EDAMAME_EXPORT_AI_DETAILS` - Which details of the AI checks are shared with EDAMAME Hub (optional, default: none). Also available as `--export-ai-failure-details` and `--export-ai-details`; see [What is Shared with the Hub about AI Agents](#what-is-shared-with-the-hub-about-ai-agents).
+- `EDAMAME_USAGE_STATISTICS`, `EDAMAME_CRASH_REPORTS` - `off`: send EDAMAME no usage statistics, or no crash report (optional, default: on). They hold for every `edamame_posture` command. Also available as `--no-usage-statistics` and `--no-crash-reports` on the start commands; see [Usage Statistics and Crash Reports](#usage-statistics-and-crash-reports).
 
 **How it works:**
 1. Set environment variables in the shell before starting the daemon
@@ -2266,8 +2398,36 @@ the `edamame_posture` systemd service. OpenClaw's `ALERT_TO` and
 **Security Notes:**
 - API keys are stored in the daemon's environment and memory during runtime
 - Keys are never written to disk or log files
-- For production deployments, consider using systemd's `LoadCredential=` or secrets management solutions
+- For production deployments, keep the key out of the environment with a file or a systemd credential, as below
 - When the daemon stops, all credentials are cleared from memory
+
+#### The API key in a file
+
+With `EDAMAME_LLM_API_KEY_FILE` (or `--llm-api-key-file PATH`) the daemon reads
+the key from the first line of a file (2.4.3), and only the path is in its
+environment. `EDAMAME_LLM_API_KEY` keeps working; when both are set, the file
+is what is read.
+
+Only the daemon's account may have access to the file: on Linux and macOS it is
+a file of that account (root) with mode `600` or `400`, on Windows one that the
+Administrators or SYSTEM own and that nobody else can read. A start with any
+other file, a link, or a file without a key ends with an error (exit code 3)
+that names the file and never its content.
+
+```bash
+sudo install -m 600 /dev/null /etc/edamame_llm.key
+sudoedit /etc/edamame_llm.key   # the key, on the first line
+sudo edamame_posture background-start-disconnected --packet-capture \
+  --agentic-mode analyze --agentic-provider edamame --llm-api-key-file /etc/edamame_llm.key
+```
+
+In a systemd unit of your own, a credential does the same:
+
+```ini
+[Service]
+LoadCredential=llm-key:/etc/edamame_llm.key
+Environment=EDAMAME_LLM_API_KEY_FILE=%d/llm-key
+```
 
 
 
@@ -2313,7 +2473,7 @@ Once the Slack integration is configured you can use Slack workflows or connecto
 
 ```bash
 # View AI Assistant activity
-edamame_posture background-logs | grep "AI Assistant"
+sudo edamame_posture background-logs | grep "AI Assistant"
 
 # Expected output:
 # [INFO] AI Assistant enabled: mode=auto, provider=Some("claude"), interval=300s
@@ -2408,10 +2568,10 @@ When the AI escalates a todo (too risky or complex):
 **Review via CLI:**
 ```bash
 # Check what AI escalated
-edamame_posture background-logs | grep "escalated"
+sudo edamame_posture background-logs | grep "escalated"
 
 # Review current todos
-edamame_posture background-score
+sudo edamame_posture background-score
 
 # Manually remediate if needed
 edamame_posture remediate-threat "threat-name"
@@ -2641,7 +2801,7 @@ jobs:
       - name: Verify network conformance
         run: |
           # Fail if network traffic violated the whitelist
-          edamame_posture get-sessions
+          sudo edamame_posture get-sessions
 
       - name: Enforce security policy
         run: |
@@ -2864,7 +3024,7 @@ npm run build
 npm test
 
 # After build completes, create initial whitelist
-edamame_posture create-custom-whitelists > baseline_whitelist_v1.json
+sudo edamame_posture create-custom-whitelists > baseline_whitelist_v1.json
 ```
 
 2. **Iterate and Augment**: Run multiple builds with different configurations to capture all legitimate variations:
@@ -2875,7 +3035,7 @@ sudo edamame_posture set-custom-whitelists-from-file baseline_whitelist_v1.json
 # ... run build ...
 
 # Augment with any new legitimate connections discovered
-edamame_posture augment-custom-whitelists > additional_endpoints_v2.json
+sudo edamame_posture augment-custom-whitelists > additional_endpoints_v2.json
 edamame_posture merge-custom-whitelists-from-files baseline_whitelist_v1.json additional_endpoints_v2.json > baseline_whitelist_v2.json
 ```
 
@@ -2889,7 +3049,7 @@ edamame_posture merge-custom-whitelists-from-files baseline_whitelist_v1.json ad
 # Build 3: Another scenario
 sudo edamame_posture set-custom-whitelists-from-file baseline_whitelist_v2.json
 # ... run build ...
-edamame_posture augment-custom-whitelists > additional_endpoints_v3.json
+sudo edamame_posture augment-custom-whitelists > additional_endpoints_v3.json
 edamame_posture merge-custom-whitelists-from-files baseline_whitelist_v2.json additional_endpoints_v3.json > baseline_whitelist_v3.json
 
 # Continue until you have comprehensive coverage
@@ -2909,7 +3069,7 @@ npm run build
 npm test
 
 # Check for violations - this will exit non-zero if unauthorized connections occurred
-edamame_posture get-sessions
+sudo edamame_posture get-sessions
 ```
 
 #### Supply Chain Attack Detection
@@ -2950,7 +3110,7 @@ $ edamame_posture get-sessions
          https://api.github.com/repos/owner/repo/contents/security/baseline_whitelist.json
     
     # Create augmented version
-    edamame_posture augment-custom-whitelists > new_endpoints.json
+    sudo edamame_posture augment-custom-whitelists > new_endpoints.json
     edamame_posture merge-custom-whitelists-from-files current_baseline.json new_endpoints.json > updated_baseline.json
     
     # Commit back to repository
@@ -2974,7 +3134,7 @@ $ edamame_posture get-sessions
 - name: Verify No Unauthorized Network Activity
   run: |
     # This fails the build if any unauthorized connections occurred
-    edamame_posture get-sessions
+    sudo edamame_posture get-sessions
 ```
 
 #### Automated Baseline Building with GitHub Actions (Auto-Whitelist Mode)
@@ -3253,13 +3413,13 @@ There are two primary ways to obtain posture signatures representing a device's 
 
 1. **On-Demand Signature Generation**: Manually generate a signature on the spot using:
 ```bash
-edamame_posture request-signature
+sudo edamame_posture request-signature
 ```
 This will output a signature string (typically a long base64 or hex token). You might store this or use it immediately (for example, in an environment variable or file).
 
 2. **Retrieve Last Background Signature**: If the `edamame_posture start` background process is running (connected to a domain), it may periodically generate signatures (for example, on significant changes or on request). You can fetch the most recent one with:
 ```bash
-edamame_posture get-last-report-signature
+sudo edamame_posture get-last-report-signature
 ```
 This returns the last captured signature without generating a new one.
 
@@ -3270,7 +3430,7 @@ A powerful use case is embedding these security signatures into your Git workflo
 1. At commit time, generate and include a signature in the commit message:
 ```bash
 # Generate a security posture signature
-SIGNATURE=$(edamame_posture request-signature)
+SIGNATURE=$(sudo edamame_posture request-signature)
 
 # Include the signature in your commit message
 git commit -m "feat: implement new feature
@@ -3391,7 +3551,27 @@ Most EDAMAME Posture commands require administrator or root privileges to run pr
 
 - **Dependencies**: On Windows, the open-source helper service and packet capture driver (Npcap) might be needed for full functionality (as noted on the EDAMAME download page). On Linux, tcpdump or similar capabilities are bundled in the CLI for network capture (no separate install needed). On macOS, the tool may use built-in system extensions for network capture.
 - **Permissions**: The user running EDAMAME Posture should have the rights to perform system changes (install software, change configs) for `remediate` to be fully effective.
-- **DNS lookups during a capture**: While network capture runs, EDAMAME Posture asks three public DNS services for the host names of the addresses it sees in network sessions, local ones included: Google (`8.8.8.8`, `8.8.4.4`), then Cloudflare (`1.1.1.1`, `1.0.0.1`), then Quad9 (`9.9.9.9`, `149.112.112.112`), or their IPv6 addresses. It does not use the resolver configured on the machine. Allow outbound DNS to these services to see names instead of bare addresses; when they cannot be reached, the capture goes on and the sessions show no name from these lookups.
+- **DNS lookups during a capture**: While network capture runs, EDAMAME Posture asks three public DNS services for the host names of the addresses it sees in network sessions, local ones included: Google (`8.8.8.8`, `8.8.4.4`), then Cloudflare (`1.1.1.1`, `1.0.0.1`), then Quad9 (`9.9.9.9`, `149.112.112.112`), or their IPv6 addresses. It does not use the resolver configured on the machine unless you choose so (below). Allow outbound DNS to these services to see names instead of bare addresses; when they cannot be reached, the capture goes on and the sessions show no name from these lookups.
+
+### Who Names the Network Addresses
+
+The TLS handshakes and the DNS answers a capture sees name most of the addresses in network sessions, and nobody is asked for those. From EDAMAME Posture 2.4.3, `--name-lookup` chooses who is asked for the names of the others:
+
+| Value | Who is asked |
+|-------|--------------|
+| `public` | The three public DNS services above. The default |
+| `system` | The DNS servers this computer is set to use, and no other. While they cannot be read nobody is asked: the public services never stand in. A name such a server gives is not checked against the name's own addresses |
+| `none` | Nobody. An address that no TLS handshake or DNS answer named has no name |
+
+```bash
+sudo -E edamame_posture background-start-disconnected --packet-capture --name-lookup system
+```
+
+- Every start command takes the flag. As a service, set `name_lookup` in the service configuration, or give `--name-lookup` to `install.sh`.
+- The setting is stored: a start without the flag leaves it as it was set last. To go back, pass `public`. A start whose choice cannot be applied, for instance because the organization holds the setting (`NameLookup` in a managed configuration), ends with exit code 3 and starts nothing.
+- The daemon's log says who is asked. `edamame_cli rpc get_name_lookup` answers it for a running daemon, and `edamame_cli rpc set_name_lookup '["none"]'` changes it without a restart.
+- An address without a name is harder to judge: expect more alerts to check, some of them graded lower than with the name, and an entry that names a host (in a custom whitelist, or in what an agent is expected or forbidden to reach) does not match it. Every attack recorded for our release tests still raises an alert without any name. A custom whitelist learned with `public` may have to be learned again after a change to `none`.
+- The local network scan (`--network-scan`) asks the devices of your own network for their names, and this setting does not change it.
 
 ### eBPF Process Attribution (Linux)
 
@@ -3403,7 +3583,7 @@ On Linux, EDAMAME Posture uses eBPF (extended Berkeley Packet Filter) for high-p
 - **Accurate attribution** - Maps connections to PIDs, process names, and paths
 
 **Requirements:**
-- Linux kernel 4.18+ (5.x+ recommended)
+- Linux kernel 5.8 or later (an older kernel falls back to netstat-based resolution)
 - BTF (BPF Type Format) support in kernel
 - Root privileges or `CAP_SYS_ADMIN` + `CAP_BPF`
 
@@ -3429,7 +3609,11 @@ In GitHub Actions, eBPF works automatically on native Ubuntu runners. For contai
 container:
   image: ubuntu:24.04
   options: --cap-add=SYS_ADMIN --cap-add=BPF --cap-add=NET_ADMIN
+  volumes:
+    - /sys/kernel/tracing:/sys/kernel/tracing:ro
 ```
+
+The volume lets the daemon see programs start. Without it, connections are still captured, but programs in the container are named after the thread that connected (`MainThread` for Node.js) and the `kernel_process_events` line of the monitoring coverage reads `unmeasured`.
 
 If steps run as another user than the daemon, add `--cap-add=SYS_PTRACE` so the daemon can see the files their processes hold open. It lets root in the container inspect and control every process in it.
 
@@ -3443,7 +3627,7 @@ EDAMAME Posture CLI is designed to provide clear error messages and codes for co
 - In case of runtime errors (e.g., failure to connect to EDAMAME Hub, inability to write to a log or output file, etc.), the tool will return a non-zero exit code and print a descriptive error message to STDERR.
 - Remediation actions that fail will indicate the failure (for example, "Failed to enable firewall: <system error>"). The CLI will continue with other actions where possible, and at the end may return an error code indicating partial failure.
 
-On macOS/Linux, daemon logs are written to `/var/log/edamame/edamame_posture_{pid}.YYYY-MM-DD.log` (daily rotation, 7-day retention). On Windows, logs are written beside the executable. Use `-v` for verbose stdout output or `edamame_posture background-logs` to read the in-memory ring buffer.
+On macOS/Linux, daemon logs are written to `/var/log/edamame/edamame_posture_{pid}.YYYY-MM-DD` (daily rotation, 7-day retention). On Windows, logs are written beside the executable. Use `-v` for verbose stdout output or `edamame_posture background-logs` to read the in-memory ring buffer.
 
 ## Release-time Performance and Attack Pattern Detection Reporting
 

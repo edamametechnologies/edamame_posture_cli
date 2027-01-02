@@ -2,7 +2,25 @@
 # shellcheck disable=SC3043  # `local` is not POSIX, but every sh this installer runs under has it: dash, bash (macOS /bin/sh) and busybox ash
 # EDAMAME Posture Installer
 # Usage: curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/edamametechnologies/edamame_posture_cli/main/install.sh | sh -s -- [OPTIONS]
-#
+
+# This script is piped to sh while it downloads. What it does is in one
+# function, edamame_install_main, which the last line calls: a copy that was
+# cut on its way does nothing. The shell reports a cut inside a function
+# itself; this trap reports a cut between two of them, which would otherwise
+# end without a word and with status 0.
+EDAMAME_INSTALL_STARTED="false"
+edamame_install_ended() {
+    _ended_status=$?
+    if [ "$EDAMAME_INSTALL_STARTED" != "true" ]; then
+        printf '%s\n' "[ERROR] This copy of the EDAMAME Posture installer is not complete (the download was cut). Nothing was installed or changed: run it again." >&2
+        exit 1
+    fi
+    exit "$_ended_status"
+}
+if [ "${EDAMAME_INSTALL_SH_LIB:-}" != "1" ]; then
+    trap 'edamame_install_ended' EXIT
+fi
+
 # Connection & Device Options:
 #   --user USER                    EDAMAME Hub username
 #   --domain DOMAIN                EDAMAME Hub domain
@@ -57,6 +75,38 @@
 #                                  The agent is stopped; the daemon and a CI job go
 #                                  on (--cancel-on-violation cancels the pipeline
 #                                  instead; both can be given).
+#
+# AI Details Option (edamame_posture 2.4.3 and later):
+#   --export-ai-details CATEGORIES  Which details of the AI checks a connected
+#                                  daemon shares with the EDAMAME Hub: a
+#                                  comma-separated list of agents, mcp, programs,
+#                                  folders (the names of the folders each agent
+#                                  used), secrets, findings. Never the content of
+#                                  a file. Not given: the current setting stays
+#                                  (nothing on a new install). none removes it.
+#
+# Network Address Names Option (edamame_posture 2.4.3 and later):
+#   --name-lookup WHO              Who the capture asks for the names of the
+#                                  network addresses that no TLS handshake or DNS
+#                                  answer named: public (Google, Cloudflare and
+#                                  Quad9), system (this computer's own DNS
+#                                  servers, and no other) or none (nobody). Not
+#                                  given: the current setting stays (public on a
+#                                  new install).
+#
+# Usage Statistics and Crash Reports Options (edamame_posture 2.4.3 and later):
+#   --no-usage-statistics          Send no usage statistics to EDAMAME. The same
+#                                  as --usage-statistics off
+#   --no-crash-reports             Send no crash or error report to EDAMAME. The
+#                                  same as --crash-reports off
+#   --usage-statistics on|off      Not given: a service keeps what its
+#   --crash-reports on|off         configuration says (both are sent on a new
+#                                  install). A daemon started without a service
+#                                  (macOS, Windows, binary installs) takes the
+#                                  option of the run that starts it. on does not
+#                                  turn back on what was turned off elsewhere.
+#   EDAMAME_USAGE_STATISTICS=off and EDAMAME_CRASH_REPORTS=off in the environment
+#   say the same for the commands this script runs and the daemon it starts.
 #
 # AI Environment Variables:
 #   EDAMAME_LLM_API_KEY            LLM API key for all providers (edamame, claude, openai, bedrock, mistral)
@@ -143,11 +193,13 @@ error() {
     exit 1
 }
 
+# The daemon answers root and the administrators of the computer: an account
+# that only may use sudo asks through it.
 show_daemon_status() {
     local binary="$1"
     info "Daemon status:"
     set +e  # Temporarily disable exit on error
-    STATUS=$($binary status 2>&1)
+    STATUS=$($SUDO "$binary" status 2>&1)
     STATUS_EXIT=$?
     set -e  # Re-enable exit on error
     if [ $STATUS_EXIT -ne 0 ]; then
@@ -213,9 +265,9 @@ credentials_match_for_reuse() {
 # operator's deliberate foreground run.
 verify_rpc_responder_identity() {
     [ -n "${CONFIG_USER:-}" ] && [ -n "${CONFIG_DOMAIN:-}" ] || return 0
-    command -v edamame_posture >/dev/null 2>&1 || return 0
+    [ -n "${RESOLVED_BINARY_PATH:-}" ] || return 0
 
-    _vri_status=$($SUDO edamame_posture status 2>/dev/null) || return 0
+    _vri_status=$($SUDO "$RESOLVED_BINARY_PATH" status 2>/dev/null) || return 0
     _vri_user=$(echo "$_vri_status" | grep "Connected user:" | sed 's/.*Connected user: //' | tr -d ' ')
     _vri_domain=$(echo "$_vri_status" | grep "Connected domain:" | sed 's/.*Connected domain: //' | tr -d ' ')
 
@@ -407,23 +459,38 @@ acquire_install_lock() {
 
     _lock_dir=$(dirname "$EDAMAME_INSTALL_LOCK")
     [ -d "$_lock_dir" ] || $SUDO mkdir -p "$_lock_dir" 2>/dev/null || return 0
+    # Everybody may write in this folder on Debian and Ubuntu. The file is made
+    # only when nothing has its name (`set -C`), so that a link somebody left
+    # there is not followed.
     if [ ! -e "$EDAMAME_INSTALL_LOCK" ]; then
-        touch "$EDAMAME_INSTALL_LOCK" 2>/dev/null || {
-            $SUDO touch "$EDAMAME_INSTALL_LOCK" 2>/dev/null || return 0
-            $SUDO chmod 666 "$EDAMAME_INSTALL_LOCK" 2>/dev/null || true
-        }
+        # shellcheck disable=SC2016
+        _lock_make='set -C; umask 022; : >"$1"'
+        sh -c "$_lock_make" sh "$EDAMAME_INSTALL_LOCK" 2>/dev/null ||
+            $SUDO sh -c "$_lock_make" sh "$EDAMAME_INSTALL_LOCK" 2>/dev/null || true
     fi
-    # Only redirect once writability is known: a failing `exec` redirection
-    # terminates a non-interactive POSIX shell outright.
-    [ -w "$EDAMAME_INSTALL_LOCK" ] || return 0
-    exec 9>>"$EDAMAME_INSTALL_LOCK"
+    if [ -L "$EDAMAME_INSTALL_LOCK" ] || { [ -e "$EDAMAME_INSTALL_LOCK" ] && [ ! -f "$EDAMAME_INSTALL_LOCK" ]; }; then
+        warn "$EDAMAME_INSTALL_LOCK is not a file; continuing without a lock"
+        return 0
+    fi
+    # Opened for reading, which is enough for a lock: for writing, the system
+    # refuses even root a file that another user made in such a folder. Only
+    # once it is known to be readable: a failing `exec` redirection terminates
+    # a non-interactive POSIX shell outright.
+    [ -r "$EDAMAME_INSTALL_LOCK" ] || return 0
+    exec 9<"$EDAMAME_INSTALL_LOCK"
 
-    if flock -w "${EDAMAME_INSTALL_LOCK_WAIT:-300}" 9 2>/dev/null; then
-        INSTALL_LOCK_HELD="true"
-    else
-        warn "Timed out waiting for $EDAMAME_INSTALL_LOCK; continuing without it"
-        exec 9>&-
-    fi
+    # Tried once a second: the flock of Alpine has no option to wait.
+    _lock_tries="${EDAMAME_INSTALL_LOCK_WAIT:-300}"
+    until flock -n 9 2>/dev/null; do
+        if [ "$_lock_tries" -le 0 ]; then
+            warn "Timed out waiting for $EDAMAME_INSTALL_LOCK; continuing without it"
+            exec 9<&-
+            return 0
+        fi
+        _lock_tries=$((_lock_tries - 1))
+        sleep 1
+    done
+    INSTALL_LOCK_HELD="true"
     return 0
 }
 
@@ -453,6 +520,76 @@ agent_kill_switch_mode_valid() {
 # True for a mode of the policy trigger, which also takes quarantine.
 agent_kill_switch_policy_mode_valid() {
     [ "$1" = "quarantine" ] || agent_kill_switch_mode_valid "$1"
+}
+
+# True for what --export-ai-details takes: none, or a comma-separated list of
+# the categories of the AI details.
+ai_details_valid() {
+    [ -n "$1" ] || return 1
+    [ "$1" != "none" ] || return 0
+    _adv_rest="$1,"
+    while [ -n "$_adv_rest" ]; do
+        case "${_adv_rest%%,*}" in
+            agents|mcp|programs|folders|secrets|findings) ;;
+            *) return 1 ;;
+        esac
+        _adv_rest="${_adv_rest#*,}"
+    done
+    return 0
+}
+
+# True when the posture binary takes --export-ai-details (2.4.3 or later).
+binary_has_ai_details() {
+    "$1" background-start-disconnected --help 2>&1 | grep -q -- '--export-ai-details'
+}
+
+# True for what --name-lookup takes.
+name_lookup_valid() {
+    case "$1" in
+        public|system|none) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# True when the posture binary takes --name-lookup (2.4.3 or later).
+binary_has_name_lookup() {
+    "$1" background-start-disconnected --help 2>&1 | grep -q -- '--name-lookup'
+}
+
+# on or off for what --usage-statistics and --crash-reports take, and the keys
+# of the same name in the service configuration; fails for anything else.
+on_or_off() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+        on|true|yes|1) echo "on" ;;
+        off|false|no|0) echo "off" ;;
+        *) return 1 ;;
+    esac
+}
+
+# True when the posture binary takes --no-usage-statistics and
+# --no-crash-reports (2.4.3 or later).
+binary_has_report_opt_outs() {
+    "$1" background-start-disconnected --help 2>&1 | grep -q -- '--no-usage-statistics'
+}
+
+# export_report_opt_outs <conf_file>: what this run or the service
+# configuration turns off is off for the posture commands this script runs too
+# (each of them starts a core of its own). As in the daemon, a value that is
+# neither on nor off counts as off.
+export_report_opt_outs() {
+    _ero_usage="${CONFIG_USAGE_STATISTICS:-}"
+    _ero_crash="${CONFIG_CRASH_REPORTS:-}"
+    if [ -f "$1" ]; then
+        [ -n "$_ero_usage" ] || _ero_usage=$(conf_yaml_value "$1" usage_statistics)
+        [ -n "$_ero_crash" ] || _ero_crash=$(conf_yaml_value "$1" crash_reports)
+    fi
+    if [ -n "$_ero_usage" ] && [ "$(on_or_off "$_ero_usage" || echo "off")" = "off" ]; then
+        export EDAMAME_USAGE_STATISTICS="off"
+    fi
+    if [ -n "$_ero_crash" ] && [ "$(on_or_off "$_ero_crash" || echo "off")" = "off" ]; then
+        export EDAMAME_CRASH_REPORTS="off"
+    fi
+    return 0
 }
 
 # True when this run gave a mode of the agent kill switch.
@@ -489,7 +626,7 @@ wait_for_daemon_ready() {
     
     while [ $elapsed -lt $max_wait ]; do
         set +e
-        $binary status >/dev/null 2>&1
+        $SUDO "$binary" status >/dev/null 2>&1
         STATUS_EXIT=$?
         set -e
         
@@ -552,6 +689,56 @@ detect_glibc_version() {
     else
         echo ""
     fi
+}
+
+# Whether libpcap is here under the name Debian gives it.
+debian_libpcap_present() {
+    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libpcap\.so\.0\.8'; then
+        return 0
+    fi
+    local lib
+    for lib in /lib/libpcap.so.0.8 /lib64/libpcap.so.0.8 /usr/lib/libpcap.so.0.8 \
+        /usr/lib64/libpcap.so.0.8 /usr/local/lib/libpcap.so.0.8 /usr/local/lib64/libpcap.so.0.8 \
+        /lib/*/libpcap.so.0.8 /usr/lib/*/libpcap.so.0.8; do
+        if [ -e "$lib" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Whether the program built for glibc can start on this distribution ($ID).
+# It asks for libpcap.so.0.8, which is Debian's name for the library: Fedora,
+# RHEL, openSUSE and Arch call it libpcap.so.1. On the distributions named
+# here it is installed with the program (ensure_linux_runtime_deps).
+glibc_program_can_start() {
+    case "$ID" in
+        "ubuntu"|"debian"|"raspbian"|"pop"|"linuxmint"|"elementary"|"zorin")
+            return 0
+            ;;
+    esac
+    debian_libpcap_present
+}
+
+# Where a program goes without --install-dir.
+default_install_dir() {
+    case "$PLATFORM" in
+        linux|macos)
+            echo "/usr/local/bin"
+            ;;
+        linux-musl)
+            # Earlier runs put the static program in the home folder: a copy
+            # that is there is replaced there.
+            if [ -f "$HOME/edamame_posture" ]; then
+                echo "$HOME"
+            else
+                echo "/usr/local/bin"
+            fi
+            ;;
+        *)
+            echo "$HOME"
+            ;;
+    esac
 }
 
 normalize_cli_option() {
@@ -718,13 +905,6 @@ log_core_info_for_binary() {
     output=$("$binary" get-core-info 2>&1)
     status=$?
     set -e
-    if [ $status -ne 0 ] && [ -n "$SUDO" ]; then
-        info "Retrying 'get-core-info' with $SUDO for ${label}..."
-        set +e
-        output=$($SUDO "$binary" get-core-info 2>&1)
-        status=$?
-        set -e
-    fi
     if [ $status -eq 0 ]; then
         if [ -n "$output" ]; then
             printf '%s\n' "$output" | while IFS= read -r line; do
@@ -741,6 +921,55 @@ log_core_info_for_binary() {
             done
         fi
     fi
+}
+
+# Where the APT and the APK package put the program, and the Apple team that
+# signs the one of the PKG.
+PACKAGED_BIN="/usr/bin/edamame_posture"
+MACOS_TEAM_ID="WSL782B48J"
+
+# only_root_can_change <path>: true when <path>, an absolute path without
+# symbolic links, and every folder above it belong to root and neither their
+# group nor other accounts may write to them. `ls -n` prints the number of
+# the owner, in every ls there is.
+only_root_can_change() {
+    _orc_path="$1"
+    case "$_orc_path" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    while :; do
+        _orc_line=$(LC_ALL=C ls -ldn "$_orc_path" 2>/dev/null) || return 1
+        # "-rwxr-xr-x 1 0 0 ...": the sixth and the ninth characters are the
+        # write permission of the group and of the others.
+        case "$_orc_line" in
+            l*) return 1 ;;
+            ?????w* | ????????w*) return 1 ;;
+        esac
+        [ "$(printf '%s\n' "$_orc_line" | awk '{ print $3; exit }')" = "0" ] || return 1
+        [ "$_orc_path" != "/" ] || return 0
+        _orc_path=$(dirname "$_orc_path")
+    done
+}
+
+# binary_fit_for_root <path> [sha256]: whether an edamame_posture program that
+# was on the host before this run may be started with root's rights. Yes when
+# it is the file the release publishes (its SHA-256 is the one given), when it
+# is the PKG's program with its signature intact (macOS), or when only root
+# can have put it there. On Windows this installer raises no rights: always.
+binary_fit_for_root() {
+    [ "$PLATFORM" != "windows" ] || return 0
+    if [ -n "${2:-}" ] && check_file_checksum "$1" "$2"; then
+        return 0
+    fi
+    if [ "$PLATFORM" = "macos" ]; then
+        /usr/bin/codesign --verify --strict \
+            -R="anchor apple generic and certificate leaf[subject.OU] = \"$MACOS_TEAM_ID\"" \
+            "$1" >/dev/null 2>&1
+        return
+    fi
+    _bfr_path=$(readlink -f "$1" 2>/dev/null) || return 1
+    [ -n "$_bfr_path" ] && only_root_can_change "$_bfr_path"
 }
 
 REPO_BASE_URL="https://github.com/edamametechnologies/edamame_posture_cli"
@@ -895,6 +1124,7 @@ linux_service_installed() {
 #       implies; the other slots keep their value
 #     - notification keys: supplied value, else the current one
 #     - agent kill switch modes: supplied value, else the current one
+#     - usage statistics and crash reports: supplied value, else the current one
 #   Sets SVC_AGENTIC_CHANGED=true when mode, provider, interval, any
 #   credential slot or an agent kill switch mode differs from the current conf.
 # ---------------------------------------------------------------------------
@@ -1053,8 +1283,30 @@ resolve_service_conf() {
     SVC_AGENT_KILL_SWITCH_ATTACKS="${CONFIG_AGENT_KILL_SWITCH_ATTACKS:-}"
     [ -n "$SVC_AGENT_KILL_SWITCH_ATTACKS" ] || SVC_AGENT_KILL_SWITCH_ATTACKS="$_rsc_prev_kill_switch_attacks"
 
+    # Key added in 2.4.3 (the AI details shared with the Hub): not given, the
+    # current value stays; none clears it.
+    _rsc_prev_ai_details=$(_rsc_prev export_ai_details "")
+    SVC_EXPORT_AI_DETAILS="${CONFIG_EXPORT_AI_DETAILS:-$_rsc_prev_ai_details}"
+    [ "$SVC_EXPORT_AI_DETAILS" != "none" ] || SVC_EXPORT_AI_DETAILS=""
+
+    # Another key added in 2.4.3 (who names the network addresses): not
+    # given, the current value stays.
+    _rsc_prev_name_lookup=$(_rsc_prev name_lookup "")
+    SVC_NAME_LOOKUP="${CONFIG_NAME_LOOKUP:-$_rsc_prev_name_lookup}"
+
+    # And two more (the usage statistics and the crash reports): not given,
+    # the current value stays, so an upgrade never turns one back on.
+    _rsc_prev_usage_statistics=$(_rsc_prev usage_statistics "")
+    SVC_USAGE_STATISTICS="${CONFIG_USAGE_STATISTICS:-$_rsc_prev_usage_statistics}"
+    _rsc_prev_crash_reports=$(_rsc_prev crash_reports "")
+    SVC_CRASH_REPORTS="${CONFIG_CRASH_REPORTS:-$_rsc_prev_crash_reports}"
+
     SVC_AGENTIC_CHANGED="false"
-    if [ "$SVC_AGENT_KILL_SWITCH_POLICY" != "$_rsc_prev_kill_switch_policy" ] || \
+    if [ "$SVC_USAGE_STATISTICS" != "$_rsc_prev_usage_statistics" ] || \
+       [ "$SVC_CRASH_REPORTS" != "$_rsc_prev_crash_reports" ] || \
+       [ "$SVC_NAME_LOOKUP" != "$_rsc_prev_name_lookup" ] || \
+       [ "$SVC_EXPORT_AI_DETAILS" != "$_rsc_prev_ai_details" ] || \
+       [ "$SVC_AGENT_KILL_SWITCH_POLICY" != "$_rsc_prev_kill_switch_policy" ] || \
        [ "$SVC_AGENT_KILL_SWITCH_ATTACKS" != "$_rsc_prev_kill_switch_attacks" ] || \
        [ "$SVC_AGENTIC_MODE" != "$_rsc_prev_mode" ] || \
        [ "$SVC_AGENTIC_PROVIDER" != "$_rsc_prev_provider" ] || \
@@ -1100,7 +1352,9 @@ service_conf_requested() {
         [ -n "${CONFIG_LLM_MODEL:-}" ] || [ -n "${CONFIG_LLM_REGION:-}" ] || \
         [ -n "${CONFIG_SLACK_BOT_TOKEN:-}" ] || [ -n "${CONFIG_SLACK_ACTIONS_CHANNEL:-}" ] || \
         [ -n "${CONFIG_SLACK_ESCALATIONS_CHANNEL:-}" ] || \
-        [ -n "${CONFIG_AGENT_KILL_SWITCH_POLICY:-}" ] || [ -n "${CONFIG_AGENT_KILL_SWITCH_ATTACKS:-}" ]
+        [ -n "${CONFIG_AGENT_KILL_SWITCH_POLICY:-}" ] || [ -n "${CONFIG_AGENT_KILL_SWITCH_ATTACKS:-}" ] || \
+        [ -n "${CONFIG_EXPORT_AI_DETAILS:-}" ] || [ -n "${CONFIG_NAME_LOOKUP:-}" ] || \
+        [ -n "${CONFIG_USAGE_STATISTICS:-}" ] || [ -n "${CONFIG_CRASH_REPORTS:-}" ]
 }
 
 # True when this run asks for the AI assistant.
@@ -1173,6 +1427,47 @@ EOF
 #   attributed to an agent
 agent_kill_switch_policy: "$(yaml_escape "$SVC_AGENT_KILL_SWITCH_POLICY")"
 agent_kill_switch_attacks: "$(yaml_escape "$SVC_AGENT_KILL_SWITCH_ATTACKS")"
+
+EOF
+    fi
+    # Written only once it is set, for the same reason.
+    if [ -n "$SVC_EXPORT_AI_DETAILS" ]; then
+        cat <<EOF
+# ============================================================================
+# AI details shared with the EDAMAME Hub (optional, 2.4.3 and later)
+# ============================================================================
+# A comma-separated list of agents, mcp, programs, folders (the names of the
+# folders each agent used), secrets, findings. Never the content of a file.
+# Empty: what is shared is left as it is (nothing on a new install).
+export_ai_details: "$(yaml_escape "$SVC_EXPORT_AI_DETAILS")"
+
+EOF
+    fi
+    # And this one.
+    if [ -n "$SVC_NAME_LOOKUP" ]; then
+        cat <<EOF
+# ============================================================================
+# Names of the network addresses (optional, 2.4.3 and later)
+# ============================================================================
+# Who the capture asks for the names of the addresses that no TLS handshake or
+# DNS answer named: public (Google, Cloudflare and Quad9), system (this
+# computer's own DNS servers, and no other) or none (nobody).
+# Empty: the stored setting is left as it is (public on a new install).
+name_lookup: "$(yaml_escape "$SVC_NAME_LOOKUP")"
+
+EOF
+    fi
+    # And these two.
+    if [ -n "$SVC_USAGE_STATISTICS" ] || [ -n "$SVC_CRASH_REPORTS" ]; then
+        cat <<EOF
+# ============================================================================
+# Usage statistics and crash reports (optional, 2.4.3 and later)
+# ============================================================================
+# What this service sends EDAMAME about itself: usage statistics, and crash and
+# error reports. off: none is sent, from the start of the service on.
+# Empty or on: sent, unless it was turned off elsewhere (an off always wins).
+usage_statistics: "$(yaml_escape "$SVC_USAGE_STATISTICS")"
+crash_reports: "$(yaml_escape "$SVC_CRASH_REPORTS")"
 
 EOF
     fi
@@ -1314,12 +1609,19 @@ stop_existing_posture() {
         # Wait for the force-killed process to fully exit and release resources
         wait_for_process_exit 5 || warn "Process may still be exiting"
     else
-        if command -v edamame_posture >/dev/null 2>&1; then
-            if [ -n "$SUDO" ]; then
-                $SUDO edamame_posture stop >/dev/null 2>&1 || true
-            else
-                edamame_posture stop >/dev/null 2>&1 || true
+        # The program this run installed or chose; before there is one, the one
+        # on PATH when it may be started as root. Without either, the daemon is
+        # stopped by its process name.
+        local stop_binary="${RESOLVED_BINARY_PATH:-}"
+        if [ -z "$stop_binary" ]; then
+            stop_binary=$(command -v edamame_posture 2>/dev/null || true)
+            if [ -n "$stop_binary" ] && ! binary_fit_for_root "$stop_binary" "${ARTIFACT_DIGEST:-}"; then
+                $SUDO pkill -x edamame_posture >/dev/null 2>&1 || true
+                stop_binary=""
             fi
+        fi
+        if [ -n "$stop_binary" ]; then
+            $SUDO "$stop_binary" stop >/dev/null 2>&1 || true
         fi
         # Exact process name only. `pkill -f edamame_posture` matches rustc
         # command lines with `--out-dir /tmp/edamame_posture/...` and kills
@@ -1484,6 +1786,7 @@ fetch_latest_version() {
     echo "$json" | grep -m1 '"tag_name"' | sed -E 's/.*"v?([^"]+)".*/\1/' | sed 's/^v//'
 }
 
+# Status 1, with nothing printed, when no program is published for the pair.
 determine_linux_suffix() {
     # $1 -> arch, $2 -> libc flavor (gnu|musl)
     local arch="$1"
@@ -1497,6 +1800,7 @@ determine_linux_suffix() {
             fi
             ;;
         i686)
+            [ "$libc" != "musl" ] || return 1
             echo "i686-unknown-linux-gnu"
             ;;
         aarch64)
@@ -1507,10 +1811,11 @@ determine_linux_suffix() {
             fi
             ;;
         armv7|armv7l|armhf)
+            [ "$libc" != "musl" ] || return 1
             echo "armv7-unknown-linux-gnueabihf"
             ;;
         *)
-            error "Unsupported Linux architecture: $arch"
+            return 1
             ;;
     esac
 }
@@ -1804,16 +2109,16 @@ resolve_asset_digest() {
 #   Checks a downloaded asset of release v<version> against what the release
 #   publishes for it. A digest that does not match, or two sources that
 #   disagree, stop the installer (the file is deleted). A checksum that
-#   cannot be read stops it too -- or, with "fallback", sets VERIFY_ERROR and
-#   returns 1 for a caller that has another way to install. A release that
-#   publishes no checksum returns 0 with a warning.
+#   cannot be read, or that the release does not publish, stops it too -- or,
+#   with "fallback", sets VERIFY_ERROR and returns 1 for a caller that has
+#   another way to install.
 verify_release_download() {
     local version="$1"
     local asset="$2"
     local file="$3"
     local label="$4"
     local on_failure="${5:-stop}"
-    local actual=""
+    local actual="" advice=""
     VERIFY_ERROR=""
     resolve_asset_digest "$version" "$asset"
     case "$ASSET_DIGEST_STATE" in
@@ -1835,12 +2140,14 @@ verify_release_download() {
             error "Release v${version} publishes two different checksums for ${asset}: its SHA256SUMS and GitHub's asset digest disagree (the asset may have been replaced after its checksum was published). Not installing it."
             ;;
         none)
-            warn "Release v${version} publishes no checksum for ${asset} (no SHA256SUMS, no GitHub asset digest): installing it unverified."
-            return 0
+            advice="that release is too old to publish one: install a later version"
+            ;;
+        *)
+            advice="run the installer again in a few minutes (a release that is still being published lists a new asset in its SHA256SUMS shortly after uploading it)"
             ;;
     esac
     rm -f "$file"
-    VERIFY_ERROR="Cannot verify ${asset} of v${version}: ${ASSET_DIGEST_DETAIL}. Not installing a download that cannot be checked against the checksum its release publishes; run the installer again in a few minutes (a release that is still being published lists a new asset in its SHA256SUMS shortly after uploading it)."
+    VERIFY_ERROR="Cannot verify ${asset} of v${version}: ${ASSET_DIGEST_DETAIL}. Not installing a download that cannot be checked against the checksum its release publishes; ${advice}."
     if [ "$on_failure" = "fallback" ]; then
         warn "$VERIFY_ERROR"
         return 1
@@ -1886,7 +2193,12 @@ prepare_binary_artifact() {
 
     case "$platform" in
         linux)
-            suffix=$(determine_linux_suffix "$LINUX_ARCH_NORMALIZED" "$libc_flavor")
+            if ! suffix=$(determine_linux_suffix "$LINUX_ARCH_NORMALIZED" "$libc_flavor"); then
+                if [ "$libc_flavor" = "musl" ]; then
+                    error "There is no EDAMAME Posture for this computer: the build for Alpine (musl) exists for x86_64 and aarch64, and this one is $LINUX_ARCH_NORMALIZED. Nothing was installed."
+                fi
+                error "There is no EDAMAME Posture for this computer: unsupported Linux architecture $LINUX_ARCH_NORMALIZED. Nothing was installed."
+            fi
             ;;
         macos)
             # The raw universal binary is killed at launch (see
@@ -2016,7 +2328,6 @@ install_binary_release() {
     if [ -f "$target_path" ]; then
         info "Existing binary detected at $target_path; verifying checksum before deciding to reuse."
         log_file_metadata "$target_path" "existing edamame_posture binary" "$download_digest"
-        log_core_info_for_binary "$target_path" "existing edamame_posture binary"
         existing_binary_mode="verify"
     fi
 
@@ -2024,6 +2335,7 @@ install_binary_release() {
         if [ -n "$download_digest" ]; then
             if check_file_checksum "$target_path" "$download_digest"; then
                 info "Existing binary matches release checksum; reusing cached binary."
+                log_core_info_for_binary "$target_path" "existing edamame_posture binary"
                 FINAL_BINARY_PATH="$target_path"
                 BINARY_PATH="$target_path"
                 if [ -z "$INSTALL_METHOD" ] || [ "$INSTALL_METHOD" = "binary" ]; then
@@ -2253,8 +2565,12 @@ rollback_broken_deb_package() {
         fi
     fi
     $SUDO dpkg --remove --force-remove-reinstreq edamame-posture 2>/dev/null || true
-    $SUDO dpkg --purge --force-remove-reinstreq edamame-posture 2>/dev/null || true
-    $SUDO apt-get -o DPkg::Lock::Timeout=300 remove -y --purge edamame-posture 2>/dev/null || true
+    # The package's purge also removes what the service keeps in root's home,
+    # the Hub credentials included, unless it is told that this is no removal.
+    $SUDO env EDAMAME_PURGE_KEEPS_STATE=yes \
+        dpkg --purge --force-remove-reinstreq edamame-posture 2>/dev/null || true
+    $SUDO env EDAMAME_PURGE_KEEPS_STATE=yes \
+        apt-get -o DPkg::Lock::Timeout=300 remove -y --purge edamame-posture 2>/dev/null || true
     $SUDO dpkg --configure -a 2>/dev/null || true
     $SUDO apt-get -o DPkg::Lock::Timeout=300 install -f -y 2>/dev/null || true
     if [ -n "$_conf_backup" ]; then
@@ -2275,6 +2591,22 @@ apt_repository_has_version() {
         { gsub(/[[:space:]]/, "", $2) }
         $2 == want { found = 1 }
         END { exit !found }'
+}
+
+# The edamame-posture version the installed desktop app (edamame-security)
+# depends on, when the version $1 is older: printed, status 0. Status 1 when
+# there is no app, or it runs with that version.
+app_needs_newer_posture() {
+    _app_state=$(dpkg-query -W -f '${Status}|${Depends}\n' edamame-security 2>/dev/null) || return 1
+    case "$_app_state" in
+        "install ok installed|"*) ;;
+        *) return 1 ;;
+    esac
+    _app_needs=$(printf '%s\n' "${_app_state#*|}" | tr ',' '\n' |
+        sed -n 's/^ *edamame-posture (>= *\([^)]*\)) *$/\1/p' | head -n 1)
+    [ -n "$_app_needs" ] || return 1
+    dpkg --compare-versions "$1" lt "$_app_needs" || return 1
+    printf '%s\n' "$_app_needs"
 }
 
 # Install or upgrade the edamame-posture package without a terminal.
@@ -2327,10 +2659,10 @@ apt_install_posture_package() {
 # fails the install.
 refresh_edamame_apt_source() {
     [ -f "$EDAMAME_APT_LIST" ] || return 0
-    $SUDO apt-get update -qq \
+    edamame_apt_update -qq \
         -o Dir::Etc::sourcelist=sources.list.d/edamame.list \
         -o Dir::Etc::sourceparts=- \
-        -o APT::Get::List-Cleanup=0 < /dev/null >/dev/null 2>&1 || true
+        -o APT::Get::List-Cleanup=0 || true
 }
 
 apt_package_installed() {
@@ -2346,11 +2678,7 @@ apt_update_quietly() {
         return 0
     fi
 
-    set +e
-    $SUDO apt-get update -qq 2>/dev/null < /dev/null
-    local exit_code=$?
-    set -e
-    return $exit_code
+    edamame_apt_update -qq
 }
 
 apt_install_package_with_retry() {
@@ -2370,7 +2698,7 @@ apt_install_package_with_retry() {
         fi
 
         set +e
-        $SUDO apt-get install -y "$pkg" 2>/dev/null < /dev/null
+        $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y "$pkg" 2>/dev/null < /dev/null
         exit_code=$?
         set -e
 
@@ -2497,13 +2825,13 @@ ensure_gtk_runtime() {
 
     if apt-cache show libgtk-3-0t64 >/dev/null 2>&1 < /dev/null; then
         info "Installing GTK3 runtime libraries (libgtk-3-0t64)..."
-        if ! $SUDO apt-get install -y libgtk-3-0t64 2>/dev/null < /dev/null; then
+        if ! $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y libgtk-3-0t64 2>/dev/null < /dev/null; then
             warn "Failed to install libgtk-3-0t64, falling back to libgtk-3-0"
-            $SUDO apt-get install -y libgtk-3-0 2>/dev/null < /dev/null || true
+            $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y libgtk-3-0 2>/dev/null < /dev/null || true
         fi
     else
         info "Installing GTK3 runtime libraries (libgtk-3-0)..."
-        $SUDO apt-get install -y libgtk-3-0 2>/dev/null < /dev/null || true
+        $SUDO apt-get -o DPkg::Lock::Timeout=300 install -y libgtk-3-0 2>/dev/null < /dev/null || true
     fi
 }
 
@@ -2571,19 +2899,22 @@ EDAMAME_APT_KEYRING_SHA256="1bc35d880bd117b431eb652fb5dc7b74b3f10e69b216d6128ec3
 # wrote and this one replaces. Empty until the repository changes its key.
 #
 # When the repository changes its signing key, in this order:
-#   1. The installers first. The embedded keyring holds the old and the new
-#      key, EDAMAME_APT_KEYRING_SHA256 is its digest, and the digest of the
+#   1. The installers and the packages first, long before the change. The
+#      embedded keyring holds the old and the new key,
+#      EDAMAME_APT_KEYRING_SHA256 is its digest, and the digest of the
 #      keyring it replaces is added here: a host an earlier copy set up gets
-#      the new keyring at its next run.
+#      the new keyring at its next run of an installer, and at the next
+#      upgrade of a package (the packages carry this block, see
+#      .github/scripts/repository_keys_file.sh).
 #   2. Then the repository is signed by both keys. apt accepts a release
 #      file signed by two keys when its keyring holds one of them, so every
 #      copy of the installer works during the overlap.
 #   3. Then by the new key alone. A copy older than step 1 finds that apt
 #      refuses the list it wrote, takes it back and installs the binary
 #      (edamame_apt_run).
-# For APK the index carries both signatures in one signature segment during
-# the overlap, each over the unsigned index, and the new key has a file name
-# of its own beside EDAMAME_APK_KEY: a signature names its key file.
+# For APK the new key has a file name of its own beside EDAMAME_APK_KEY
+# (EDAMAME_APK_NEXT_KEY), since a signature names its key file. The hosts hold
+# both files after step 1, and the index then moves to the new key at once.
 EDAMAME_APT_KEYRING_PREVIOUS_SHA256=""
 EDAMAME_APK_REPO_URL="https://edamame.s3.eu-west-1.amazonaws.com/repo/alpine/v3.15/main"
 EDAMAME_APK_KEY="/etc/apk/keys/edamame.rsa.pub"
@@ -2591,6 +2922,14 @@ EDAMAME_APK_REPOSITORIES="/etc/apk/repositories"
 # The same two values for the key file edamame_apk_key_bytes prints.
 EDAMAME_APK_KEY_SHA256="32bb30b9b83d56a84d65155c7e04095da4a554ec451627dcdd789ac4ede89d7c"
 EDAMAME_APK_KEY_PREVIOUS_SHA256=""
+# The key file the APK repository changes to, and its SHA-256: written beside
+# the present one, ahead of the change. Both empty: there is none yet, and
+# nothing is written.
+EDAMAME_APK_NEXT_KEY=""
+EDAMAME_APK_NEXT_KEY_SHA256=""
+# How long, in seconds, an `apt-get update` waits for another program that
+# uses apt (the first start of a virtual machine, unattended-upgrades).
+EDAMAME_APT_LOCK_WAIT="120"
 # Run state: whether the last APT setup that returned 0 wrote the keyring or
 # the list (the caller then refreshes the package lists; "false" after every
 # other return), whether a repository already got
@@ -2661,6 +3000,12 @@ t0AVdXBXyTA9ph2f3sejCLItGRh9PTPFlIJfp3I7JxM7Cl2rWB2ddFK8fT4+n7hL
 UlRbTdmV3cBHQxSwEmcjgp0zElvPiFSIryTVEUO+i9c/A4Lo1VkG4AEzMessZB7g
 wLIJRcViGcZ7FurOUr40E1UCAwEAAQ==
 -----END PUBLIC KEY-----
+EDAMAME_EMBEDDED_KEY
+}
+
+# The APK signing key the repository changes to (EDAMAME_APK_NEXT_KEY).
+edamame_apk_next_key_bytes() {
+    cat <<'EDAMAME_EMBEDDED_KEY'
 EDAMAME_EMBEDDED_KEY
 }
 
@@ -3091,13 +3436,43 @@ edamame_apt_list_state() {
     echo "$_apt_state"
 }
 
+# Run `apt-get update` with the arguments given and return its status. When
+# another program uses apt it waits, EDAMAME_APT_LOCK_WAIT seconds at most:
+# DPkg::Lock::Timeout is about dpkg's lock, and an update that finds the lock
+# of the package lists taken fails at once. EDAMAME_APT_UPDATE_SAID is what
+# apt printed the last time it ran.
+edamame_apt_update() {
+    _apt_waited=0
+    while :; do
+        _apt_update_status=0
+        EDAMAME_APT_UPDATE_SAID=$(
+            LC_ALL=C
+            export LC_ALL
+            $SUDO apt-get update "$@" < /dev/null 2>&1
+        ) || _apt_update_status=$?
+        if [ "$_apt_update_status" -eq 0 ] || [ "$_apt_waited" -ge "$EDAMAME_APT_LOCK_WAIT" ]; then
+            return "$_apt_update_status"
+        fi
+        case "$EDAMAME_APT_UPDATE_SAID" in
+            *"Could not get lock "*) ;;
+            *) return "$_apt_update_status" ;;
+        esac
+        if [ "$_apt_waited" -eq 0 ]; then
+            info "Another program is using apt: waiting for it, $EDAMAME_APT_LOCK_WAIT seconds at most..."
+        fi
+        sleep 5
+        _apt_waited=$((_apt_waited + 5))
+    done
+}
+
 # Ask apt whether it accepts the EDAMAME source list: `apt-get update`
 # restricted to that list, which leaves the lists of the other sources as
 # they are. Status 0 when apt accepts the repository, and also when it cannot
 # reach it (no network leaves warnings and status 0). Another status, the one
 # apt-get gave, when apt refuses the repository, as it does when the keyring
 # cannot check the signature of the repository, and when apt could not run
-# the update at all, as while another package manager holds its lock.
+# the update at all, as while another package manager holds its lock for
+# longer than edamame_apt_update waits.
 # EDAMAME_APT_CHECK_SAID is then the first error apt printed, or empty: the
 # text of its first "E: " line that holds printable ASCII only (a line with
 # any other byte is passed over), cut at 200 bytes. apt runs in the C locale
@@ -3107,16 +3482,12 @@ edamame_apt_list_state() {
 # of the session is one the host does not have. Nothing else of what apt
 # prints is kept or shown.
 edamame_apt_check_list() {
-    _apt_check_out=$(
-        LC_ALL=C
-        export LC_ALL
-        $SUDO apt-get update \
-            -o Dir::Etc::sourcelist="$EDAMAME_APT_LIST" \
-            -o Dir::Etc::sourceparts=- \
-            -o APT::Get::List-Cleanup=0 < /dev/null 2>&1
-    ) && return 0
+    edamame_apt_update \
+        -o Dir::Etc::sourcelist="$EDAMAME_APT_LIST" \
+        -o Dir::Etc::sourceparts=- \
+        -o APT::Get::List-Cleanup=0 && return 0
     _apt_check_status=$?
-    EDAMAME_APT_CHECK_SAID=$(printf '%s\n' "$_apt_check_out" | LC_ALL=C grep -m 1 '^E: [ -~]*$' | cut -b 4-203) || EDAMAME_APT_CHECK_SAID=""
+    EDAMAME_APT_CHECK_SAID=$(printf '%s\n' "$EDAMAME_APT_UPDATE_SAID" | LC_ALL=C grep -m 1 '^E: [ -~]*$' | cut -b 4-203) || EDAMAME_APT_CHECK_SAID=""
     return "$_apt_check_status"
 }
 
@@ -3295,8 +3666,24 @@ edamame_apk_repo_state() {
     echo "absent"
 }
 
+# Write the key the repository changes to beside the present one, under an
+# entry that is ours, when it is not there. A file that is there is left as it
+# is, and a failure is said and is no failure of the repository: apk goes on
+# with the present key.
+edamame_apk_settle_next_key() {
+    if [ -z "$EDAMAME_APK_NEXT_KEY" ] ||
+        [ "$(edamame_repo_key_state "$EDAMAME_APK_NEXT_KEY" "$EDAMAME_APK_NEXT_KEY_SHA256" "")" != "absent" ]; then
+        return 0
+    fi
+    if edamame_repo_key_settle edamame_apk_next_key_bytes "$EDAMAME_APK_NEXT_KEY" "$EDAMAME_APK_NEXT_KEY_SHA256" absent; then
+        info "Next signing key in place ($EDAMAME_APK_NEXT_KEY)"
+    else
+        edamame_apk_warn "EDAMAME APK repository: its next signing key is not in place: $EDAMAME_REPO_FAILURE"
+    fi
+}
+
 # <mode> is "setup" (make the repository usable, add it when it is nowhere)
-# or "repair" (only restore the key of an entry that is ours).
+# or "repair" (only restore the keys of an entry that is ours).
 edamame_apk_run() {
     EDAMAME_REPO_KEY_CREATED="false"
     _apk_repo_state=$(edamame_apk_repo_state)
@@ -3370,6 +3757,7 @@ edamame_apk_run() {
         fi
         info "Repository added ($EDAMAME_APK_REPOSITORIES)"
     fi
+    edamame_apk_settle_next_key
     return 0
 }
 
@@ -3395,6 +3783,14 @@ repair_edamame_apk_repository() {
 install_linux_via_apt() {
     info "Installing via APT..."
     APT_UPDATE_NEEDED="false"
+
+    # --version below what the desktop app depends on: apt would remove the
+    # app to install it, and a binary beside the package would leave two
+    # versions. Nothing is changed.
+    if [ -n "$CONFIG_VERSION" ] && _app_needs=$(app_needs_newer_posture "${CONFIG_VERSION}-1"); then
+        error "The EDAMAME Security app on this computer needs edamame-posture ${_app_needs} or later, and --version asks for ${CONFIG_VERSION}. Nothing was changed. Install both at that version (sudo apt-get install --allow-downgrades edamame-security=${CONFIG_VERSION} edamame-posture=${CONFIG_VERSION}-1), or remove the app first."
+        exit 1
+    fi
     
     # Fix broken package state BEFORE any apt operations
     # This prevents dpkg errors when installing other packages
@@ -3431,7 +3827,12 @@ install_linux_via_apt() {
 
     if [ "$APT_UPDATE_NEEDED" = "true" ]; then
         info "Updating package list..."
-        $SUDO apt-get update -qq < /dev/null
+        if ! edamame_apt_update -qq; then
+            warn "apt-get update failed; going on with the package lists the host has"
+            printf '%s\n' "$EDAMAME_APT_UPDATE_SAID" | tail -n 5 | while IFS= read -r _apt_line; do
+                warn "  apt: $_apt_line"
+            done
+        fi
     else
         info "Skipping apt-get update (package already installed and no upgrade detected)"
     fi
@@ -3720,6 +4121,11 @@ if [ "${EDAMAME_INSTALL_SH_LIB:-}" = "1" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# All that this script does, up to the last line of the file, which calls it
+# (see edamame_install_ended). The lines keep the indentation they had.
+edamame_install_main() {
+EDAMAME_INSTALL_STARTED="true"
+
 # Parse command line arguments
 CONFIG_USER=""
 CONFIG_DOMAIN=""
@@ -3758,6 +4164,13 @@ CONFIG_WHITELIST=""
 # setting stays.
 CONFIG_AGENT_KILL_SWITCH_POLICY=""
 CONFIG_AGENT_KILL_SWITCH_ATTACKS=""
+# The AI details shared with the Hub: empty means "not given" here too.
+CONFIG_EXPORT_AI_DETAILS=""
+# Who names the network addresses: empty means "not given" here too.
+CONFIG_NAME_LOOKUP=""
+# The usage statistics and the crash reports: empty means "not given" here too.
+CONFIG_USAGE_STATISTICS=""
+CONFIG_CRASH_REPORTS=""
 # Which option groups this run supplied. resolve_service_conf carries every
 # group a run leaves out over from the current service conf, so a re-run
 # (with fewer or no options) never resets the agentic mode or the key.
@@ -3833,6 +4246,36 @@ while [ $# -gt 0 ]; do
             fi
             CONFIG_AGENT_KILL_SWITCH_ATTACKS="$2"
             shift 2
+            ;;
+        --export-ai-details)
+            CONFIG_EXPORT_AI_DETAILS="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+            if ! ai_details_valid "$CONFIG_EXPORT_AI_DETAILS"; then
+                error "--export-ai-details takes none or a comma-separated list of agents, mcp, programs, folders, secrets, findings (got '${2:-}')."
+            fi
+            shift 2
+            ;;
+        --name-lookup)
+            CONFIG_NAME_LOOKUP="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"
+            if ! name_lookup_valid "$CONFIG_NAME_LOOKUP"; then
+                error "--name-lookup takes public, system or none (got '${2:-}')."
+            fi
+            shift 2
+            ;;
+        --usage-statistics)
+            CONFIG_USAGE_STATISTICS="$(on_or_off "${2:-}")" || error "--usage-statistics takes on or off (got '${2:-}')."
+            shift 2
+            ;;
+        --crash-reports)
+            CONFIG_CRASH_REPORTS="$(on_or_off "${2:-}")" || error "--crash-reports takes on or off (got '${2:-}')."
+            shift 2
+            ;;
+        --no-usage-statistics)
+            CONFIG_USAGE_STATISTICS="off"
+            shift
+            ;;
+        --no-crash-reports)
+            CONFIG_CRASH_REPORTS="off"
+            shift
             ;;
         --agentic-mode)
             CONFIG_AGENTIC_MODE="$2"
@@ -3990,6 +4433,15 @@ case "$PLATFORM" in
                 *)
                     ;;
             esac
+            # The static program, built for these two, needs no library.
+            if [ "$LINUX_LIBC_FLAVOR" != "musl" ] && ! glibc_program_can_start; then
+                case "$ARCH" in
+                    x86_64|aarch64)
+                        LINUX_LIBC_FLAVOR="musl"
+                        PLATFORM="linux-musl"
+                        ;;
+                esac
+            fi
         fi
         ;;
     macos)
@@ -4004,17 +4456,7 @@ case "$PLATFORM" in
 esac
 
 if [ -z "$INSTALL_DIR" ]; then
-    case "$PLATFORM" in
-        linux|macos)
-            INSTALL_DIR="/usr/local/bin"
-            ;;
-        windows)
-            INSTALL_DIR="$HOME"
-            ;;
-        *)
-            INSTALL_DIR="$HOME"
-            ;;
-    esac
+    INSTALL_DIR="$(default_install_dir)"
 fi
 
 BINARY_ALREADY_PRESENT="false"
@@ -4053,7 +4495,7 @@ exported_env_names() {
 # start (EDAMAME_PIN, the LLM key, Slack), the tokens the pipeline cancellation
 # reads. Named whether or not they are set yet: a name absent from the
 # environment is not preserved, nothing more.
-DAEMON_ENV_NAMES="CI,GITHUB_ACTIONS,GITHUB_RUN_ID,GITHUB_REPOSITORY,GITLAB_CI,CI_PIPELINE_ID,CI_PROJECT_ID,JENKINS_HOME,CIRCLECI,TRAVIS,TF_BUILD,BITBUCKET_BUILD_NUMBER,TEAMCITY_VERSION,DRONE,BUILDKITE,CODEBUILD_BUILD_ID,BUILDER_OUTPUT,EDAMAME_PIN,EDAMAME_LLM_API_KEY,EDAMAME_LLM_BASE_URL,EDAMAME_LLM_MODEL,EDAMAME_LLM_REGION,EDAMAME_AGENTIC_SLACK_BOT_TOKEN,EDAMAME_AGENTIC_SLACK_ACTIONS_CHANNEL,EDAMAME_AGENTIC_SLACK_ESCALATIONS_CHANNEL,EDAMAME_AGENTIC_WEBHOOK_ACTIONS_TOKEN,EDAMAME_TELEGRAM_BOT_TOKEN,EDAMAME_TELEGRAM_CHAT_ID,EDAMAME_TELEGRAM_ALLOWED_USER_IDS,EDAMAME_TELEGRAM_INTERACTIVE_ENABLED,EDAMAME_CANCEL_PIPELINE_SCRIPT,EDAMAME_EXPORT_TO_PORTAL,GH_TOKEN,GH_TOKEN_FILE,GITLAB_TOKEN,EDAMAME_LOG_LEVEL,RUST_LOG,RUST_BACKTRACE"
+DAEMON_ENV_NAMES="CI,GITHUB_ACTIONS,GITHUB_RUN_ID,GITHUB_REPOSITORY,GITLAB_CI,CI_PIPELINE_ID,CI_PROJECT_ID,JENKINS_HOME,CIRCLECI,TRAVIS,TF_BUILD,BITBUCKET_BUILD_NUMBER,TEAMCITY_VERSION,DRONE,BUILDKITE,CODEBUILD_BUILD_ID,BUILDER_OUTPUT,EDAMAME_PIN,EDAMAME_LLM_API_KEY,EDAMAME_LLM_BASE_URL,EDAMAME_LLM_MODEL,EDAMAME_LLM_REGION,EDAMAME_AGENTIC_SLACK_BOT_TOKEN,EDAMAME_AGENTIC_SLACK_ACTIONS_CHANNEL,EDAMAME_AGENTIC_SLACK_ESCALATIONS_CHANNEL,EDAMAME_AGENTIC_WEBHOOK_ACTIONS_TOKEN,EDAMAME_TELEGRAM_BOT_TOKEN,EDAMAME_TELEGRAM_CHAT_ID,EDAMAME_TELEGRAM_ALLOWED_USER_IDS,EDAMAME_TELEGRAM_INTERACTIVE_ENABLED,EDAMAME_CANCEL_PIPELINE_SCRIPT,EDAMAME_EXPORT_TO_PORTAL,EDAMAME_USAGE_STATISTICS,EDAMAME_CRASH_REPORTS,GH_TOKEN,GH_TOKEN_FILE,GITLAB_TOKEN,EDAMAME_LOG_LEVEL,RUST_LOG,RUST_BACKTRACE"
 
 # How sudo carries the environment to the daemon. `sudo -E` carried all of it
 # on sudo 1.x. sudo-rs (Ubuntu 25.10+, GitHub's ubuntu-26.04 runners since
@@ -4067,8 +4509,9 @@ DAEMON_ENV_NAMES="CI,GITHUB_ACTIONS,GITHUB_RUN_ID,GITHUB_REPOSITORY,GITLAB_CI,CI
 # every variable named with `--preserve-env=list` to its log (the line gains
 # "ENV=NAME=value ..."), which put the whole exported environment, secrets
 # included, in the auth log or the journal on each call. `-E` carries the
-# same environment and logs no value. Whether sudo-rs logs the values of the
-# list is not verified.
+# same environment and logs no value. sudo-rs logs the user, the terminal, the
+# directory, the target user and the command, and no environment (read in its
+# source, 0.2.15).
 sudo_env_flag() {
     _sudo_version_line=$(sudo --version 2>/dev/null | head -n 1)
     case "$_sudo_version_line" in
@@ -4119,7 +4562,7 @@ ensure_privileged_runner() {
             fi
         elif command -v apt-get >/dev/null 2>&1; then
             info "sudo not found. Attempting to install via apt-get (requires root credentials)..."
-            if su -c "apt-get update -qq && apt-get install -y sudo" >/dev/null; then
+            if su -c "apt-get update -qq && apt-get -o DPkg::Lock::Timeout=300 install -y sudo" >/dev/null; then
                 SUDO="sudo $(sudo_env_flag)"
                 return 0
             else
@@ -4132,6 +4575,13 @@ ensure_privileged_runner() {
 }
 
 ensure_privileged_runner
+
+# Before this script runs a posture command of its own.
+case "$PLATFORM" in
+    macos) export_report_opt_outs "/Library/Application Support/EDAMAME/EDAMAME-Posture/edamame_posture.conf" ;;
+    windows) export_report_opt_outs "${PROGRAMDATA:-C:/ProgramData}/EDAMAME/Posture/edamame_posture.conf" ;;
+    *) export_report_opt_outs /etc/edamame_posture.conf ;;
+esac
 
 # Fix broken package state at the very start, before any operations
 # This prevents dpkg errors when other packages are installed (e.g., in workflows)
@@ -4205,6 +4655,9 @@ check_existing_installation() {
     fi
     
     info "Found existing edamame_posture at: $EXISTING_BINARY"
+    # The checksum the release publishes for it, for a copy no package manager
+    # installed; empty until it is known.
+    EXISTING_DIGEST=""
     
     # Check version/SHA first - if outdated, always reinstall
     VERSION_CHECK_PASSED="false"
@@ -4224,6 +4677,10 @@ check_existing_installation() {
             IS_PACKAGE_INSTALL="true"
             INSTALLED_VIA_PACKAGE_MANAGER="true"
             info "Detected package installation (APK)"
+        fi
+        # The package's own program, not another copy that comes first on PATH.
+        if [ "$IS_PACKAGE_INSTALL" = "true" ] && [ -x "$PACKAGED_BIN" ]; then
+            EXISTING_BINARY="$PACKAGED_BIN"
         fi
     elif [ "$PLATFORM" = "macos" ] && command -v brew >/dev/null 2>&1; then
         if brew list --cask edamame-posture >/dev/null 2>&1; then
@@ -4263,6 +4720,15 @@ check_existing_installation() {
         # --version: the installed version against the one asked for, never
         # against the latest release (a package manager's upgrade check would
         # take a pinned host to a newer version, or keep another one).
+        if [ "$PLATFORM" = "linux" ] || [ "$PLATFORM" = "linux-musl" ]; then
+            if [ "$IS_PACKAGE_INSTALL" != "true" ] && prepare_binary_artifact "linux" "$LINUX_LIBC_FLAVOR"; then
+                EXISTING_DIGEST="$ARTIFACT_DIGEST"
+            fi
+        fi
+        if ! binary_fit_for_root "$EXISTING_BINARY" "$EXISTING_DIGEST"; then
+            info "The existing binary is not the one release ${CONFIG_VERSION} publishes, and accounts other than root can change it: will install ${CONFIG_VERSION} (--version)"
+            return 1
+        fi
         EXISTING_VERSION=$(posture_binary_version "$EXISTING_BINARY")
         if [ "$EXISTING_VERSION" != "$CONFIG_VERSION" ]; then
             info "Installed version ${EXISTING_VERSION:-unknown} is not the requested ${CONFIG_VERSION} (--version), will install it"
@@ -4375,6 +4841,7 @@ check_existing_installation() {
                 if [ "$EXISTING_SHA" = "$ARTIFACT_DIGEST" ]; then
                     DIGEST_SHORT=$(echo "$ARTIFACT_DIGEST" | cut -c1-16)
                     info "Binary SHA matches latest release (${DIGEST_SHORT}...)"
+                    EXISTING_DIGEST="$ARTIFACT_DIGEST"
                     VERSION_CHECK_PASSED="true"
                 else
                     EXISTING_SHORT=$(echo "$EXISTING_SHA" | cut -c1-16)
@@ -4403,6 +4870,13 @@ check_existing_installation() {
         return 1
     fi
     
+    # The lines below start this program with root's rights. When its checksum
+    # could not be compared, it stays only where root alone could put it.
+    if ! binary_fit_for_root "$EXISTING_BINARY" "$EXISTING_DIGEST"; then
+        warn "The existing binary could not be checked, and accounts other than root can change it: will install it again"
+        return 1
+    fi
+
     # Version is OK, now check credentials
     if ! credentials_provided; then
         info "No credentials provided, version is up to date, reusing existing installation"
@@ -4681,7 +5155,7 @@ if [ "$SKIP_INSTALLATION" = "false" ]; then
             ensure_linux_packet_capture_support || error "Failed to install required Linux runtime dependencies for edamame_posture binary"
         fi
     elif [ "$PLATFORM" = "linux-musl" ]; then
-        warn "Package install not supported or unsupported glibc version detected. Using musl binary."
+        warn "No package can be installed on this Linux ($ID, glibc ${GLIBC_VERSION:-unknown}): using the static program, without a service."
         install_binary_release "linux" "musl"
     elif [ "$PLATFORM" = "macos" ]; then
         # The PKG only (see install_macos_via_pkg): --force-binary skips
@@ -4886,7 +5360,7 @@ configure_service() {
             # A service that is still starting answers with an error: read it
             # here, or set -e ends the installation.
             local status_exit_code=0
-            STATUS_OUTPUT=$($SUDO edamame_posture status 2>&1) || status_exit_code=$?
+            STATUS_OUTPUT=$($SUDO "$RESOLVED_BINARY_PATH" status 2>&1) || status_exit_code=$?
             
             if [ $status_exit_code -eq 0 ] && [ -n "$STATUS_OUTPUT" ]; then
                 # Extract user, domain, and device ID from status output
@@ -5027,12 +5501,12 @@ configure_service() {
                     if [ "$service_started" != "true" ]; then
                         # First check if daemon is already running despite service failure
                         # This can happen if APK postinst started it before OpenRC was fully initialized
-                        if edamame_posture status >/dev/null 2>&1; then
+                        if $SUDO edamame_posture status >/dev/null 2>&1; then
                             info "Daemon is already running (likely started by APK postinst)"
                             show_daemon_status "edamame_posture"
                             # Stop it first so we can restart with proper credentials
                             info "Stopping existing daemon to reconfigure with provided credentials..."
-                            edamame_posture stop >/dev/null 2>&1 || true
+                            $SUDO edamame_posture stop >/dev/null 2>&1 || true
                             sleep 2
                         fi
                         
@@ -5115,6 +5589,9 @@ if [ -n "$BINARY_PATH" ] && [ -x "$BINARY_PATH" ]; then
     RESOLVED_BINARY_PATH="$BINARY_PATH"
 else
     RESOLVED_BINARY_PATH="$PATH_BINARY_PATH"
+    if [ -n "$RESOLVED_BINARY_PATH" ] && ! binary_fit_for_root "$RESOLVED_BINARY_PATH" "${ARTIFACT_DIGEST:-}"; then
+        error "Installation verification failed. The program that was to be installed is not there (${BINARY_PATH:-no path}), and the one on PATH, $RESOLVED_BINARY_PATH, is not one this installer can check."
+    fi
 fi
 
 if [ -z "$RESOLVED_BINARY_PATH" ]; then
@@ -5144,8 +5621,7 @@ info "  Version: $VERSION"
 info "  Location: $RESOLVED_BINARY_PATH"
 if [ -n "$PATH_BINARY_PATH" ] && [ "$PATH_BINARY_PATH" != "$RESOLVED_BINARY_PATH" ] \
     && ! [ "$PATH_BINARY_PATH" -ef "$RESOLVED_BINARY_PATH" ]; then
-    SHADOW_VERSION=$("$PATH_BINARY_PATH" --version 2>/dev/null | head -n 1 || true)
-    warn "Another edamame_posture comes first on PATH: $PATH_BINARY_PATH (${SHADOW_VERSION:-version unknown})."
+    warn "Another edamame_posture comes first on PATH: $PATH_BINARY_PATH."
     warn "  This installation is $RESOLVED_BINARY_PATH; a plain 'edamame_posture' command reaches the other copy. Remove it, or put $(dirname "$RESOLVED_BINARY_PATH") first on PATH."
 fi
 
@@ -5240,6 +5716,45 @@ if agent_kill_switch_requested; then
         warn "The agent kill switch modes are applied when a daemon starts with them: this run starts none, so they were not applied."
     elif ! binary_has_agent_kill_switch "$RESOLVED_BINARY_PATH"; then
         warn "The agent kill switch modes are written to the service configuration; they take effect with edamame_posture 2.4.1 or later."
+    fi
+fi
+
+# The same for the AI details, which need edamame_posture 2.4.3 or later.
+if [ -n "$CONFIG_EXPORT_AI_DETAILS" ] && [ "$CONFIG_EXPORT_AI_DETAILS" != "none" ]; then
+    if [ "$SHOULD_START_DAEMON" = "true" ]; then
+        if ! binary_has_ai_details "$RESOLVED_BINARY_PATH"; then
+            error "--export-ai-details needs edamame_posture 2.4.3 or later; the installed binary does not have it. Nothing was started."
+        fi
+    elif [ ! -f /etc/edamame_posture.conf ]; then
+        warn "--export-ai-details is applied when a daemon starts with it: this run starts none, so it was not applied."
+    elif ! binary_has_ai_details "$RESOLVED_BINARY_PATH"; then
+        warn "--export-ai-details is written to the service configuration; it takes effect with edamame_posture 2.4.3 or later."
+    fi
+fi
+
+# The same for who names the network addresses, 2.4.3 or later too.
+if [ -n "$CONFIG_NAME_LOOKUP" ]; then
+    if [ "$SHOULD_START_DAEMON" = "true" ]; then
+        if ! binary_has_name_lookup "$RESOLVED_BINARY_PATH"; then
+            error "--name-lookup needs edamame_posture 2.4.3 or later; the installed binary does not have it. Nothing was started."
+        fi
+    elif [ ! -f /etc/edamame_posture.conf ]; then
+        warn "--name-lookup is applied when a daemon starts with it: this run starts none, so it was not applied."
+    elif ! binary_has_name_lookup "$RESOLVED_BINARY_PATH"; then
+        warn "--name-lookup is written to the service configuration; it takes effect with edamame_posture 2.4.3 or later."
+    fi
+fi
+
+# The same for the usage statistics and the crash reports turned off.
+if [ "$CONFIG_USAGE_STATISTICS" = "off" ] || [ "$CONFIG_CRASH_REPORTS" = "off" ]; then
+    if [ "$SHOULD_START_DAEMON" = "true" ]; then
+        if ! binary_has_report_opt_outs "$RESOLVED_BINARY_PATH"; then
+            error "--no-usage-statistics and --no-crash-reports need edamame_posture 2.4.3 or later; the installed binary does not have them. Nothing was started."
+        fi
+    elif [ ! -f /etc/edamame_posture.conf ]; then
+        warn "--no-usage-statistics and --no-crash-reports are applied when a daemon starts with them: this run starts none, so they were not applied."
+    elif ! binary_has_report_opt_outs "$RESOLVED_BINARY_PATH"; then
+        warn "--no-usage-statistics and --no-crash-reports are written to the service configuration; they take effect with edamame_posture 2.4.3 or later."
     fi
 fi
 
@@ -5354,6 +5869,13 @@ if [ "$SHOULD_START_DAEMON" = "true" ]; then
         # The agent kill switch (checked above: this binary has the flags).
         [ -n "$CONFIG_AGENT_KILL_SWITCH_POLICY" ] && set -- "$@" --agent-kill-switch-policy "$CONFIG_AGENT_KILL_SWITCH_POLICY"
         [ -n "$CONFIG_AGENT_KILL_SWITCH_ATTACKS" ] && set -- "$@" --agent-kill-switch-attacks "$CONFIG_AGENT_KILL_SWITCH_ATTACKS"
+        # The AI details shared with the Hub (checked above too).
+        [ -n "$CONFIG_EXPORT_AI_DETAILS" ] && [ "$CONFIG_EXPORT_AI_DETAILS" != "none" ] && set -- "$@" --export-ai-details "$CONFIG_EXPORT_AI_DETAILS"
+        # Who names the network addresses (checked above too).
+        [ -n "$CONFIG_NAME_LOOKUP" ] && set -- "$@" --name-lookup "$CONFIG_NAME_LOOKUP"
+        # The usage statistics and the crash reports (checked above too).
+        [ "$CONFIG_USAGE_STATISTICS" = "off" ] && set -- "$@" --no-usage-statistics
+        [ "$CONFIG_CRASH_REPORTS" = "off" ] && set -- "$@" --no-crash-reports
         
         if [ "$CONFIG_AGENTIC_MODE" = "off" ]; then
             set -- "$@" --agentic-mode off
@@ -5412,4 +5934,6 @@ if [ -f "/etc/edamame_posture.conf" ]; then
 fi
 
 write_state_file
+}
 
+{ edamame_install_main "$@"; }

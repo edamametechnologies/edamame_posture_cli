@@ -30,6 +30,7 @@
 
 set -uo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE=/var/root/fp-lab/local-loop
 ORIG="$BASE/original"
 APPSUP="/var/root/Library/Application Support/edamame_posture"
@@ -156,15 +157,19 @@ case "$CMD" in
     posture_running && die "a posture daemon already runs"
     args=(background-start-disconnected --packet-capture --agentic-mode analyze)
     if [[ -n "$portal_env" ]]; then
-      # The key goes into this process's environment only (the daemon reads
-      # EDAMAME_LLM_API_KEY): never argv, never printed.
-      line=$(grep -hE '^(export[[:space:]]+)?EDAMAME_LLM_API_KEY=' "$portal_env" | tail -n 1 | tr -d '\r')
-      value="${line#*=}"
-      value="${value%\"}"; value="${value#\"}"; value="${value%\'}"; value="${value#\'}"
-      [[ -n "$value" ]] || die "no EDAMAME_LLM_API_KEY in $portal_env"
-      export EDAMAME_LLM_API_KEY="$value"
+      # The key goes into a file of root's alone, which the daemon reads
+      # itself: never argv, an environment or this output. stop-posture
+      # deletes it.
+      mkdir -p "$BASE" && chmod 700 "$BASE"
+      case "$("$bin" background-start-disconnected --help 2>&1)" in
+        *--llm-api-key-file*) ;;
+        *) die "$bin reads the Portal key from its environment only: build this workspace's posture" ;;
+      esac
+      bash "$HERE/../fp_lab/split_portal_key.sh" "$portal_env" "$BASE" || die "cannot read $portal_env"
+      rm -f "$BASE/posture.env"
+      [[ -f "$BASE/portal.key" ]] || die "no EDAMAME_LLM_API_KEY in $portal_env"
+      args+=(--llm-api-key-file "$BASE/portal.key")
       args+=(--agentic-provider edamame)
-      echo "Portal key: loaded from $portal_env (not shown)"
     fi
     mkdir -p "$BASE"
     cd "$BASE" || die "cannot enter $BASE"
@@ -183,6 +188,7 @@ case "$CMD" in
     if posture_running; then pkill -TERM -x edamame_posture; sleep 5; fi
     if posture_running; then pkill -KILL -x edamame_posture; sleep 2; fi
     if posture_running; then echo "posture still running"; exit 1; fi
+    rm -f "$BASE/portal.key"
     echo "no posture daemon running"
     ;;
 

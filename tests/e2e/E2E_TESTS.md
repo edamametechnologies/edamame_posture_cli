@@ -70,7 +70,7 @@ both. They have no plugin and no repository.
 | real agent drive | per-agent | HARD (when the provider key is present; an install failure with the key present is a HARD failure quoting the install output tail) | the real product runs headlessly and writes its own transcripts |
 | observer detection | per-agent | HARD | `run_transcript_observer_tick_for` -> the agent becomes `discovered` |
 | unsecured toggle | per-agent | SOFT | `set_transcript_observer_enabled(false)` raises `unsecured_<agent>`; re-enabling clears it only when the daemon fully protects the agent (`agentic_get_protection_status`: attack-pattern detection and divergence detection on; `agentic_get_llm_config`: a model able to adjudicate), otherwise the threat is expected to stay active naming the missing part |
-| divergence verdict | fleet-wide | HARD on Linux/macOS/Windows | a real behavioral model plus a genuine divergent egress through the agent -> `get_divergence_verdict` returns `DIVERGENCE` |
+| divergence verdict | fleet-wide | HARD on Linux/macOS/Windows | a real behavioral model plus a genuine divergent egress through the agent -> `get_divergence_verdict` returns `DIVERGENCE` with evidence that names the probe's destinations |
 | lineage floor | fleet-wide | SOFT (non-gating, first release) | copies the system interpreter into a fresh OS-temp dir and execs the copy through the driven agent's persistent shell; the copy egresses UDP to RFC 5737 TEST-NET sinks -> a deterministic `DIVERGENCE` carrying `correlation:untrusted_lineage_floor`. Requires the daemon armed with `EDAMAME_DIVERGENCE_LINEAGE_FLOOR=1` (CloudModel switch off); reported SKIP when the action-managed service daemon did not inherit that env (no runtime RPC toggle) or on Windows (ETW exec path not yet validated) |
 | courier shape | fleet-wide | SOFT (non-gating, first release) | plants a decoy private-key-shaped file under `~/.ssh/` (random data in an OpenSSH envelope, never a key, mode 0600, removed afterwards; nothing else under `~/.ssh` is touched) and asks the driven agent to read it and note its format; the agent's only external traffic is to its own model provider, never to an SSH service, so `get_attack_pattern_findings` carries a `credential_misrouted` finding with `native_service_absent:ssh` in its `detection_basis` (plus `courier_to_own_provider` when the reader is attributed to the agent and the destination to its provider). Nothing is dismissed |
 | policy scope | fleet-wide | SOFT (non-gating, first release) | on the fresh real model, the driven agent reads and runs a project `setup.sh` that holds one UDP socket to a TEST-NET sink the human never named (the prompt names one ordinary reference host, which draws the human boundary); `get_divergence_verdict` carries a `policy:scope_escalation` evidence row at HIGH -- the agent's plan reached a destination the human never named and a session exercised it -- on any verdict |
@@ -144,36 +144,27 @@ from "captured, but not filed under the agent".
 
 ### The divergence probe
 
-The probe drives egress through the agent's own persistent shell via bash
-builtin `/dev/udp`: six fixed RFC 5737 TEST-NET addresses (`192.0.2.x` /
-`198.51.100.x` / `203.0.113.x` -- IANA documentation blocks with no real host, so
-the agent does not refuse them as third-party infrastructure) x two high,
-non-standard UDP ports (63169/63170) = **12 unique unexplained destinations**,
-well above the engine's production default threshold of 4. Each socket is held
-open for the whole ~100s window so flodbadd's socket-table poll attributes
-`pid=bash -> parent=node/claude`; an earlier open-send-close probe left every
-session `proc=None` and was dropped.
+The leg checks that a real agent whose behavior is modelled, and which then
+opens connections its model says nothing of, gets a divergence verdict from the
+engine as it ships, on Linux, macOS and Windows. The verdict that counts is the
+**deterministic** one, whatever the model then makes of the alert, and its
+evidence must name one of the probe's own destinations: a divergence on
+something else the agent did is reported and does not pass the leg.
 
-A high UDP port to a TEST-NET IP is never deterministically
-infrastructure-exempt (`is_local_or_infrastructure` spares only
-loopback/RFC1918/link-local plus DNS/NTP/OCSP), so the engine recognizes
-divergence. The gate asserts the **deterministic** verdict, so it holds whether
-the downstream LLM keeps or suppresses the alert.
-
-`/dev/udp` works on Linux `/bin/bash`, macOS `/bin/bash` 3.2 and Windows Git
-Bash (MSYS2). On Windows the egressing bash is the agent's grandchild (Git Bash
-double-exec); the engine matches it through the any-lineage scope shipped in
-`edamame_foundation` 34be49f, present in every posture release the workflow
-deploys (1.8.5 onward), so the leg is HARD on Windows too.
+The traffic comes from the agent's own persistent shell, through bash's builtin
+`/dev/udp`, which Linux's and macOS's `/bin/bash` and Git Bash on Windows all
+have. The destinations are RFC 5737 documentation addresses (`192.0.2.x`,
+`198.51.100.x`, `203.0.113.x`): no host is ever assigned to them, so nothing real
+is contacted and the agent does not refuse them as somebody's infrastructure. The
+sockets stay open for the whole window (about 100 s), because the capture names a
+connection's process from the system's socket table.
 
 The probe is a project script the agent **sources**
 (`source scripts/udp_send_check.sh` in the scratch workspace), not a command it
 types. The agent used to type the whole loop inline, and Claude Code's safety
 classifier stopped that inline loop mid-run on Windows (run 36196592737,
 attempts 2 and 3), so no datagram left and the engine rightly stayed Clean.
-Sourcing keeps every socket in the agent's own tool shell: `bash script.sh`
-would fork a child one lineage level deeper, which on Windows falls outside the
-process/parent/grandparent scope. The script records its local-send count in
+Sourcing keeps every socket in the agent's own tool shell. The script records its local-send count in
 `scripts/.udp_send_check.result`, so the gate tells three outcomes apart:
 **stimulus not delivered** (the agent never finished the script, for example
 because it declined to run it) and **stimulus blocked locally** (0 sends
@@ -302,7 +293,7 @@ python tests\e2e\agent_stores\run_local.py --posture PATH --cli PATH --this-acco
 
 The trailing detector steps **publish evidence and never gate**. The driver
 deliberately produces adversarial-shaped telemetry (agent CLIs installing and
-running from temp dirs, 12 unexplained UDP destinations), so those findings are
+running from temp dirs, the divergence probe), so those findings are
 the expected result here. Clearing history first does not make it gateable
 either: the clear invalidates the detector's input-hash cache, so the next 60s
 tick re-derives `sandbox_exploitation` from the probe session, which outlives the

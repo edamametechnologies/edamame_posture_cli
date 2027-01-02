@@ -66,6 +66,7 @@ notices:
 	  --deb-source https://github.com/edamametechnologies/edamame_posture_cli
 
 linux_publish: linux_release notices
+	bash .github/scripts/repository_keys_file.sh target/repository/repository_keys.sh
 	cargo deb
 
 linux_alpine: linux_alpine_release
@@ -277,7 +278,7 @@ lima_test: lima_start
 		fi; \
 		source $$HOME/.cargo/env; \
 		\
-		cd /Users/flyonnet/Programming/flodbadd; \
+		cd $(abspath $(CURDIR)/../flodbadd); \
 		\
 		echo "=== Building flodbadd with eBPF (release) ==="; \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples 2>&1 | \
@@ -308,7 +309,7 @@ lima_test_ebpf: lima_start
 	limactl shell $(LIMA_VM_NAME) -- bash -c '\
 		set -e; \
 		source $$HOME/.cargo/env 2>/dev/null || true; \
-		cd /Users/flyonnet/Programming/flodbadd; \
+		cd $(abspath $(CURDIR)/../flodbadd); \
 		echo "=== L7 eBPF Tests ==="; \
 		sudo -E $$HOME/.cargo/bin/cargo test --features packetcapture,asyncpacketcapture,ebpf \
 			test_ebpf -- --nocapture --test-threads=1; \
@@ -355,7 +356,7 @@ ubuntu2204_test: ubuntu2204_start
 			curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y; \
 		fi; \
 		source $$HOME/.cargo/env; \
-		cd /Users/flyonnet/Programming/flodbadd; \
+		cd $(abspath $(CURDIR)/../flodbadd); \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples; \
 		BINARY_PATH=./target/release/examples/check_ebpf ./tests/ebpf_test.sh; \
 		echo ""; \
@@ -403,7 +404,7 @@ ubuntu2004_test: ubuntu2004_start
 			curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y; \
 		fi; \
 		source $$HOME/.cargo/env; \
-		cd /Users/flyonnet/Programming/flodbadd; \
+		cd $(abspath $(CURDIR)/../flodbadd); \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples; \
 		BINARY_PATH=./target/release/examples/check_ebpf ./tests/ebpf_test.sh; \
 		echo ""; \
@@ -451,7 +452,7 @@ alpine_test: alpine_start
 			curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y; \
 		fi; \
 		. $$HOME/.cargo/env; \
-		cd /Users/flyonnet/Programming/flodbadd; \
+		cd $(abspath $(CURDIR)/../flodbadd); \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples; \
 		BINARY_PATH=./target/release/examples/check_ebpf ./tests/ebpf_test.sh; \
 		echo ""; \

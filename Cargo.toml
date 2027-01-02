@@ -21,7 +21,7 @@ serde = "1.0.204"
 serde_json = "1.0.100"
 
 # System
-sysinfo = { version = "0.37.0", default-features = false, features = ["system", "disk", "network"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "network"] }
 dirs = "6.0.0"
 
 # Machine UID
@@ -78,7 +78,7 @@ libc = "0.2"
 # Local copy in order to allow rapid development/debug
 #edamame_foundation = { path = "../edamame_foundation" }
 edamame_foundation = { git = "https://github.com/edamametechnologies/edamame_foundation", branch = "main" }
-windows = { version = "0.58.0", features = [ "Win32_System_Environment",  "Win32_System_Threading", "Win32_Foundation",  "Win32_Security", "Win32_Security_Authorization", "Win32_System_LibraryLoader" ] }
+windows = { version = "0.62.0", features = [ "Win32_System_Environment",  "Win32_System_Threading", "Win32_Foundation",  "Win32_Security", "Win32_Security_Authorization", "Win32_System_LibraryLoader" ] }
 widestring = "1.1.0"
 # Native Windows service (src/service.rs), same crate as edamame_helper
 windows-service = "0.8.0"
@@ -120,6 +120,10 @@ assets = [
     # every third-party component, and the complete licence texts.
     { source = "target/notices/copyright", dest = "usr/share/doc/edamame-posture/copyright", mode = "0644" },
     { source = "target/notices/third-party-notices.txt", dest = "usr/share/doc/edamame-posture/third-party-notices.txt", mode = "0644" },
+    # Written by .github/scripts/repository_keys_file.sh before the package is
+    # made (`make linux_publish` does it too). postinst runs it: the signing
+    # keys of the package repositories on this host.
+    { source = "target/repository/repository_keys.sh", dest = "usr/share/edamame_posture/repository_keys.sh", mode = "0644" },
 ]
 
 # arm64 is built on Ubuntu 22.04 and needs its C library; the other targets are

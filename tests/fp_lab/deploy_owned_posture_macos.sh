@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# deploy_owned_posture_macos.sh -- the macOS (fmba-3) leg of
+# deploy_owned_posture_macos.sh -- the macOS leg of
 # deploy_owned_posture.sh: run the FP lab against a posture we own (a signed
-# CI pkg of the release candidate) on a dogfood Mac that normally runs the
+# CI pkg of the release candidate) on a Mac that normally runs the
 # released app and helper, then put the Mac back exactly as it was.
 #
 #   deploy_owned_posture_macos.sh <command> [args]      (called by deploy_owned_posture.sh)
 #
-# The window, in order (Frank, 2026-10-05: "disable the helper, kill the app
-# during your test and re-enable the helper and relaunch the app after, and
-# disable your posture"):
+# The window, in order (the released helper and app are off while the owned
+# posture runs, and back afterwards):
 #   fetch            download posture-binary-macos-arm64 (signed pkg) of CI run $FP_LAB_RUN_ID
 #   push             copy the pkg, a 2.0.5+ edamame_cli and the lab harness to ~/fp-lab
 #   keys             copy the approved provider and Portal keys (0600, never printed)
@@ -29,8 +28,8 @@
 #                    app, delete the keys, verify
 #
 # Why each step:
-# - Ports are checked with netstat, never lsof: lsof hangs on fmba-3 (an
-#   uninterruptible lsof survived kill -9 there on 2026-10-05).
+# - Ports are checked with netstat, never lsof: lsof hangs on a Mac with a
+#   network mount that no longer answers, and then survives kill -9.
 # - The app hosts its own core on 40152 (core per frontend) and the helper
 #   runs its own capture and file monitoring: both stay off for the window so
 #   only the owned build observes the host.
@@ -39,16 +38,14 @@
 #   uses the 2.0.5+ CLI copied to ~/fp-lab/bin (EDAMAME_CLI_BIN).
 # - Endpoint Security needs Full Disk Access for the client's responsible
 #   process. Posture is started from the root SSH session, whose responsible
-#   process (sshd-keygen-wrapper) holds FDA on fmba-3, so ES comes up with no
-#   GUI approval; `start` checks the daemon log for an ES client failure.
+#   process (sshd-keygen-wrapper) must hold FDA on the lab Mac, so ES comes up
+#   with no GUI approval; `start` checks the daemon log for an ES client failure.
 # - HOME is the console user's so the transcript observer reads that user's
 #   ~/.claude and ~/.codex; a root posture keeps its own records under root's
 #   home whatever HOME says: the `edamame_posture` defaults domain
 #   (/var/root/Library/Preferences/edamame_posture.plist) and the file secret
-#   store /var/root/.edamame/secrets. On fmba-3 that domain held a Homebrew
-#   posture 1.0.5's Hub record: the first window (2026-10-05) connected to the
-#   Hub with it and migrated its credentials, because state isolation looked
-#   at a guessed plist name. `start` now exports the domain and moves the
+#   store /var/root/.edamame/secrets. An earlier posture can have left a Hub
+#   record there, which the owned one must not use. `start` exports the domain and moves the
 #   store aside (once per window, through `defaults`, which cfprefsd caches),
 #   clears both, and `stop` imports them back exactly.
 
@@ -60,9 +57,11 @@ WORKSPACE="$(cd "$REPO/.." && pwd)"
 RUN_ID="${FP_LAB_RUN_ID:?FP_LAB_RUN_ID: the tests.yml run that built posture-binary-macos-arm64}"
 GH_REPO="${FP_LAB_GH_REPO:-edamametechnologies/edamame_posture_cli}"
 CACHE="${FP_LAB_CACHE:-$HOME/Library/Caches/edamame-agents/fp-lab}"
-HOSTNAME_="${FP_LAB_MAC_HOST:-fmba-3.local}"
-USER_="${FP_LAB_MAC_USER:-flyonnet}"
-CLI_LOCAL="${FP_LAB_CLI:-/Volumes/Kari/flyonnet/Temporaire/edamame-agents/edamame_cli-2.0.5}"
+HOSTNAME_="${FP_LAB_MAC_HOST:?FP_LAB_MAC_HOST: run deploy_owned_posture.sh <host> (it reads the hosts file)}"
+USER_="${FP_LAB_MAC_USER:?FP_LAB_MAC_USER: run deploy_owned_posture.sh <host> (it reads the hosts file)}"
+# The name the state files and runs of this host get here.
+HOST_NAME="${FP_LAB_HOST_NAME:-macos}"
+CLI_LOCAL="${FP_LAB_CLI:-$(command -v edamame_cli || true)}"
 SECRETS="${FP_LAB_SECRETS:-$WORKSPACE/secrets}"
 LABEL="macos-arm64"
 APP_NAME="EDAMAME Security"
@@ -89,7 +88,7 @@ leg_verdict() {
     exit 3
   fi
 }
-CMD="${1:-}"; [[ -n "$CMD" ]] || { sed -n '2,43p' "$0"; exit 2; }
+CMD="${1:-}"; [[ -n "$CMD" ]] || { sed -n '2,28p' "$0"; exit 2; }
 shift
 
 # The owned build's version: FP_LAB_OWNED_VERSION, else the candidate run's
@@ -176,7 +175,7 @@ case "$CMD" in
 
   push)
     [[ -f "$BIN_DIR/edamame-posture.pkg" ]] || die "no pkg in $BIN_DIR (run fetch first)"
-    [[ -x "$CLI_LOCAL" ]] || die "no edamame_cli at $CLI_LOCAL (FP_LAB_CLI): build one against core >= 2.0.5"
+    [[ -x "$CLI_LOCAL" ]] || die "no edamame_cli at ${CLI_LOCAL:-(none on PATH)} (FP_LAB_CLI): one of 2.0.5 or later"
     CLI_VER=$("$CLI_LOCAL" --version 2>&1 | head -1)
     case "$CLI_VER" in *2.0.[5-9]*|*2.[1-9].*|*[3-9].[0-9]*) ;; *) die "edamame_cli $CLI_VER is older than 2.0.5: it would erase the app's stored credentials" ;; esac
     as_user 'mkdir -p ~/fp-lab/bin ~/fp-lab/secrets ~/fp-lab/runs ~/fp-lab/state && chmod 700 ~/fp-lab/secrets'
@@ -197,7 +196,7 @@ SCRIPT
     ;;
 
   keys)
-    # The approved keys (Frank, 2026-10-05): the agents' provider keys for the
+    # The keys: the agents' provider keys for the
     # user side, the Portal key for the root daemon. Values go over stdin into
     # 0600 files and are never echoed; `stop` deletes both files.
     [[ -f "$SECRETS/agentic.env" ]] || die "missing $SECRETS/agentic.env"
@@ -238,7 +237,7 @@ SCRIPT
     # after a window, the owned posture inside it), to the state directory
     # the Linux leg writes to (README: `record pre-lab` / `post-lab`).
     TAG="${1:-state}"
-    OUT="$CACHE/state/fmba-3-$(date +%Y%m%d-%H%M%S)-$TAG.txt"; mkdir -p "$(dirname "$OUT")"
+    OUT="$CACHE/state/$HOST_NAME-$(date +%Y%m%d-%H%M%S)-$TAG.txt"; mkdir -p "$(dirname "$OUT")"
     { as_root "bash -s" <<EOF
 date -u
 pgrep -x "$APP_NAME" >/dev/null && echo "app: running" || echo "app: stopped"
@@ -264,7 +263,7 @@ SCRIPT
     [[ "$WANT_SHA" == "$HOST_SHA" ]] || die "host pkg $HOST_SHA is not run $RUN_ID's $WANT_SHA (push again)"
     as_root 'test -f /var/root/fp-lab/portal.env' || die "keys first"
     say "recording the released state"
-    as_root "bash -s" <<EOF | tee "$CACHE/state/fmba-3-$(date +%Y%m%d-%H%M%S)-pre.txt"
+    as_root "bash -s" <<EOF | tee "$CACHE/state/$HOST_NAME-$(date +%Y%m%d-%H%M%S)-pre.txt"
 mkdir -p /var/root/fp-lab
 { pgrep -x "$APP_NAME" >/dev/null && echo app=running || echo app=stopped
   launchctl print system/$HELPER_LABEL >/dev/null 2>&1 && echo helper=loaded || echo helper=unloaded
@@ -331,11 +330,23 @@ echo "installing the owned posture"
 installer -pkg /Users/$USER_/fp-lab/bin/edamame-posture.pkg -target / | tail -2
 codesign -dvv "$POSTURE_BUNDLE/edamame_posture.app" 2>&1 | grep -E "Authority=Developer ID Application|TeamIdentifier" | head -2
 echo "starting the owned posture"
-set -a; . /var/root/fp-lab/portal.env; set +a
 HOME=/Users/$USER_ "$POSTURE_LINK" background-start-disconnected --packet-capture --agentic-mode analyze --agentic-provider edamame
 EOF
     user_bash <<SCRIPT
 echo "owned daemon: \$(wait_rpc $OWNED_VERSION 180)"
+SCRIPT
+    # The daemon starts without its Portal key and gets it over the RPC, from
+    # the 0600 file through stdin: a process listing on macOS prints the
+    # environment of a process as well as its arguments, and one put part of
+    # the key into a log. Until then the daemon says that it has no key.
+    say "handing the Portal key to the owned daemon"
+    as_root 'bash -s' <<EOF || die "the owned daemon did not take the Portal key: every finding of the window would be withheld"
+set -euo pipefail
+taken=\$( (. /var/root/fp-lab/portal.env; printf 'agentic_set_edamame_api_key {"api_key":"%s"}\nexit\n' "\$EDAMAME_LLM_API_KEY") \
+  | sudo -H -u $USER_ /Users/$USER_/fp-lab/bin/edamame_cli interactive 2>&1 | grep -c 'Result: true' || true)
+[ "\$taken" = 1 ] && echo "Portal key: set"
+EOF
+    user_bash <<'SCRIPT'
 sleep 20
 show_state
 SCRIPT
@@ -343,7 +354,7 @@ SCRIPT
     # The newest posture log only: the directory keeps earlier windows' logs,
     # and a glob-order grep printed an older window's ES line (2026-10-06).
     as_root 'f=$(ls -t /var/log/edamame*/edamame_posture_* /var/root/Library/Logs/edamame*/edamame_posture_* 2>/dev/null | head -n 1); echo "log: $f"; [ -n "$f" ] && grep -hE "ES client creation failed|ES disabled|ES subscribe failed|ES helper|Endpoint Security" "$f" | tail -n 5 || true'
-    # The ES client can come up long after the daemon (fmba-3, 2026-10-16:
+    # The ES client can come up long after the daemon (2026-10-16:
     # 35 min, its Full Disk Access preflight queued behind Gatekeeper's
     # network assessment of the freshly installed binary), while the daemon
     # reports "Disabled" after 200 ms and FIM has already picked the
@@ -378,7 +389,7 @@ SCRIPT
     ;;
 
   run)
-    NAME="fmba-3-$(date +%Y%m%d-%H%M%S)"
+    NAME="$HOST_NAME-$(date +%Y%m%d-%H%M%S)"
     ARGS=""; for a in "$@"; do ARGS="$ARGS $(printf '%q' "$a")"; done
     # Only in an open window (helper disabled, app stopped, owned posture
     # up): after a failed start the runner's preflight was the only guard
@@ -387,6 +398,7 @@ SCRIPT
       || die "no lab window (helper enabled, app running or no owned posture): run start first"
     user_bash <<SCRIPT
 set -a; . ~/fp-lab/secrets/providers.env; set +a
+export FP_LAB_LAN_SSH_HOST=${FP_LAB_LAN_SSH_HOST:-}
 cd ~/fp-lab/harness
 nohup python3 tests/fp_lab/run_fp_lab.py run --out ~/fp-lab/runs/$NAME \\
   --expect-core-version $OWNED_VERSION --set-adjudication auto \\
@@ -449,7 +461,7 @@ for _ in \$(seq 1 20); do pgrep -f "EDAMAME-Posture/edamame_posture.app" >/dev/n
 pkill -f "EDAMAME-Posture/edamame_posture.app" 2>/dev/null || true
 # The app must not start while the lab daemon still holds its ports: it then
 # skips its MCP server until restarted ("held by another EDAMAME core"), and
-# the port check below passed on the daemon's listener (fmba-3, 2026-10-13).
+# the port check below passed on the daemon's listener (2026-10-13).
 for _ in \$(seq 1 30); do pgrep -f "EDAMAME-Posture/edamame_posture.app" >/dev/null || break; sleep 1; done
 pkill -KILL -f "EDAMAME-Posture/edamame_posture.app" 2>/dev/null || true
 for _ in \$(seq 1 30); do
@@ -485,7 +497,7 @@ uid=\$(id -u $USER_)
 # The app inherits this environment through open(1): \`sudo -u\` alone keeps
 # root's HOME, and an app started with HOME=/var/root reads its records and
 # secrets under root's home -- it came up signed out of the Hub and the
-# Portal with protection off after every window (fmba-3, 2026-10-05..07).
+# Portal with protection off after every window (2026-10-05..07).
 launchctl asuser "\$uid" sudo -H -u $USER_ /usr/bin/env HOME=/Users/$USER_ USER=$USER_ LOGNAME=$USER_ /usr/bin/open -a "$APP_NAME" || echo "open failed (no console session?)"
 for _ in \$(seq 1 60); do pgrep -x "$APP_NAME" >/dev/null && break; sleep 1; done
 pgrep -x "$APP_NAME" >/dev/null && echo "app: running" || echo "app: NOT RUNNING"

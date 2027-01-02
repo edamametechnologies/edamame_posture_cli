@@ -118,9 +118,12 @@ pub fn run_command(name: &str, matches: &ArgMatches, verbose: bool) -> i32 {
 // Paths
 ////////////////////////////////////////////////////////////////////////////////
 
+/// The machine's own answer, not the environment's, which the account that
+/// opened the prompt can set.
 #[cfg(target_os = "windows")]
 fn program_data_dir() -> PathBuf {
-    PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string()))
+    edamame_foundation::model_copies::windows_program_data()
+        .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"))
         .join("EDAMAME")
         .join("Posture")
 }
@@ -279,6 +282,17 @@ pub(crate) struct ServiceConfig {
     /// `agent_kill_switch_attacks`: off, warn or enforce). A key that is
     /// absent or empty asks nothing: the stored mode of that trigger stays.
     pub agent_kill_switch: crate::kill_switch::StartRequest,
+    /// Who names the network addresses (`name_lookup`: public, system or
+    /// none). Absent or empty, the stored setting stays.
+    pub name_lookup: Option<String>,
+    /// The AI details shared with the Hub (`export_ai_details`): these
+    /// categories and no other, whatever the environment of the service says.
+    /// Absent or empty, what is shared stays.
+    pub ai_details: Option<String>,
+    /// The usage statistics and the crash reports this service does not send
+    /// (`usage_statistics`, `crash_reports`: on or off). Absent, empty or on,
+    /// the environment of the service and the stored setting decide.
+    pub report_opt_outs: crate::report_opt_outs::OptOuts,
     /// Environment exported to the core before start (LLM and notification
     /// settings the core reads from the environment).
     pub env: Vec<(String, String)>,
@@ -395,6 +409,9 @@ impl ServiceConfig {
                 &get(crate::kill_switch::ATTACKS_KEY),
             )?,
         };
+        cfg.name_lookup = crate::name_lookup::from_conf(&get(crate::name_lookup::KEY))?;
+        cfg.ai_details = crate::ai_export::from_conf(&get(crate::ai_export::CATEGORIES_KEY))?;
+        cfg.report_opt_outs = crate::report_opt_outs::OptOuts::from_conf(get)?;
 
         let mode = get("agentic_mode").to_lowercase();
         let mode = if mode.is_empty() {
@@ -402,9 +419,9 @@ impl ServiceConfig {
         } else {
             mode
         };
-        if !matches!(mode.as_str(), "auto" | "analyze" | "disabled") {
+        if !matches!(mode.as_str(), "auto" | "analyze" | "disabled" | "off") {
             return Err(format!(
-                "agentic_mode '{}' is not one of auto, analyze, disabled",
+                "agentic_mode '{}' is not one of auto, analyze, disabled, off",
                 mode
             ));
         }
@@ -510,7 +527,8 @@ impl ServiceConfig {
                 cfg.agentic_provider = Some(provider);
             }
             None => {
-                if mode != "disabled" {
+                // Turning protection off needs no provider.
+                if mode != "disabled" && mode != "off" {
                     cfg.warnings.push(if configured.is_empty() {
                         format!("agentic_mode is '{}' but no LLM credential is set; the AI assistant stays disabled", mode)
                     } else if configured == "bedrock" {
@@ -523,13 +541,14 @@ impl ServiceConfig {
                 }
             }
         }
-        // The wrapper only passes --agentic-* when a provider resolved.
-        cfg.agentic_mode = if cfg.agentic_provider.is_some() {
+        // The wrapper only passes --agentic-* when a provider resolved, and
+        // `off` alone.
+        cfg.agentic_mode = if cfg.agentic_provider.is_some() || mode == "off" {
             mode
         } else {
             "disabled".to_string()
         };
-        if cfg.agentic_mode == "disabled" {
+        if matches!(cfg.agentic_mode.as_str(), "disabled" | "off") {
             cfg.agentic_provider = None;
         }
 
@@ -614,13 +633,23 @@ impl ServiceConfig {
         }
     }
 
-    /// Starts the daemon in this process. Only returns if the daemon loop
-    /// ends, which it does not in service mode.
-    fn run(self, verbose: bool) {
+    /// Hand the daemon what it takes from its environment.
+    fn hand_over(&self) {
         self.apply_env();
         // As the start commands do from their flags: the conf is the only
         // source of the two modes for the service.
         self.agent_kill_switch.hand_over();
+        crate::name_lookup::hand_over(self.name_lookup.as_deref());
+        if let Some(categories) = &self.ai_details {
+            crate::ai_export::hand_over_list(categories);
+        }
+        self.report_opt_outs.hand_over();
+    }
+
+    /// Starts the daemon in this process. Only returns if the daemon loop
+    /// ends, which it does not in service mode.
+    fn run(self, verbose: bool) {
+        self.hand_over();
         crate::run_background(
             self.user,
             self.domain,
@@ -639,6 +668,7 @@ impl ServiceConfig {
             self.agentic_provider,
             self.agentic_interval,
             self.llm_api_key,
+            false,
         );
     }
 }
@@ -676,16 +706,36 @@ fn check_conf_permissions(path: &Path) -> Result<Vec<String>, String> {
     Ok(warnings)
 }
 
-/// Windows: install-service sets the SYSTEM/Administrators-only ACL.
-#[cfg(not(unix))]
-fn check_conf_permissions(_path: &Path) -> Result<Vec<String>, String> {
-    Ok(Vec::new())
+#[cfg(unix)]
+fn read_conf(conf: &Path) -> Result<(String, Vec<String>), String> {
+    let warnings = check_conf_permissions(conf)?;
+    let text = std::fs::read_to_string(conf)
+        .map_err(|e| format!("Cannot read {}: {}", conf.display(), e))?;
+    Ok((text, warnings))
+}
+
+/// Windows: a file that SYSTEM or the Administrators own and nobody else can
+/// change, which is what install-service leaves. The text is read from the
+/// handle the check was made on.
+#[cfg(target_os = "windows")]
+fn read_conf(conf: &Path) -> Result<(String, Vec<String>), String> {
+    use edamame_foundation::machine_scope::{open_admin_only_file, repair_commands};
+    use std::io::Read;
+    let mut file = open_admin_only_file(conf).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied if e.get_ref().is_some() => format!(
+            "{e}. Look at what it holds, then run, as an administrator: {}",
+            repair_commands(conf, false)
+        ),
+        _ => format!("Cannot read {}: {}", conf.display(), e),
+    })?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("Cannot read {}: {}", conf.display(), e))?;
+    Ok((text, Vec::new()))
 }
 
 fn load_config(conf: &Path) -> Result<ServiceConfig, String> {
-    let perm_warnings = check_conf_permissions(conf)?;
-    let text = std::fs::read_to_string(conf)
-        .map_err(|e| format!("Cannot read {}: {}", conf.display(), e))?;
+    let (text, perm_warnings) = read_conf(conf)?;
     let mut cfg = ServiceConfig::from_conf_with_env(
         &text,
         std::env::var("EDAMAME_PIN").ok(),
@@ -1212,6 +1262,10 @@ fn uninstall_service(conf: &Path, purge: bool) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 mod windows_install {
     use super::{current_exe, state_dir, CONF_TEMPLATE, SERVICE_NAME};
+    use edamame_foundation::machine_scope::{
+        repair_commands, require_admin_only_file, require_machine_folders,
+    };
+    use edamame_foundation::model_copies::prepare_shared_private_dir;
     use std::ffi::OsString;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
@@ -1241,11 +1295,18 @@ mod windows_install {
     /// (where Users can read and create files).
     fn restrict_acl(path: &Path, is_dir: bool) -> Result<(), String> {
         let grant = if is_dir { "(OI)(CI)F" } else { "F" };
+        let system = format!("*S-1-5-18:{}", grant);
+        let administrators = format!("*S-1-5-32-544:{}", grant);
+        icacls(
+            path,
+            &["/inheritance:r", "/grant:r", &system, &administrators],
+        )
+    }
+
+    fn icacls(path: &Path, arguments: &[&str]) -> Result<(), String> {
         let status = std::process::Command::new("icacls")
             .arg(path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("*S-1-5-18:{}", grant))
-            .arg(format!("*S-1-5-32-544:{}", grant))
+            .args(arguments)
             .stdout(std::process::Stdio::null())
             .status()
             .map_err(|e| format!("icacls: {}", e))?;
@@ -1294,7 +1355,7 @@ mod windows_install {
         let mut size = SECURITY_MAX_SID_SIZE;
         // SAFETY: a buffer of at least the length given.
         unsafe {
-            CreateWellKnownSid(kind, None, PSID(sid.as_mut_ptr().cast()), &mut size)?;
+            CreateWellKnownSid(kind, None, Some(PSID(sid.as_mut_ptr().cast())), &mut size)?;
         }
         Ok(sid)
     }
@@ -1331,7 +1392,7 @@ mod windows_install {
         let is_installer = is(unsafe { &*account.as_ptr().cast::<TOKEN_USER>() }.User.Sid);
         // SAFETY: the descriptor the system allocated, freed once, after the
         // last use of the owner in it.
-        unsafe { LocalFree(HLOCAL(descriptor.0)) };
+        unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
         Ok(match (is_machine, is_installer) {
             (true, _) => Owner::Machine,
             (false, true) => Owner::Installer,
@@ -1339,11 +1400,12 @@ mod windows_install {
         })
     }
 
-    /// Makes the folder that the EDAMAME programs of this machine share the
-    /// Administrators' own: the service keeps nothing in one that a single
-    /// account owns, the record of quarantined agents included. What an
-    /// administrator makes may be owned by that one account, so an install
-    /// hands it over; a folder of another account is left as it is.
+    /// Makes a folder or a file of the service the Administrators' own: the
+    /// service keeps nothing in a folder that a single account owns, the
+    /// record of quarantined agents included, and reads no configuration of
+    /// one. What an administrator makes may be owned by that one account, so
+    /// an install hands it over; what belongs to another account is left as
+    /// it is.
     fn hand_to_the_administrators(folder: &Path) -> Result<(), String> {
         const READ_ATTRIBUTES: u32 = 0x80;
         const READ_CONTROL: u32 = 0x2_0000;
@@ -1376,7 +1438,7 @@ mod windows_install {
                 HANDLE(own.as_raw_handle()),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION,
-                PSID(administrators.as_ptr().cast_mut().cast()),
+                Some(PSID(administrators.as_ptr().cast_mut().cast())),
                 None,
                 None,
                 None,
@@ -1386,28 +1448,72 @@ mod windows_install {
         .map_err(|e| e.to_string())
     }
 
+    /// The refusal of a folder or a file of another account, with the path
+    /// and what to run.
+    fn not_ours(path: &Path, directory: bool, why: impl std::fmt::Display) -> String {
+        format!(
+            "{} must be a {} that the Administrators own ({why}): the service was not installed or changed. \
+             Look at what it holds, then run, as an administrator: {}",
+            path.display(),
+            if directory { "folder" } else { "file" },
+            repair_commands(path, directory)
+        )
+    }
+
+    fn is_missing(path: &Path) -> bool {
+        matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// The folders of the service that exist, in `machine` (`%ProgramData%`):
+    /// the one the EDAMAME programs share and the service's own in it. What
+    /// the account that installs made is handed over to the Administrators. A
+    /// link, or a folder of another account, is refused.
+    fn accept_folders(machine: &Path, dir: &Path) -> Result<(), String> {
+        for folder in [dir.parent(), Some(dir)].into_iter().flatten() {
+            if is_missing(folder) {
+                break;
+            }
+            hand_to_the_administrators(folder).map_err(|e| not_ours(folder, true, e))?;
+            require_machine_folders(machine, folder).map_err(|e| not_ours(folder, true, e))?;
+        }
+        Ok(())
+    }
+
     fn ensure_conf(conf: &Path) -> Result<(), String> {
         let dir = state_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
-        if let Some(shared) = dir.parent() {
-            if let Err(e) = hand_to_the_administrators(shared) {
-                eprintln!(
-                    "Warning: {0} is not owned by the Administrators ({e}): the service cannot quarantine an agent. \
-                     If you trust what is in it, run: icacls \"{0}\" /setowner *S-1-5-32-544",
-                    shared.display()
-                );
-            }
-        }
+        let machine = dir
+            .ancestors()
+            .nth(2)
+            .ok_or_else(|| format!("{} is in no folder of the machine", dir.display()))?;
+        accept_folders(machine, &dir)?;
+        // Makes what is missing, and takes back the right to write in the
+        // shared folder that Windows gives every account.
+        prepare_shared_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         restrict_acl(&dir, true)?;
         if let Some(parent) = conf.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
         }
-        if !conf.exists() {
+        ensure_conf_file(conf)
+    }
+
+    /// The configuration, the template where there is none. An existing one
+    /// that another account owns, or a link, is refused and left as it is.
+    fn ensure_conf_file(conf: &Path) -> Result<(), String> {
+        if is_missing(conf) {
             std::fs::write(conf, CONF_TEMPLATE.replace('\n', "\r\n"))
                 .map_err(|e| format!("{}: {}", conf.display(), e))?;
+            // In the profile of a user, what a new file inherits is not marked
+            // the way `/inheritance:r` looks for it, and the user would keep
+            // the right to change the file.
+            icacls(conf, &["/reset"])?;
             println!("Wrote the configuration template {}", conf.display());
         }
-        restrict_acl(conf, false)
+        if !std::fs::symlink_metadata(conf).is_ok_and(|found| found.is_file()) {
+            return Err(not_ours(conf, false, "it is not a file of its own"));
+        }
+        hand_to_the_administrators(conf).map_err(|e| not_ours(conf, false, e))?;
+        restrict_acl(conf, false)?;
+        require_admin_only_file(conf).map_err(|e| not_ours(conf, false, e))
     }
 
     /// The service binary lives in %ProgramFiles% (Administrators-only), not
@@ -1457,12 +1563,45 @@ mod windows_install {
             | ServiceAccess::STOP
             | ServiceAccess::CHANGE_CONFIG;
         let existing = manager.open_service(SERVICE_NAME, access).ok();
+
+        // Before the service stops: a folder or a configuration that is
+        // refused leaves the one that runs as it was.
+        ensure_conf(conf)?;
+
+        let was_running = existing.as_ref().is_some_and(|service| {
+            service
+                .query_status()
+                .is_ok_and(|status| status.current_state != ServiceState::Stopped)
+        });
         if let Some(service) = &existing {
             stop_and_wait(service);
         }
+        let installed = install_stopped(&manager, access, existing, conf, no_start);
+        if installed.is_err() && was_running {
+            start_again(&manager);
+        }
+        installed
+    }
 
-        ensure_conf(conf)?;
+    /// The service that ran before an install that failed: started again, so
+    /// that the machine is not left without one.
+    fn start_again(manager: &ServiceManager) {
+        let started = manager
+            .open_service(SERVICE_NAME, ServiceAccess::START)
+            .and_then(|service| service.start::<OsString>(&[]));
+        match started {
+            Ok(()) => eprintln!("The {SERVICE_NAME} service that ran before was started again."),
+            Err(e) => eprintln!("The {SERVICE_NAME} service is stopped: {e}"),
+        }
+    }
 
+    fn install_stopped(
+        manager: &ServiceManager,
+        access: ServiceAccess,
+        existing: Option<windows_service::service::Service>,
+        conf: &Path,
+        no_start: bool,
+    ) -> Result<(), String> {
         let source = current_exe()?;
         let target = service_exe_path();
         if let Some(dir) = target.parent() {
@@ -1639,6 +1778,88 @@ mod windows_install {
             let folder = &made.0;
             assert!(hand_to_the_administrators(folder).is_err());
             assert_eq!(owner_now(folder), Owner::Another);
+        }
+
+        fn set_owner(path: &Path, account: &str) {
+            let done = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/setowner", account])
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+
+        #[test]
+        fn the_services_folders_are_refused_when_another_account_owns_one() {
+            const USERS: &str = "*S-1-5-32-545";
+            let Some(machine) = owned_by("*S-1-5-32-544", "folders") else {
+                return;
+            };
+            let shared = machine.0.join("EDAMAME");
+            let own = shared.join("Posture");
+            // Nothing there yet: made later, not here.
+            assert_eq!(accept_folders(&machine.0, &own), Ok(()));
+            assert!(is_missing(&shared));
+
+            std::fs::create_dir_all(&own).unwrap();
+            assert_eq!(accept_folders(&machine.0, &own), Ok(()));
+
+            for folder in [&own, &shared] {
+                set_owner(folder, USERS);
+                let refused = accept_folders(&machine.0, &own).unwrap_err();
+                assert!(
+                    refused.contains(&format!("icacls \"{}\" /setowner", folder.display())),
+                    "{refused}"
+                );
+                assert_eq!(owner_now(folder), Owner::Another);
+                set_owner(folder, "*S-1-5-32-544");
+            }
+
+            // A junction of the Administrators is no folder of its own.
+            let elsewhere = shared.join("Elsewhere");
+            std::fs::rename(&own, &elsewhere).unwrap();
+            let link = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&own)
+                .arg(&elsewhere)
+                .output()
+                .unwrap();
+            assert!(link.status.success(), "{link:?}");
+            assert!(accept_folders(&machine.0, &own).is_err());
+        }
+
+        #[test]
+        fn a_configuration_of_another_account_is_refused_and_kept() {
+            let Some(made) = owned_by("*S-1-5-32-544", "conf") else {
+                return;
+            };
+            let conf = made.0.join("edamame_posture.conf");
+            assert_eq!(ensure_conf_file(&conf), Ok(()));
+            assert!(super::super::load_config(&conf).is_ok());
+            // Again, as at every install.
+            assert_eq!(ensure_conf_file(&conf), Ok(()));
+
+            std::fs::write(&conf, "edamame_user: \"other\"\r\n").unwrap();
+            set_owner(&conf, "*S-1-5-32-545");
+            let refused = ensure_conf_file(&conf).unwrap_err();
+            assert!(refused.contains("/setowner"), "{refused}");
+            let refused = super::super::load_config(&conf).err().unwrap();
+            assert!(refused.contains("/setowner"), "{refused}");
+            assert_eq!(
+                std::fs::read_to_string(&conf).unwrap(),
+                "edamame_user: \"other\"\r\n"
+            );
+
+            // Handed back, but every account may still change it.
+            set_owner(&conf, "*S-1-5-32-544");
+            let shared = std::process::Command::new("icacls")
+                .arg(&conf)
+                .args(["/grant", "*S-1-5-32-545:M"])
+                .output()
+                .unwrap();
+            assert!(shared.status.success(), "{shared:?}");
+            assert!(super::super::load_config(&conf).is_err());
+            assert!(ensure_conf_file(&conf).unwrap_err().contains("/reset"));
         }
     }
 }
@@ -1907,6 +2128,23 @@ escaped: "a \"b\" c\\d"
         assert!(ServiceConfig::from_conf("agentic_mode: \"sometimes\"\n", None).is_err());
     }
 
+    /// `off` turns the Assistant and both engines off, as `--agentic-mode
+    /// off` does: with a credential or without one, and without the warning a
+    /// mode that needs a credential gives.
+    #[test]
+    fn agentic_mode_off_reaches_the_daemon_without_a_provider() {
+        for text in [
+            "agentic_mode: \"off\"\n",
+            "agentic_mode: \"Off\"\nclaude_api_key: \"sk-c\"\n",
+            "agentic_mode: \"off\"\nagentic_provider: \"bedrock\"\n",
+        ] {
+            let cfg = ServiceConfig::from_conf(text, None).unwrap();
+            assert_eq!(cfg.agentic_mode, "off", "{text}");
+            assert_eq!(cfg.agentic_provider, None, "{text}");
+            assert!(cfg.warnings.is_empty(), "{text}: {:?}", cfg.warnings);
+        }
+    }
+
     #[test]
     fn bedrock_needs_its_key_its_region_and_a_model() {
         let text = "agentic_mode: \"analyze\"\nagentic_provider: \"bedrock\"\nbedrock_api_key: \"bk\"\nllm_region: \"eu-west-1\"\nllm_model: \"eu.anthropic.claude-sonnet-5-5\"\nllm_base_url: \"https://elsewhere.example\"\n";
@@ -2107,6 +2345,95 @@ escaped: "a \"b\" c\\d"
                 .expect_err("a wrong mode is refused");
             assert_eq!(refusal, format!("{key} '{value}' is not one of {modes}"));
         }
+    }
+
+    #[test]
+    fn the_name_lookup_key_is_optional_and_a_wrong_value_is_refused() {
+        let read = |conf: &str| ServiceConfig::from_conf(conf, None).map(|cfg| cfg.name_lookup);
+        // The packaged template does not set it, nor does an earlier conf.
+        assert_eq!(read(CONF_TEMPLATE), Ok(None));
+        assert_eq!(read("start_capture: \"true\"\n"), Ok(None));
+        assert_eq!(read("name_lookup: \"\"\n"), Ok(None));
+        assert_eq!(
+            read("name_lookup: \"System\" # not the public services\n"),
+            Ok(Some("system".to_string()))
+        );
+        assert_eq!(
+            read("name_lookup: \"off\"\n"),
+            Err("name_lookup 'off' is not one of public, system, none".to_string())
+        );
+    }
+
+    #[test]
+    fn the_ai_details_key_is_optional_and_a_name_that_is_no_category_is_refused() {
+        let read = |conf: &str| ServiceConfig::from_conf(conf, None).map(|cfg| cfg.ai_details);
+        assert_eq!(read(CONF_TEMPLATE), Ok(None));
+        assert_eq!(read("start_capture: \"true\"\n"), Ok(None));
+        assert_eq!(
+            read("export_ai_details: \" Agents, MCP \" # ours\n"),
+            Ok(Some("agents,mcp_servers".to_string()))
+        );
+        let refusal = read("export_ai_details: \"agents,folder\"\n").unwrap_err();
+        assert!(
+            refusal.starts_with("export_ai_details 'agents,folder' names what is not a category")
+                && refusal.contains(": folder (expected agents, "),
+            "{refusal}"
+        );
+    }
+
+    /// The service shares what its configuration names, and no more when the
+    /// environment of the machine asks for everything.
+    #[test]
+    #[serial_test::serial(process_env)]
+    fn the_service_shares_the_ai_details_its_configuration_names() {
+        use edamame_core::core_ai_sharing::{
+            resolve_ai_detail_sharing, CATEGORIES_ENV, EXPORT_ENV,
+        };
+        let shared = |conf: &str| {
+            ServiceConfig::from_conf(conf, None).unwrap().hand_over();
+            let shared = resolve_ai_detail_sharing(&Default::default()).shared();
+            std::env::remove_var(CATEGORIES_ENV);
+            std::env::remove_var(EXPORT_ENV);
+            shared
+        };
+        std::env::remove_var(CATEGORIES_ENV);
+        std::env::remove_var(EXPORT_ENV);
+        assert!(shared(CONF_TEMPLATE).is_empty());
+        let conf = "export_ai_details: \"agents,folders\"\n";
+        assert_eq!(shared(conf), ["agents", "folders"]);
+        std::env::set_var(EXPORT_ENV, "true");
+        assert_eq!(shared(conf), ["agents", "folders"]);
+    }
+
+    /// The service sends neither kind of report its configuration turns off,
+    /// says nothing of its own otherwise, and does not start on a value it
+    /// cannot read.
+    #[test]
+    #[serial_test::serial(process_env)]
+    fn the_service_turns_off_the_reports_its_configuration_names() {
+        use edamame_core::core_report_opt_outs::{
+            StartOptOuts, CRASH_REPORTS_ENV, USAGE_STATISTICS_ENV,
+        };
+        let refused = |conf: &str| {
+            std::env::remove_var(USAGE_STATISTICS_ENV);
+            std::env::remove_var(CRASH_REPORTS_ENV);
+            ServiceConfig::from_conf(conf, None).unwrap().hand_over();
+            let refused = StartOptOuts::from_environment();
+            std::env::remove_var(USAGE_STATISTICS_ENV);
+            std::env::remove_var(CRASH_REPORTS_ENV);
+            (refused.usage_statistics, refused.crash_reports)
+        };
+        assert_eq!(refused(CONF_TEMPLATE), (false, false));
+        assert_eq!(refused("start_capture: \"true\"\n"), (false, false));
+        assert_eq!(refused("usage_statistics: \"off\"\n"), (true, false));
+        assert_eq!(
+            refused("usage_statistics: \"on\"\ncrash_reports: \" Off \" # ours\n"),
+            (false, true)
+        );
+        assert_eq!(
+            ServiceConfig::from_conf("crash_reports: \"never\"\n", None),
+            Err("crash_reports 'never' is not one of on, off".to_string())
+        );
     }
 
     #[test]
